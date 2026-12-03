@@ -7,7 +7,7 @@ license = "MIT"
 description = "An embeddable Agent Client Protocol driver for structured conversations"
 repository = "https://github.com/2witstudios/byo-agent-kit"
 readme = "README.md"
-include = ["/src", "/tests", "/Cargo.lock", "/Cargo.toml", "/LICENSE", "/README.md", "/CHANGELOG.md"]
+include = ["/src", "/tests", "/examples", "/Cargo.lock", "/Cargo.toml", "/LICENSE", "/README.md", "/CHANGELOG.md"]
 
 [features]
 ts = ["dep:ts-rs"]

@@ -1,17 +1,52 @@
 # BYO Agent Kit
 
-Give your app a rich, custom chat interface backed by the AI agent you already use and subscribe to. BYO Agent Kit is a Rust library that connects your app to an agent through the Agent Client Protocol (ACP). You design the chat experience, and the agent runs with the account and plan its user has set up.
+Give your users an in-app assistant powered by an AI agent they already use. They connect a compatible agent through their existing account, so you can offer AI features without managing inference billing.
 
-## What you can build
+BYO Agent Kit is a Rust library for the Agent Client Protocol (ACP). Your app launches the agent. The kit turns its replies, tool calls, and approval requests into structured conversation state you can render in your own UI.
 
-- **Bring-your-own-agent support for your app.** Let people connect a compatible agent they already use, then give them streaming replies, tool activity, approval prompts, and resumable threads in your own interface.
-- **A custom tool for yourself.** Build a personal research workbench or project dashboard that puts your agent beside the files and controls you use every day.
+## See it in PurePoint
 
-Each person uses their own agent account, subject to their provider’s terms. Commercial resale of subscription access is outside the intended use.
+[PurePoint](https://github.com/2witstudios/PurePoint) is the reference app. BYO Agent Kit was extracted from its ACP driver. Point Guard shows the experience an app can build around an agent's streaming replies, tool activity, and approval prompts. PurePoint’s switch to the standalone crate is tracked in [PR #384](https://github.com/2witstudios/PurePoint/pull/384).
 
-## How it fits into your app
+To try an approval in Point Guard, install and connect OpenCode as described below.
 
-Choose an agent that speaks ACP directly or through a compatible adapter. Your Rust host launches it as a child process and manages its working directory, app storage, and access controls. BYO Agent Kit handles the ACP exchange over stdin and stdout and turns replies into typed events. Apply those events to a `Conversation` and render its snapshot to show streaming text, tool activity, approvals, and supported forms. The driver also sends prompts, interrupts turns, and can reopen an existing native session when the agent supports it.
+1. In a test workspace, create `demo.txt` with a line of sample text. Add an `opencode.json` that asks before edits and shell commands. See [OpenCode permissions](https://opencode.ai/docs/permissions/).
+
+   ```json
+   {
+     "permissions": [
+       { "action": "edit", "resource": "*", "effect": "ask" },
+       { "action": "shell", "resource": "*", "effect": "ask" }
+     ]
+   }
+   ```
+
+2. In **Settings → Point Guard**, choose **Custom ACP agent**. Set the command to the absolute path of OpenCode and enter `acp` as the argument. See [Point Guard setup](https://github.com/2witstudios/PurePoint/blob/main/docs/product/point-guard-setup.md#choosing-an-acp-backend).
+3. Open Point Guard in the test workspace and send “Use the edit tool to change `demo.txt` to `Hello from OpenCode.`” Review the permission request in the chat and approve it to continue the edit.
+
+The same approach works for a personal research workbench or project dashboard that puts your agent beside the files and controls you use every day.
+
+## Try a reply and an approval with OpenCode
+
+From a checkout of this repository, have Rust 1.91 or later and OpenCode on your `PATH`. Connect a provider account in OpenCode with `opencode auth login` and set a default model if needed. The example uses OpenCode’s built-in `opencode acp` command. See the [OpenCode ACP authentication guide](https://opencode.ai/docs/cli/acp/#authentication).
+
+```sh
+cargo run --locked --example opencode_chat -- "Reply with a short greeting."
+```
+
+The example sends your prompt and prints the agent’s reply. It also creates a sample file in a temporary workspace and configures OpenCode to ask before editing. To try the approval path, run the command below and choose the one-time approval when OpenCode asks.
+
+```sh
+cargo run --locked --example opencode_chat -- "Use the edit tool to change demo.txt to Hello from OpenCode."
+```
+
+With OpenCode 2.1.3 and a local test provider, the edit paused at this prompt. Choosing **Allow once** let OpenCode update the file and reply.
+
+```text
+Permission requested: Edit a file
+  1. Allow once
+  2. Reject
+```
 
 ## Install
 
@@ -24,26 +59,15 @@ The optional `ts` feature adds `ts_rs::TS` implementations to the shared convers
 
 ## Use the driver
 
-```rust
-use byo_agent_kit::{AcpDriver, Driver, Effect, OpenOptions};
+The [OpenCode example](examples/opencode_chat.rs) shows the full loop from launching the child process to sending a prompt and handling an approval. Your host owns the working directory, app storage, and access controls.
 
-let mut driver = AcpDriver::new(OpenOptions {
-    cwd: std::env::current_dir()?.display().to_string(),
-    ..OpenOptions::default()
-});
-
-for effect in driver.start() {
-    if let Effect::Write(frame) = effect {
-        // Write this JSON frame as one line to the ACP agent's stdin.
-        println!("{frame}");
-    }
-}
-# Ok::<(), std::io::Error>(())
-```
-
-Decode each line from the agent's stdout as a JSON object and pass it to `Driver::handle`. Process effects in order. Write each `Effect::Write` back to the agent and apply each `Effect::Event` to a `Conversation` to produce a `Snapshot`.
+Write each `Effect::Write` as a JSON line to the agent’s stdin. Decode each line from its stdout and pass it to `Driver::handle`. Process effects in order and apply each `Effect::Event` to a `Conversation` to produce a `Snapshot` for your UI.
 
 For an existing conversation, pass its native session ID as `OpenOptions::resume` and reuse the original working directory. Set `require_exact_resume` when a failed load should leave the original session selected until the user explicitly chooses another. Use `AcpDriver::with_client_info` to send your host's ACP client name, title, and version.
+
+## Provider terms
+
+Each person connects their own account using the agent’s supported setup. Usage and billing follow that account’s plan and provider terms. Commercial resale of subscription access is outside the intended use.
 
 ## Build and release
 
