@@ -1,8 +1,17 @@
 # BYO Agent Kit
 
-BYO Agent Kit is a Rust library for hosting agents that speak the Agent Client Protocol (ACP). It turns JSON-RPC frames into typed conversation events and provides a reducer for rendering or persisting the conversation.
+Give your app a rich, custom chat interface backed by the AI agent you already use and subscribe to. BYO Agent Kit is a Rust library that connects your app to an agent through the Agent Client Protocol (ACP). You design the chat experience, and the agent runs with the account and plan its user has set up.
 
-The driver handles initialization, opening and resuming native sessions, prompts, streams, interrupts, permission requests, and supported forms. Optional agent controls depend on negotiated capabilities. The embedding host runs the child process, owns its working directory and storage, and decides who can submit input or answer permission requests.
+## What you can build
+
+- **Bring-your-own-agent support for your app.** Let people connect a compatible agent they already use, then give them streaming replies, tool activity, approval prompts, and resumable threads in your own interface.
+- **A custom tool for yourself.** Build a personal research workbench or project dashboard that puts your agent beside the files and controls you use every day.
+
+Each person uses their own agent account, subject to their provider’s terms. Commercial resale of subscription access is outside the intended use.
+
+## How it fits into your app
+
+Choose an agent that speaks ACP directly or through a compatible adapter. Your Rust host launches it as a child process and manages its working directory, app storage, and access controls. BYO Agent Kit handles the ACP exchange over stdin and stdout and turns replies into typed events. Apply those events to a `Conversation` and render its snapshot to show streaming text, tool activity, approvals, and supported forms. The driver also sends prompts, interrupts turns, and can reopen an existing native session when the agent supports it.
 
 ## Install
 
