@@ -1,0 +1,24 @@
+[package]
+name = "byo-agent-kit"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+description = "An embeddable Agent Client Protocol driver for structured conversations"
+repository = "https://github.com/2witstudios/byo-agent-kit"
+readme = "README.md"
+include = ["/src", "/tests", "/Cargo.lock", "/Cargo.toml", "/LICENSE", "/README.md", "/CHANGELOG.md"]
+
+[features]
+ts = ["dep:ts-rs"]
+
+[dependencies]
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+ts-rs = { version = "12", optional = true, features = ["chrono-impl", "indexmap-impl", "serde-json-impl", "no-serde-warnings"] }
+
+[dev-dependencies]
+tempfile = "3"
