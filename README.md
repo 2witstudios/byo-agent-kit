@@ -48,6 +48,12 @@ To try an approval in Point Guard, install [PurePoint](https://github.com/2witst
 
 ```toml
 [dependencies]
+byo-agent-kit = "0.1.0-alpha.2"
+```
+
+To pin the exact release commit instead, depend on the release tag:
+
+```toml
 byo-agent-kit = { version = "=0.1.0-alpha.2", git = "https://github.com/2witstudios/byo-agent-kit.git", tag = "v0.1.0-alpha.2" }
 ```
 
