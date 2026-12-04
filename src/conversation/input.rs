@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 #[doc(hidden)]
+// The marker is stored in native conversation history and must stay compatible
+// with sessions started before the drivers moved into this crate.
 pub const SENDER_CONTEXT_PREFIX: &str = "PurePoint sender context (informational): ";
 
 /// One message from the person.

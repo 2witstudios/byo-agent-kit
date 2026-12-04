@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::PreparedAttachment;
 use super::acp_form::Form;
 use super::driver::{
-    GoalCommand, GoalSource, NativeSession, Turns, content_text, native_goal, pretty, replace_diff,
-    scoped, slash_command, str_at,
+    ClientInfo, GoalCommand, GoalSource, NativeSession, Turns, content_text, native_goal, pretty,
+    replace_diff, scoped, slash_command, str_at,
 };
 
 /// An option this driver adds when the agent offers no way to say no. The
@@ -111,13 +111,6 @@ struct Pending {
     cancel_option: Option<String>,
 }
 
-#[derive(serde::Serialize)]
-struct ClientInfo {
-    name: String,
-    title: String,
-    version: String,
-}
-
 /// A state machine for an ACP agent connection.
 pub struct AcpDriver {
     options: OpenOptions,
@@ -176,16 +169,15 @@ pub struct AcpDriver {
 impl AcpDriver {
     /// Create a driver that identifies this package as the ACP client.
     pub fn new(options: OpenOptions) -> Self {
-        Self::with_client_info(
-            options,
-            env!("CARGO_PKG_NAME"),
-            "BYO Agent Kit",
-            env!("CARGO_PKG_VERSION"),
-        )
+        Self::with_client(options, ClientInfo::default())
     }
 
     /// Create a driver that identifies the embedding host as the ACP client.
     pub fn with_client_info(options: OpenOptions, name: &str, title: &str, version: &str) -> Self {
+        Self::with_client(options, ClientInfo::new(name, title, version))
+    }
+
+    fn with_client(options: OpenOptions, client_info: ClientInfo) -> Self {
         let thread = Thread {
             agent_version: options.agent_version.clone(),
             driver: DriverKind::Acp,
@@ -194,11 +186,7 @@ impl AcpDriver {
         };
         Self {
             options,
-            client_info: ClientInfo {
-                name: name.to_owned(),
-                title: title.to_owned(),
-                version: version.to_owned(),
-            },
+            client_info,
             turns: Turns::default(),
             thread,
             session_id: None,
@@ -1924,7 +1912,7 @@ impl AcpDriver {
         let Some(form) = Form::parse(params) else {
             out.push(Effect::Write(json!({
                 "jsonrpc": "2.0", "id": rpc_id,
-                "error": {"code": -32602, "message": "PurePoint supports session-scoped text, choice and boolean ACP forms."},
+                "error": {"code": -32602, "message": "The client supports session-scoped text, choice and boolean ACP forms."},
             })));
             return;
         };

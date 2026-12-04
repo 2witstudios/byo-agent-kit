@@ -13,6 +13,33 @@ use super::{
     UserMessage,
 };
 
+#[derive(serde::Serialize)]
+pub(super) struct ClientInfo {
+    name: String,
+    title: String,
+    version: String,
+}
+
+impl ClientInfo {
+    pub(super) fn new(name: &str, title: &str, version: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            title: title.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+}
+
+impl Default for ClientInfo {
+    fn default() -> Self {
+        Self::new(
+            env!("CARGO_PKG_NAME"),
+            "BYO Agent Kit",
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum GoalCommand {
@@ -157,7 +184,7 @@ pub struct OpenOptions {
     pub id_scope: String,
     /// The agent program's version, if the host probed it.
     pub agent_version: Option<String>,
-    /// PurePoint-managed workspace guidance. Drivers opt in through native channels.
+    /// Host-provided workspace guidance. Drivers opt in through native channels.
     pub workspace_instructions: Option<String>,
 }
 

@@ -1,10 +1,12 @@
 //! The shared conversation model for structured agent protocols.
 //!
-//! The ACP driver turns native protocol frames into [Event]s.
+//! The protocol drivers turn native frames into [Event]s.
 //! [Conversation] folds those events into a [Snapshot].
 
 pub mod acp;
 mod acp_form;
+pub mod claude;
+pub mod codex;
 pub mod driver;
 pub mod input;
 mod reduce;
@@ -45,6 +47,15 @@ pub fn version_parts(text: &str) -> Option<Vec<u64>> {
 }
 
 impl DriverKind {
+    /// Create the protocol state machine with its default client identity.
+    pub fn open(self, options: OpenOptions) -> Box<dyn Driver> {
+        match self {
+            Self::Claude => Box::new(claude::ClaudeDriver::new(options)),
+            Self::Codex => Box::new(codex::CodexDriver::new(options)),
+            Self::Acp => Box::new(acp::AcpDriver::new(options)),
+        }
+    }
+
     /// The driver an agent type uses by default, if it has one.
     pub fn for_agent(agent_type: &str) -> Option<Self> {
         match agent_type {

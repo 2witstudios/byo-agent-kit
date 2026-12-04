@@ -1,14 +1,34 @@
 # BYO Agent Kit
 
-Give your users an in-app assistant powered by an AI agent they already use. They connect a compatible agent through their existing account, so you can offer AI features without managing inference billing.
+**Build your own UI for Claude Code, Codex, and OpenCode.** Design the chat, workflows, and approval experience around your product. Users connect through their agent’s supported setup, and inference runs under their provider account.
 
-BYO Agent Kit is a Rust library for the Agent Client Protocol (ACP). Your app launches the agent. The kit turns its replies, tool calls, and approval requests into structured conversation state you can render in your own UI.
+BYO Agent Kit gives your Rust app one conversation model for streaming replies, tool activity, edits, approval prompts, and session controls. Each driver reports the capabilities its agent supports.
 
-## See it in PurePoint
+[Run the quickstart](#run-the-quickstart) · [Install the Rust crate](#install) · [Try ACP chat in PurePoint](#try-acp-chat-in-purepoint)
 
-[PurePoint](https://github.com/2witstudios/PurePoint) is the reference app. BYO Agent Kit was extracted from its ACP driver. Point Guard shows the experience an app can build around an agent's streaming replies, tool activity, and approval prompts. PurePoint’s switch to the standalone crate is tracked in [PR #384](https://github.com/2witstudios/PurePoint/pull/384).
+## Run the quickstart
 
-To try an approval in Point Guard, install and connect OpenCode as described below.
+Clone this repository and install Rust 1.91 or later. Put the agent you want to try on your `PATH` and set up its provider account in that agent. Each command opens a fresh temporary workspace and sends one prompt.
+
+| Agent | Protocol | Try it |
+| --- | --- | --- |
+| Claude Code | Native `stream-json` | `cargo run --locked --example agent_chat -- claude "Reply with a short greeting."` |
+| Codex | Native `codex app-server` | `cargo run --locked --example agent_chat -- codex "Reply with a short greeting."` |
+| OpenCode | Agent Client Protocol (`opencode acp`) | `cargo run --locked --example agent_chat -- opencode "Reply with a short greeting."` |
+
+To try an approval with OpenCode, set a default model in OpenCode, then ask it to edit the demo file. The example configures OpenCode to ask before edits. [OpenCode ACP setup](https://opencode.ai/docs/cli/acp/#authentication)
+
+```sh
+cargo run --locked --example agent_chat -- opencode "Use the edit tool to change demo.txt to Hello from OpenCode."
+```
+
+Choose the one-time approval to let OpenCode update the file and reply.
+
+## Try ACP chat in PurePoint
+
+[PurePoint](https://github.com/2witstudios/PurePoint) is the reference app. It gives coding agents a workspace with custom prompts, isolated worktrees, and live diffs. In Point Guard, you can connect a compatible agent such as OpenCode, follow its replies and tool activity in chat, and approve an edit from the conversation. [See the ACP integration](https://github.com/2witstudios/PurePoint/pull/384).
+
+To try an approval in Point Guard, install [PurePoint](https://github.com/2witstudios/PurePoint/releases) and connect OpenCode as described below.
 
 1. In a test workspace, create `demo.txt` with a line of sample text. Add an `opencode.json` that asks before edits and shell commands. See [OpenCode permissions](https://opencode.ai/docs/permissions/).
 
@@ -24,46 +44,24 @@ To try an approval in Point Guard, install and connect OpenCode as described bel
 2. In **Settings → Point Guard**, choose **Custom ACP agent**. Set the command to the absolute path of OpenCode and enter `acp` as the argument. See [Point Guard setup](https://github.com/2witstudios/PurePoint/blob/main/docs/product/point-guard-setup.md#choosing-an-acp-backend).
 3. Open Point Guard in the test workspace and send “Use the edit tool to change `demo.txt` to `Hello from OpenCode.`” Review the permission request in the chat and approve it to continue the edit.
 
-The same approach works for a personal research workbench or project dashboard that puts your agent beside the files and controls you use every day.
-
-## Try a reply and an approval with OpenCode
-
-From a checkout of this repository, have Rust 1.91 or later and OpenCode on your `PATH`. Connect a provider account in OpenCode with `opencode auth login` and set a default model if needed. The example uses OpenCode’s built-in `opencode acp` command. See the [OpenCode ACP authentication guide](https://opencode.ai/docs/cli/acp/#authentication).
-
-```sh
-cargo run --locked --example opencode_chat -- "Reply with a short greeting."
-```
-
-The example sends your prompt and prints the agent’s reply. It also creates a sample file in a temporary workspace and configures OpenCode to ask before editing. To try the approval path, run the command below and choose the one-time approval when OpenCode asks.
-
-```sh
-cargo run --locked --example opencode_chat -- "Use the edit tool to change demo.txt to Hello from OpenCode."
-```
-
-With OpenCode 2.1.3 and a local test provider, the edit paused at this prompt. Choosing **Allow once** let OpenCode update the file and reply.
-
-```text
-Permission requested: Edit a file
-  1. Allow once
-  2. Reject
-```
-
 ## Install
 
 ```toml
 [dependencies]
-byo-agent-kit = { version = "=0.1.0-alpha.1", git = "https://github.com/2witstudios/byo-agent-kit.git", tag = "v0.1.0-alpha.1" }
+byo-agent-kit = { version = "=0.1.0-alpha.2", git = "https://github.com/2witstudios/byo-agent-kit.git", tag = "v0.1.0-alpha.2" }
 ```
 
 The optional `ts` feature adds `ts_rs::TS` implementations to the shared conversation types. The minimum supported Rust version is 1.91.
 
-## Use the driver
+## Embed it in your app
 
-The [OpenCode example](examples/opencode_chat.rs) shows the full loop from launching the child process to sending a prompt and handling an approval. Your host owns the working directory, app storage, and access controls.
+The [agent chat example](examples/agent_chat.rs) has one [process and conversation loop](examples/chat/mod.rs) for all three agents. Pass `claude`, `codex`, or `opencode` to `DriverKind::for_agent`, then construct the driver with `DriverKind::open`. Run the corresponding executable in your workspace with `DriverKind::default_protocol_args` followed by `Driver::launch_args`. Your app owns the child process, working directory, storage, and access controls.
 
-Write each `Effect::Write` as a JSON line to the agent’s stdin. Decode each line from its stdout and pass it to `Driver::handle`. Process effects in order and apply each `Effect::Event` to a `Conversation` to produce a `Snapshot` for your UI.
+1. Start the driver and write each `Effect::Write` as a JSON line to the agent’s stdin. Decode each line from stdout and pass it to `Driver::handle`.
+2. Process effects in order. Apply each `Effect::Event` to a `Conversation` and render its `Snapshot` in your UI.
+3. When the snapshot contains a pending approval, render its options and pass the user’s choice to `Driver::respond`. Use the driver’s reported capabilities to decide which controls to show.
 
-For an existing conversation, pass its native session ID as `OpenOptions::resume` and reuse the original working directory. Set `require_exact_resume` when a failed load should leave the original session selected until the user explicitly chooses another. Use `AcpDriver::with_client_info` to send your host's ACP client name, title, and version.
+To resume a conversation, pass its native session ID as `OpenOptions::resume` and reuse the original working directory. Set `require_exact_resume` when a failed load should leave the original session selected until the user chooses another. Use `AcpDriver::with_client_info` or `CodexDriver::with_client_info` to send your app’s name, title, and version.
 
 ## Provider terms
 
