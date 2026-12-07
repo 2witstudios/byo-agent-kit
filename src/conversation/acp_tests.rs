@@ -2,7 +2,7 @@
 //! frame in both directions, and against the subsets Gemini and Cursor
 //! send (synthetic frames for what was not captured).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -1884,11 +1884,22 @@ fn given_any_acp_chat_should_declare_form_questions_so_opencode_asks_them() {
 #[test]
 fn given_an_opencode_question_should_ask_each_question_once_with_its_choices_and_an_answer_of_its_own()
  {
-    // given
+    // given: the question tool's call (13, 14) and its elicitation (15).
     let h = question_asked();
 
-    // then
-    let request = h.snapshot().requests.last().expect("a question");
+    // then: one request, asked once, for both.
+    let asked: HashSet<&str> = h
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Request { request } => Some(request.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let [request] = h.snapshot().requests.as_slice() else {
+        panic!("{:?}", h.snapshot().requests);
+    };
     assert_eq!(request.kind, crate::conversation::RequestKind::Question);
     assert_eq!(request.title, "Questions");
     let questions: Vec<_> = request
@@ -2169,6 +2180,10 @@ fn fold_to(fixture: &str, last: usize) -> Harness {
                     Driver::set_effort(&mut h.driver, line["effort"].as_str().unwrap()).unwrap();
                 h.absorb(effects);
             }
+            Some("interrupt") => {
+                let effects = Driver::interrupt(&mut h.driver);
+                h.absorb(effects);
+            }
             Some(_) => {}
             None if line["dir"] == "in" => h.feed(line["frame"].clone()),
             None => {}
@@ -2356,6 +2371,33 @@ fn given_opencode_retrying_an_overloaded_provider_should_show_it_until_the_next_
     assert_eq!(h.snapshot().session.activity, None);
 }
 
+const RETRY_CANCEL: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-retry-cancel.ndjson");
+
+#[test]
+fn given_a_turn_stopped_while_opencode_waits_to_retry_should_clear_the_retry() {
+    // given: opencode-retry-cancel, the stop (14) during a retry wait.
+    let h = fold_to(RETRY_CANCEL, 13);
+    assert!(h.snapshot().session.activity.is_some(), "retrying");
+
+    // when: OpenCode's cancelled reply still carries the retry (16).
+    assert!(!frame_at(RETRY_CANCEL, 16)["result"]["_meta"]["opencode/retry"].is_null());
+    let h = fold_to(RETRY_CANCEL, 16);
+
+    // then
+    assert_eq!(h.snapshot().session.activity, None);
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.status, TurnStatus::Interrupted);
+
+    // and the next turn retries and replies on its own (17–25).
+    let h = fold(RETRY_CANCEL);
+    assert_eq!(h.snapshot().session.activity, None);
+    assert_eq!(
+        h.snapshot().turn.as_ref().unwrap().status,
+        TurnStatus::Completed
+    );
+}
+
 #[test]
 fn given_opencode_retries_then_a_reply_should_end_the_turn_with_no_activity_left() {
     let h = fold_to(RETRY, 19);
@@ -2391,28 +2433,41 @@ fn given_a_provider_error_should_fail_the_turn_with_the_providers_own_message() 
     );
 }
 
+const QUOTA: &str = include_str!("../../tests/fixtures/conversation/live/opencode-quota.ndjson");
+
 #[test]
 fn given_a_provider_quota_error_should_fail_the_turn_as_a_usage_limit() {
-    // given
-    let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
-    h.send(UserMessage {
-        text: "go".into(),
-        ..Default::default()
-    });
-    let prompt = h.last_write()["id"].clone();
+    // given / when: opencode-quota 16, after a turn that replied, a provider's `insufficient_quota`
+    // (MOCK PROVIDER) as OpenCode 2.1.3 reports it, `provider.quota`.
+    let h = fold_to(QUOTA, 16);
 
-    // when: error names from the 2.1.3 adapter (`provider.free-limit`,
-    // `provider.quota`, `provider.rate-limit`).
-    h.feed(
-        json!({"jsonrpc": "2.0", "id": prompt, "error": {"code": -32603,
-        "message": "Internal error: Free usage exceeded",
-        "data": {"service": "session", "errorName": "provider.free-limit"}}}),
+    // then
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert_eq!(turn.failure, Some(FailureKind::UsageLimit));
+    assert_eq!(
+        turn.error.as_deref(),
+        Some("You exceeded your current quota, please check your plan and billing details.")
     );
+}
+
+#[test]
+fn given_free_usage_used_up_should_fail_the_turn_as_a_usage_limit_with_opencodes_advice() {
+    // given / when: opencode-quota 19, a `FreeUsageLimitError` body
+    // (MOCK PROVIDER), which OpenCode 2.1.3 reports as `provider.free-limit`
+    // with its own message.
+    let h = fold(QUOTA);
 
     // then
     let turn = h.snapshot().turn.as_ref().unwrap();
     assert_eq!(turn.failure, Some(FailureKind::UsageLimit));
-    assert_eq!(turn.error.as_deref(), Some("Free usage exceeded"));
+    assert_eq!(
+        turn.error.as_deref(),
+        Some(
+            "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep \
+             going, or switch models."
+        )
+    );
 }
 
 const SESSIONS: &str =
@@ -3003,8 +3058,9 @@ fn written_with(diagnostics: Value) -> Vec<FileChange> {
 
 #[test]
 fn given_lsp_diagnostics_after_an_opencode_edit_should_show_the_ones_for_that_file() {
-    // given: OpenCode 1.19.6's shape, LSP diagnostics by absolute path
-    // (0-based positions, severity 1-4); 2.1.3 sends none.
+    // given: OpenCode 1.19.6's shape as recorded in
+    // opencode-1196-lsp-diagnostics (LSP diagnostics by absolute path, 0-based
+    // positions), with every severity 1-4; 2.1.3 sends none.
     let diagnostics = json!({
         "/work/note.txt": [
             {"range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
@@ -3069,6 +3125,81 @@ fn given_no_lsp_diagnostics_after_an_opencode_edit_should_show_none() {
 
     // then
     assert!(changes[0].diagnostics.is_empty());
+}
+
+const LSP_DIAGNOSTICS: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-1196-lsp-diagnostics.ndjson");
+
+/// Each file change the fixture leaves, by path.
+fn file_changes(h: &Harness) -> Vec<FileChange> {
+    h.snapshot()
+        .items
+        .iter()
+        .filter_map(|i| match &i.body {
+            ItemBody::FileChange { changes } => Some(changes.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn given_opencode_1_19_6_with_lsp_on_should_show_the_type_error_its_edit_made() {
+    // given: opencode-1196-lsp-diagnostics, a TypeScript project with
+    // `"lsp": true`. The first edit makes a type error in src/math.ts (15);
+    // the second edits src/other.ts, and its diagnostics still carry
+    // math.ts's error next to other.ts's empty list (19).
+    let recorded =
+        &frame_at(LSP_DIAGNOSTICS, 19)["params"]["update"]["rawOutput"]["metadata"]["diagnostics"];
+    assert_eq!(recorded["/work/src/other.ts"], json!([]));
+    assert_eq!(recorded["/work/src/math.ts"].as_array().unwrap().len(), 1);
+
+    // when
+    let h = fold(LSP_DIAGNOSTICS);
+
+    // then: each change shows only its own file's diagnostics.
+    let changes = file_changes(&h);
+    let math = changes
+        .iter()
+        .find(|c| c.path.ends_with("src/math.ts"))
+        .unwrap();
+    assert_eq!(
+        math.diagnostics,
+        vec![Diagnostic {
+            severity: DiagnosticSeverity::Error,
+            message: "Argument of type 'string' is not assignable to parameter of type 'number'."
+                .into(),
+            line: Some(5),
+            column: Some(37),
+            source: Some("typescript".into()),
+        }]
+    );
+    let other = changes
+        .iter()
+        .find(|c| c.path.ends_with("src/other.ts"))
+        .unwrap();
+    assert!(other.diagnostics.is_empty(), "{:?}", other.diagnostics);
+}
+
+#[test]
+fn given_opencode_2_1_3_edits_should_carry_no_diagnostics() {
+    // given: 2.1.3 has no LSP client, even with a server configured; its
+    // edit and write results have no `diagnostics` key.
+    for fixture in [
+        include_str!("../../tests/fixtures/conversation/live/opencode-edit-no-lsp.ndjson"),
+        include_str!("../../tests/fixtures/conversation/live/opencode-lsp-configured-edit.ndjson"),
+        include_str!("../../tests/fixtures/conversation/live/opencode-lsp-configured-write.ndjson"),
+    ] {
+        assert!(!fixture.contains("\"diagnostics\""));
+
+        // when
+        let h = fold(fixture);
+
+        // then
+        let changes = file_changes(&h);
+        assert!(!changes.is_empty());
+        assert!(changes.iter().all(|c| c.diagnostics.is_empty()));
+    }
 }
 
 const SKILLS: &str = include_str!("../../tests/fixtures/conversation/live/opencode-skills.ndjson");
