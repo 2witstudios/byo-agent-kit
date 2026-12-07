@@ -2993,3 +2993,50 @@ fn given_opencode_2_1_3_with_a_project_skill_should_list_only_its_commands() {
     assert!(!commands.iter().any(|c| c.name == "greet-friend"));
     assert!(commands.iter().all(|c| c.kind == CommandKind::Command));
 }
+
+#[test]
+fn given_a_live_opencode_turn_should_anchor_the_user_item_and_the_reply_on_the_replys_message_id() {
+    // given: opencode-fork 9–13, one turn. ACP sends no user message id on a
+    // live turn, only the assistant's (11).
+    let h = fold_to(FORK, 13);
+    let native = frame_at(FORK, 11)["params"]["update"]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reply = h
+        .snapshot()
+        .items
+        .iter()
+        .find(|i| matches!(i.body, ItemBody::AssistantMessage { .. }))
+        .unwrap()
+        .id
+        .clone();
+
+    // when / then
+    assert_eq!(h.driver.native_id("user-1"), Some(native.clone()));
+    assert_eq!(h.driver.native_id(&reply), Some(native));
+    assert_eq!(h.driver.native_id("nothing"), None);
+}
+
+#[test]
+fn given_a_replayed_opencode_session_should_anchor_each_user_item_on_its_own_message_id() {
+    // given: the copy's history replayed with message ids (opencode-fork 18–19).
+    let (h, effects) = forked();
+    let history = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::NativeHistory { items, .. } => Some(items.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let user = history
+        .iter()
+        .find(|i| matches!(i.body, ItemBody::UserMessage { .. }))
+        .unwrap();
+
+    // then
+    assert_eq!(
+        h.driver.native_id(&user.id).as_deref(),
+        frame_at(FORK, 18)["params"]["update"]["messageId"].as_str()
+    );
+}
