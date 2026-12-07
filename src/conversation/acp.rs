@@ -178,6 +178,10 @@ pub struct AcpDriver {
     title_lookups: u64,
     title_lookup: Option<String>,
     titled: bool,
+    /// The agent's own message ID behind each item ([`Self::native_id`]),
+    /// and the user item of each turn not yet anchored to one.
+    native_ids: HashMap<String, String>,
+    turn_users: HashMap<String, String>,
     goal_actions: Vec<String>,
     claude_goal_storage: bool,
     goal_state: Option<super::GoalState>,
@@ -266,6 +270,8 @@ impl AcpDriver {
             title_lookups: 0,
             title_lookup: None,
             titled: false,
+            native_ids: HashMap::new(),
+            turn_users: HashMap::new(),
             goal_actions: Vec::new(),
             claude_goal_storage: false,
             goal_state: None,
@@ -446,6 +452,18 @@ impl AcpDriver {
             out.push(self.call(Call::Prompt, "session/prompt", params));
             self.look_up_title(out);
         }
+    }
+
+    /// The agent's own message ID anchoring an item, for a route that acts
+    /// on the agent's session (OpenCode undo through its server API). A reply
+    /// or reasoning item gives its own message ID. A user item gives its own
+    /// when the session was replayed, and otherwise the first reply's of its
+    /// turn, because ACP sends no user message ID on a live turn. OpenCode's
+    /// IDs are time-ordered, so that turn's user message is the greatest user
+    /// ID below it. None when the turn sent no text, or for items from an
+    /// earlier process whose history was not replayed.
+    pub fn native_id(&self, item_id: &str) -> Option<String> {
+        self.native_ids.get(item_id).cloned()
     }
 
     /// Ask OpenCode for its session list to learn the title it generated.
@@ -704,6 +722,15 @@ impl AcpDriver {
                 format!("{prefix}:{native}")
             },
         );
+        if !native.is_empty() {
+            self.native_ids.insert(id.clone(), native.to_owned());
+            // A live turn carries no user message ID, only the reply's.
+            if !self.replaying
+                && let Some(user) = self.turn().and_then(|turn| self.turn_users.remove(&turn))
+            {
+                self.native_ids.insert(user, native.to_owned());
+            }
+        }
         let open = OpenMessage {
             id,
             native_id: native.to_owned(),
@@ -1080,6 +1107,9 @@ impl AcpDriver {
                     format!("history-user:{native}")
                 };
                 let id = scoped(&self.options.id_scope, &id);
+                if !native.is_empty() {
+                    self.native_ids.insert(id.clone(), native.to_owned());
+                }
                 let replay = self.replay.as_ref().expect("checked by caller");
                 if let Some(mut item) = replay
                     .snapshot()
@@ -1634,6 +1664,8 @@ impl AcpDriver {
             ));
         }
         let turn_id = ids.turn_id.clone();
+        self.turn_users
+            .insert(ids.turn_id.clone(), ids.message_id.clone());
         let mut out = vec![self.turns.submit_message(ids, msg)?];
         if !msg.attachments.is_empty() || !msg.mentions.is_empty() || msg.sender.is_some() {
             self.extras
