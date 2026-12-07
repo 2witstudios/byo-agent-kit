@@ -4932,6 +4932,77 @@ fn given_a_message_sent_before_resumed_history_arrives_should_fork_and_rewind_af
 }
 
 #[test]
+fn given_paged_history_still_loading_should_refuse_a_rewind() {
+    // given: a paged resume with an older page still to come, and a turn
+    // run meanwhile
+    let turns = recorded_three_turns();
+    let mut replay = Replay::new(PermissionMode::AgentDefault, Some("saved".into()));
+    replay.driver.options.import_history = true;
+    let init = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": init["id"], "result": {}}));
+    replay.writes.pop_front().unwrap();
+    let read = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": read["id"], "result": {"thread": {"id": "saved", "cwd": "/work"}}}));
+    let resume = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": resume["id"], "result": {"thread": {
+        "id": "saved", "cwd": "/work", "historyMode": "paginated"
+    }}}));
+    let first = replay
+        .writes
+        .iter()
+        .find(|w| w["method"] == "thread/turns/list")
+        .expect("the first history page")
+        .clone();
+    replay.feed(json!({"id": first["id"], "result": {
+        "data": [turns[2].clone()], "nextCursor": "older"
+    }}));
+    assert!(
+        replay
+            .writes
+            .iter()
+            .any(|w| w["method"] == "thread/turns/list" && w["params"]["cursor"] == "older"),
+        "{:?}",
+        replay.writes
+    );
+    replay.writes.clear();
+    replay.text("one more");
+    let start = replay
+        .writes
+        .iter()
+        .find(|w| w["method"] == "turn/start")
+        .expect("the message runs while history loads")
+        .clone();
+    replay.writes.clear();
+    replay.feed(json!({"id": start["id"], "result": {"turn": {"id": "native-new"}}}));
+    finish_turn(&mut replay, "native-new");
+    let message = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "one more"))
+        .unwrap()
+        .id
+        .clone();
+
+    // when: rewinding to it before the older page arrives
+    let result = replay.driver.action(
+        ActionToken(1),
+        &ConversationAction::Rewind {
+            item_id: message,
+            option_id: "conversation".into(),
+        },
+    );
+
+    // then: refused, so the older page cannot shift what the rewind cuts
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        replay.writes.iter().all(|w| w["method"] != "thread/revert"),
+        "{:?}",
+        replay.writes
+    );
+}
+
+#[test]
 fn given_history_codex_sends_inline_should_offer_rewind_and_fork_as_paged_history_does() {
     // given: the three recorded turns, inline in the resume answer
     let turns = recorded_three_turns();
@@ -5185,6 +5256,15 @@ fn given_a_skill_named_fast_on_a_model_without_fast_should_refuse_the_command() 
     let turn = replay.writes.pop_front().unwrap();
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["input"][0]["text"], "$fast");
+    assert!(
+        turn["params"]["input"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({
+                "type": "skill", "name": "fast", "path": "/skills/fast/SKILL.md"
+            })),
+        "{turn}"
+    );
 }
 
 #[test]
