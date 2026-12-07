@@ -241,6 +241,9 @@ pub struct AcpDriver {
     usage: Usage,
     /// Model and mode changes asked for before the session was open.
     held_settings: Vec<(Setting, String)>,
+    /// An effort asked for while opening, held until the model asked for
+    /// with it is confirmed: the model the session opened on had no effort.
+    effort_after_model: Option<String>,
     /// The capabilities last reported, so a change is reported once.
     reported: Option<Capabilities>,
     notices: u64,
@@ -323,6 +326,7 @@ impl AcpDriver {
             commands: Vec::new(),
             usage: Usage::default(),
             held_settings: Vec::new(),
+            effort_after_model: None,
             reported: None,
             notices: 0,
             next_id: 0,
@@ -2242,7 +2246,13 @@ impl AcpDriver {
                     settings.retain(|(setting, _)| *setting != Setting::Mode);
                     out.extend(plan);
                 }
+                let changes_model = settings.iter().any(|(s, _)| *s == Setting::Model);
                 for (setting, value) in settings {
+                    if setting == Setting::Effort && changes_model && self.effort_control.is_none()
+                    {
+                        self.effort_after_model = Some(value);
+                        continue;
+                    }
                     out.extend(self.setting(setting, &value, false));
                 }
                 self.pump(out);
@@ -2445,6 +2455,19 @@ impl AcpDriver {
                         self.open_failed("The agent did not confirm plan mode.".into(), out);
                         return;
                     }
+                }
+                // The effort waiting on this model: sent before the prompt,
+                // or said to be impossible.
+                if setting == Setting::Model
+                    && let Some(effort) = self.effort_after_model.take()
+                {
+                    let sent = self.setting(Setting::Effort, &effort, false);
+                    if sent.is_empty() {
+                        out.push(
+                            self.warn("The effort was not changed: the model offers none".into()),
+                        );
+                    }
+                    out.extend(sent);
                 }
                 self.pump(out);
             }
@@ -3000,6 +3023,7 @@ impl Driver for AcpDriver {
         self.pending.clear();
         self.tools.clear();
         self.held_settings.clear();
+        self.effort_after_model = None;
         let error = match exit_code {
             Some(code) => format!("The agent exited with code {code}"),
             None => "The agent exited".into(),

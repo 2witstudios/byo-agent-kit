@@ -3650,3 +3650,59 @@ fn given_a_compaction_status_this_version_does_not_know_should_still_show_the_co
     assert_eq!(item.status, ItemStatus::Running);
     assert_eq!(summary, None);
 }
+
+#[test]
+fn given_an_effort_asked_for_while_opening_on_a_model_without_one_should_apply_it_once_the_model_is_confirmed()
+ {
+    // given: a model and an effort asked for before the session opens, and
+    // a session that opens on a model without an effort option
+    let mut h = Harness::new(options());
+    assert!(
+        Driver::set_model(&mut h.driver, "b/two")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(h.driver.set_effort("high").is_empty());
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
+    let mut session = config_session_without_effort("a/one", "build");
+    session["sessionId"] = json!(SESSION);
+    h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": session}));
+    assert_eq!(
+        h.last_write()["params"],
+        json!({"sessionId": SESSION, "configId": "model", "value": "b/two"})
+    );
+
+    // when: the agent confirms the model, which offers effort
+    h.answer(config_session("b/two", "build", "default"));
+
+    // then: the effort goes before any prompt
+    assert_eq!(
+        h.last_write()["params"],
+        json!({"sessionId": SESSION, "configId": "effort", "value": "high"})
+    );
+}
+
+#[test]
+fn given_an_effort_asked_for_while_opening_that_the_confirmed_model_lacks_should_say_so() {
+    // given
+    let mut h = Harness::new(options());
+    assert!(
+        Driver::set_model(&mut h.driver, "b/two")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(h.driver.set_effort("high").is_empty());
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
+    let mut session = config_session_without_effort("a/one", "build");
+    session["sessionId"] = json!(SESSION);
+    h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": session}));
+
+    // when: the confirmed model offers no effort either
+    h.answer(config_session_without_effort("b/two", "build"));
+
+    // then
+    assert_eq!(
+        h.notices(),
+        ["The effort was not changed: the model offers none"]
+    );
+}
