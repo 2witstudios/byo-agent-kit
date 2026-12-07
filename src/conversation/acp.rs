@@ -673,13 +673,17 @@ impl AcpDriver {
         self.chunk_under(update, reasoning, None, out);
     }
 
+    /// A text chunk of the chat's own session, or (`child`: the subagent
+    /// item, if bound) of a subagent's child session.
     fn chunk_under(
         &mut self,
         update: &Value,
         reasoning: bool,
-        parent: Option<String>,
+        child: Option<Option<String>>,
         out: &mut Vec<Effect>,
     ) {
+        let own_session = child.is_none();
+        let parent = child.flatten();
         let text = content_text(&update["content"]);
         if text.is_empty() {
             return;
@@ -710,7 +714,9 @@ impl AcpDriver {
                 format!("{prefix}:{native}")
             },
         );
-        if !native.is_empty() {
+        // A child session's message IDs are not this session's: no action on
+        // this session can name them.
+        if own_session && !native.is_empty() {
             self.native_ids.insert(id.clone(), native.to_owned());
             // A live turn carries no user message ID, only the reply's.
             if !self.replaying
@@ -797,7 +803,13 @@ impl AcpDriver {
             item: tool_item(&scoped(&self.options.id_scope, &id), tool),
         }));
         if matches!(tool.status.as_str(), "completed" | "failed") {
+            let child = tool.child.take();
             self.tools.remove(&id);
+            // A subagent's tool ends with its child session's work. Without
+            // child status updates nothing else closes the child's reply.
+            if let Some(child) = child {
+                self.end_child(&child, out);
+            }
         }
     }
 
@@ -1013,8 +1025,10 @@ impl AcpDriver {
         // frames are handled, so neither closes the other.
         let own = std::mem::replace(&mut self.message, child.message.take());
         match str_at(update, "sessionUpdate") {
-            "agent_message_chunk" => self.chunk_under(update, false, parent_item.clone(), out),
-            "agent_thought_chunk" => self.chunk_under(update, true, parent_item.clone(), out),
+            "agent_message_chunk" => {
+                self.chunk_under(update, false, Some(parent_item.clone()), out)
+            }
+            "agent_thought_chunk" => self.chunk_under(update, true, Some(parent_item.clone()), out),
             "tool_call" | "tool_call_update" => {
                 let tool_id = str_at(update, "toolCallId").to_owned();
                 self.tool_update_in(
@@ -1024,6 +1038,19 @@ impl AcpDriver {
                 );
                 self.child_progress(child_id, &tool_id, update, out);
             }
+            // The subagent's prompt is its tool's input. Its usage, retries,
+            // commands, settings, plan and compaction are its own session's,
+            // not the chat's.
+            "user_message_chunk"
+            | "usage_update"
+            | "session_info_update"
+            | "available_commands_update"
+            | "config_option_update"
+            | "current_mode_update"
+            | "plan"
+            | "compaction_update"
+            | "compaction_summary_chunk" => {}
+            // Unknown to this version, as in the chat's own session.
             _ => {}
         }
         let message = std::mem::replace(&mut self.message, own);
@@ -1060,6 +1087,22 @@ impl AcpDriver {
         out.push(Effect::event(Event::Item {
             item: tool_item(&scoped(&self.options.id_scope, &parent), tool),
         }));
+    }
+
+    /// Close a child session's open reply and forget its binding, so a
+    /// later subagent handing it more work binds it afresh.
+    fn end_child(&mut self, child_id: &str, out: &mut Vec<Effect>) {
+        self.close_child_message(child_id, out);
+        self.children.remove(child_id);
+    }
+
+    /// End every child session's part in the turn that is ending.
+    fn end_children(&mut self, out: &mut Vec<Effect>) {
+        let mut children: Vec<String> = self.children.keys().cloned().collect();
+        children.sort();
+        for child in children {
+            self.end_child(&child, out);
+        }
     }
 
     fn close_child_message(&mut self, child_id: &str, out: &mut Vec<Effect>) {
@@ -2163,6 +2206,11 @@ impl AcpDriver {
             }
             Call::Prompt => {
                 self.close_message(out);
+                self.end_children(out);
+                if let Some(turn) = self.turn() {
+                    // A turn with no text of its own leaves its user unanchored.
+                    self.turn_users.remove(&turn);
+                }
                 let interrupted = self.turns.interrupting;
                 // -32000 is the protocol's "authentication required"; OpenCode
                 // also says so when the model's provider is not signed in.
@@ -2920,10 +2968,11 @@ impl Driver for AcpDriver {
     /// on the agent's session (OpenCode undo through its server API). A reply
     /// or reasoning item gives its own message ID. A user item gives its own
     /// when the session was replayed, and otherwise the first reply's of its
-    /// turn, because ACP sends no user message ID on a live turn. OpenCode's
-    /// IDs are time-ordered, so that turn's user message is the greatest user
-    /// ID below it. None when the turn sent no text, or for items from an
-    /// earlier process whose history was not replayed.
+    /// turn in this session (not a subagent's), because ACP sends no user
+    /// message ID on a live turn. OpenCode's IDs are time-ordered, so that
+    /// turn's user message is the greatest user ID below it. None for a
+    /// subagent's items, when the turn sent no text of its own, or for items
+    /// from an earlier process whose history was not replayed.
     fn native_id(&self, item_id: &str) -> Option<String> {
         self.native_ids.get(item_id).cloned()
     }

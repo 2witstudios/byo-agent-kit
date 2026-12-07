@@ -3040,3 +3040,98 @@ fn given_a_replayed_opencode_session_should_anchor_each_user_item_on_its_own_mes
         frame_at(FORK, 18)["params"]["update"]["messageId"].as_str()
     );
 }
+
+fn message_id_at(fixture: &str, line: usize) -> String {
+    frame_at(fixture, line)["params"]["update"]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn given_a_subagent_speaking_first_should_anchor_the_user_item_on_the_chats_own_reply() {
+    // given: in both captures the subagent's reply (child session) is the
+    // turn's first text; the chat's own reply comes after it.
+    for (fixture, own_reply) in [(SUBAGENT, 24), (SUBAGENT_NO_OPT_IN, 19)] {
+        // when
+        let h = fold(fixture);
+
+        // then: the anchor is a message of the chat's own session
+        assert_eq!(
+            h.driver.native_id("user-1"),
+            Some(message_id_at(fixture, own_reply))
+        );
+    }
+}
+
+#[test]
+fn given_a_subagent_without_status_updates_when_its_tool_completes_should_close_its_reply() {
+    // given: opencode-subagent-no-opt-in, the child's reply at 17 and its
+    // subagent tool completing at 18; no child status ever arrives.
+    let h = fold_to(SUBAGENT_NO_OPT_IN, 18);
+
+    // then
+    let child_reply = h
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| {
+            item.parent_item_id.as_deref() == Some("toolu_01EaB38DeRocG1N5cYsvXqNP")
+                && matches!(item.body, ItemBody::AssistantMessage { .. })
+        })
+        .expect("the subagent's reply");
+    assert_eq!(child_reply.status, ItemStatus::Completed);
+}
+
+#[test]
+fn given_a_child_session_heard_again_in_a_later_turn_should_go_under_that_turns_subagent() {
+    // given: a finished turn whose subagent ran child session `child`
+    let h = fold(SUBAGENT);
+    assert_child_rebinds_in_the_next_turn(h);
+}
+
+#[test]
+fn given_a_turn_cancelled_while_its_subagent_ran_should_rebind_the_child_in_the_next_turn() {
+    // given: the turn ends before the subagent tool reports it is done
+    let mut h = fold_to(SUBAGENT, 22);
+    h.feed(json!({"jsonrpc":"2.0","id":5,"result":{"stopReason":"cancelled"}}));
+    assert!(
+        h.snapshot()
+            .items
+            .iter()
+            .all(|item| item.status != ItemStatus::Running)
+    );
+    assert_child_rebinds_in_the_next_turn(h);
+}
+
+fn assert_child_rebinds_in_the_next_turn(mut h: Harness) {
+    let child = "ses_db15f6cb9ffeDfASjKDwI7IFxo";
+    let root = "ses_db15f9a70ffe11Rm1x6D6gDA2G";
+
+    // when: the next turn hands the same child session more work
+    h.send(UserMessage {
+        text: "Ask it again.".into(),
+        ..Default::default()
+    });
+    h.feed(json!({"jsonrpc":"2.0","method":"session/update","params":{
+        "sessionId":root,"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_again",
+        "name":"subagent","title":"subagent","kind":"think","status":"pending",
+        "rawInput":{"agent":"general","description":"Read README first line","prompt":"Again."}}}}));
+    h.feed(
+        json!({"jsonrpc":"2.0","method":"opencode/session/child_update","params":{
+        "rootSessionId":root,"childSessionId":child,"parentSessionId":root,"depth":1,
+        "title":"Read README first line","type":"update","update":{
+            "sessionUpdate":"agent_message_chunk","messageId":"msg_again",
+            "content":{"type":"text","text":"# Demo"}}}}),
+    );
+
+    // then
+    let reply = h
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| item.id.ends_with("msg_again"))
+        .expect("the second reply");
+    assert_eq!(reply.parent_item_id.as_deref(), Some("toolu_again"));
+    assert_eq!(reply.turn_id.as_deref(), Some("turn-2"));
+}
