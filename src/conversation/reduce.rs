@@ -68,6 +68,7 @@ impl Conversation {
                             attachments: None,
                             mentions: None,
                             rewind: None,
+                            review: None,
                         },
                     );
                     item.sender.clone_from(&queued.sender);

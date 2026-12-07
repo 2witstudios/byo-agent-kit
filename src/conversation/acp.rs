@@ -1190,6 +1190,7 @@ impl AcpDriver {
                                 attachments: None,
                                 mentions: None,
                                 rewind: None,
+                                review: None,
                             },
                         ),
                     }));
@@ -2873,6 +2874,7 @@ impl Driver for AcpDriver {
                 attachments: (!message.attachments.is_empty()).then(|| message.attachments.clone()),
                 mentions: (!message.mentions.is_empty()).then(|| message.mentions.clone()),
                 rewind: None,
+                review: None,
             },
         );
         item.sender.clone_from(&message.sender);

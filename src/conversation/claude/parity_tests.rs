@@ -1981,6 +1981,7 @@ fn given_a_long_session_should_keep_its_rewind_bookkeeping_bounded() {
                 attachments: None,
                 mentions: None,
                 rewind: None,
+                review: None,
             },
         );
         driver.note_sent(&item);

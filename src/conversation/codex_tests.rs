@@ -1971,6 +1971,37 @@ fn given_review_arguments_should_start_the_recorded_review_targets() {
         assert_eq!(start["method"], "review/start", "{arguments}");
         assert_eq!(start["params"]["target"], expected, "{arguments}");
         assert_eq!(start["params"]["delivery"], "inline");
+        // The typed command is kept as the message, marked as a review.
+        let reviews: Vec<ReviewTarget> = replay
+            .snapshot()
+            .items
+            .into_iter()
+            .filter_map(|item| match item.body {
+                ItemBody::UserMessage { text, review, .. } if text == arguments => review,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            serde_json::to_value(&reviews).unwrap(),
+            json!([review_contract(&expected)]),
+            "{arguments}"
+        );
+    }
+}
+
+/// A `review/start` target in the contract's own shape.
+fn review_contract(native: &Value) -> Value {
+    match native["type"].as_str().unwrap() {
+        "uncommittedChanges" => json!({"type": "uncommitted"}),
+        "baseBranch" => json!({"type": "base_branch", "branch": native["branch"]}),
+        "commit" => {
+            let mut target = json!({"type": "commit", "sha": native["sha"]});
+            if let Some(title) = native.get("title") {
+                target["title"] = title.clone();
+            }
+            target
+        }
+        _ => json!({"type": "custom", "instructions": native["instructions"]}),
     }
 }
 
@@ -2959,7 +2990,12 @@ fn given_review_actions_should_start_codexs_recorded_review_targets() {
         assert!(replay.driver.capabilities().review_targets);
         let effects = replay
             .driver
-            .action(ActionToken(1), &ConversationAction::Review { target })
+            .action(
+                ActionToken(1),
+                &ConversationAction::Review {
+                    target: target.clone(),
+                },
+            )
             .unwrap();
         assert_eq!(
             action_results(&effects),
@@ -2970,9 +3006,11 @@ fn given_review_actions_should_start_codexs_recorded_review_targets() {
         assert_eq!(start["method"], "review/start");
         assert_eq!(start["params"]["target"], expected);
         assert_eq!(start["params"]["delivery"], "inline");
-        // The request shows as the person's message.
+        // The request shows as the person's message, marked with its target
+        // so a client can say what is being reviewed, also after a reload.
         assert!(replay.snapshot().items.iter().any(|item| matches!(
-            &item.body, ItemBody::UserMessage { text, .. } if text.starts_with("Review")
+            &item.body, ItemBody::UserMessage { text, review: Some(review), .. }
+                if text.starts_with("Review") && *review == target
         )));
     }
 }
@@ -3601,6 +3639,7 @@ fn given_an_offered_rewind_the_ledger_should_not_walk_turns_again() {
                 attachments: None,
                 mentions: None,
                 rewind: None,
+                review: None,
             },
         )
     };

@@ -28,6 +28,7 @@
 - Claude Code: `claude::sessions` lists Claude Code's saved sessions for a folder from its transcripts on disk, newest first, each with its title.
 - Forms answered through the question card accept number and integer fields as typed text, checked against the field's minimum and maximum.
 - A question (an MCP form included) or a page to open leaves an `ItemBody::Question` item once it ends, with its `QuestionOutcome` (answered, declined or cancelled) and a short summary of the answers. It is an ordinary transcript item, so it is saved and replayed with the rest. `RuntimeRequest::end` gives the events for a request ending, and every driver uses it.
+- `ItemBody::UserMessage::review` marks a message that asked for a code review with its `ReviewTarget`, so a client can show what is being reviewed while that turn runs, also after a reload. The Codex driver sets it for `/review` and the `review` action.
 - `Driver::native_id` gives a host the agent's own ID anchoring a transcript item, for actions served through the agent's own API.
 - Take items back out of the transcript after a rewind or undo with `Event::ItemsRemoved`. Items nested under them and the requests they raised are removed too. A redo restores items by sending them again.
 - Show Codex generated images as `GeneratedImage` items with the saved file and the revised prompt. When Codex could not save the file, `data_base64` carries the image inline; a host should keep it as its own copy and strip it before sharing the snapshot.

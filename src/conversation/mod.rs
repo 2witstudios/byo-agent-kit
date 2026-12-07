@@ -262,6 +262,11 @@ pub enum ItemBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         rewind: Option<Vec<String>>,
+        /// The review this message asked for (Codex `/review`): its turn is
+        /// a code review of this target. Absent for an ordinary message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        review: Option<ReviewTarget>,
     },
     AssistantMessage {
         text: String,
@@ -1804,6 +1809,44 @@ pub enum Event {
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    #[test]
+    fn given_a_review_request_should_carry_its_target_on_the_wire() {
+        let item = Item::new(
+            "user-1",
+            Some("turn-1".into()),
+            ItemStatus::Completed,
+            ItemBody::UserMessage {
+                text: "Review the changes against main".into(),
+                attachments: None,
+                mentions: None,
+                rewind: None,
+                review: Some(ReviewTarget::BaseBranch {
+                    branch: "main".into(),
+                }),
+            },
+        );
+        let wire = serde_json::to_value(&item).unwrap();
+        assert_eq!(
+            wire["review"],
+            serde_json::json!({"type": "base_branch", "branch": "main"})
+        );
+        assert_eq!(serde_json::from_value::<Item>(wire).unwrap(), item);
+        // An ordinary message leaves it out, and one without it reads as none.
+        let plain: Item = serde_json::from_value(serde_json::json!(
+            {"id": "user-2", "status": "completed", "type": "user_message", "text": "hi"}))
+        .unwrap();
+        assert!(matches!(
+            plain.body,
+            ItemBody::UserMessage { review: None, .. }
+        ));
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("review")
+                .is_none()
+        );
+    }
 
     fn asked(kind: RequestKind, url: Option<&str>) -> RuntimeRequest {
         RuntimeRequest {
