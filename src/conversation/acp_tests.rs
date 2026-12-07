@@ -2291,7 +2291,7 @@ fn assert_subagent(h: &Harness, parent: &str, child_tool: &str) {
 #[test]
 fn given_a_subagent_inside_a_subagent_should_nest_it_under_the_inner_tool_call() {
     // given: a running turn with a subagent tool (synthetic, after the
-    // opencode-subagent shapes).
+    // opencode-subagent shapes; opencode-subagent-nested has the live run).
     let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
     h.send(UserMessage {
         text: "go".into(),
@@ -2335,6 +2335,66 @@ fn given_a_subagent_inside_a_subagent_should_nest_it_under_the_inner_tool_call()
         Some("c1:inner")
     );
     assert!(top_level_replies(&h).is_empty());
+}
+
+const NESTED: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-subagent-nested.ndjson");
+
+#[test]
+fn given_opencode_running_a_subagent_inside_a_subagent_should_nest_each_under_its_own_call() {
+    // given: opencode-subagent-nested, OpenCode 2.1.3 with
+    // `experimental.subagent_depth: 2` (MOCK PROVIDER): the turn's subagent
+    // runs a subagent of its own, whose updates come at depth 2 with the
+    // first child as their parent session.
+    let frames: Vec<Value> = NESTED
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["frame"].clone())
+        .collect();
+    let first = |f: &dyn Fn(&Value) -> bool| frames.iter().find(|v| f(v)).unwrap().clone();
+    let outer = first(&|v| v["params"]["update"]["sessionUpdate"] == "tool_call")["params"]
+        ["update"]["toolCallId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inner = first(&|v| {
+        v["params"]["update"]["sessionUpdate"] == "tool_call" && v["params"]["depth"] == 1
+    })["params"]["update"]["toolCallId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deepest = first(&|v| {
+        v["params"]["depth"] == 2 && v["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+    })["params"]["update"]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let middle = first(&|v| {
+        v["params"]["depth"] == 1 && v["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+    })["params"]["update"]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // when
+    let h = fold(NESTED);
+
+    // then: the inner call sits in the outer card, the deepest reply in the
+    // inner card, and only the turn's own reply is top level.
+    assert_eq!(
+        item(&h, &inner).parent_item_id.as_deref(),
+        Some(outer.as_str())
+    );
+    let deepest = item(&h, &format!("msg:{deepest}"));
+    assert_eq!(deepest.parent_item_id.as_deref(), Some(inner.as_str()));
+    assert!(matches!(&deepest.body, ItemBody::AssistantMessage { text } if text == "leaf"));
+    assert_eq!(
+        item(&h, &format!("msg:{middle}")).parent_item_id.as_deref(),
+        Some(outer.as_str())
+    );
+    assert_eq!(
+        top_level_replies(&h),
+        vec!["outer said: inner said leaf".to_owned()]
+    );
 }
 
 const RETRY: &str = include_str!("../../tests/fixtures/conversation/live/opencode-retry.ndjson");
