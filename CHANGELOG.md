@@ -66,6 +66,9 @@
 
 ### Fixed
 
+- Claude Code: a Remote Control bridge failure reported while the launch request waits is shown if Claude exits before replying.
+- Claude Code: a fork at a reply a rewind removed is refused, instead of cutting at a record Claude discarded.
+- Claude Code: a rewind to a follow-up that joined a running turn removes the later turns even after that turn aged out of the turn list. A fork before a follow-up keeps what Claude recorded until it started, when `system/status` reports the start first.
 - Claude Code: the current mode follows the mode Claude reports on `system/status`, so an approved plan or a change made through Remote Control shows at once, not at the next turn.
 - Codex: a review's message no longer offers a rewind. Codex keeps no start boundary for a review turn, so `thread/revert` always refused it.
 - Codex: a review turn ends. Its inner turn (`rootTurnId` = the review turn) no longer replaces the turn that `turn/completed` names, which left the review running forever and blocked every later message, compaction and rewind. Review mode shows Codex's TUI banners and the review as the reply, not the reviewer's raw findings JSON.
