@@ -11,6 +11,7 @@ const USAGE_LIMIT: &str =
     include_str!("../../tests/fixtures/conversation/live/codex-usage-limit.ndjson");
 const WEB: &str = include_str!("../../tests/fixtures/conversation/live/codex-web.ndjson");
 const ELICIT: &str = include_str!("../../tests/fixtures/conversation/live/codex-elicit.ndjson");
+const SESSIONS: &str = include_str!("../../tests/fixtures/conversation/live/codex-sessions.ndjson");
 const REVIEW: &str = include_str!("../../tests/fixtures/conversation/live/codex-review.ndjson");
 
 /// The frames Codex sent in a capture, for one method.
@@ -1715,4 +1716,46 @@ fn given_review_arguments_should_start_the_recorded_review_targets() {
         assert_eq!(start["params"]["target"], expected, "{arguments}");
         assert_eq!(start["params"]["delivery"], "inline");
     }
+}
+
+#[test]
+fn given_a_reverted_thread_listed_twice_should_list_it_once_with_its_latest_state() {
+    // After thread/revert, Codex 0.173 lists the new rollout and the stale
+    // one under the same thread id.
+    let listed = frames(SESSIONS)
+        .filter(|line| line["dir"] == "in" && line["frame"]["result"]["data"].is_array())
+        .last()
+        .unwrap()["frame"]["result"]
+        .clone();
+    assert_eq!(listed["data"].as_array().unwrap().len(), 4);
+    let mut driver = CodexDriver::new(OpenOptions {
+        cwd: "/work".into(),
+        ..Default::default()
+    });
+    driver.start();
+    let request = driver
+        .list_sessions("list-1".into())
+        .unwrap()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) if frame["method"] == "thread/list" => Some(frame),
+            _ => None,
+        })
+        .unwrap();
+    let sessions = driver
+        .handle(&json!({"id": request["id"], "result": listed}))
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::NativeSessions { request_id, result } => {
+                assert_eq!(request_id, "list-1");
+                Some(result.unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let ids: Vec<&str> = sessions
+        .iter()
+        .map(|session| &session.id[session.id.len() - 6..])
+        .collect();
+    assert_eq!(ids, ["9ee52b", "85e22e", "b41f4b"]);
 }

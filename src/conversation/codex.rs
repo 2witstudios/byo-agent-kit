@@ -1077,13 +1077,13 @@ impl CodexDriver {
                 let result = match (error, result["data"].as_array()) {
                     (Some(error), _) => Err(error),
                     (None, None) => Err("Codex returned an invalid thread list.".into()),
-                    (None, Some(threads)) => Ok(threads
-                        .iter()
-                        .filter(|thread| {
+                    (None, Some(threads)) => {
+                        Ok(latest_per_thread(threads.iter().filter(|thread| {
                             thread["parentThreadId"].is_null()
                                 && thread["agentRole"].is_null()
                                 && thread["ephemeral"].as_bool() != Some(true)
-                        })
+                        }))
+                        .into_iter()
                         .filter_map(|thread| {
                             Some(NativeSession {
                                 id: thread["id"].as_str()?.to_owned(),
@@ -1096,7 +1096,8 @@ impl CodexDriver {
                                     .to_owned(),
                             })
                         })
-                        .collect()),
+                        .collect())
+                    }
                 };
                 out.push(Effect::NativeSessions { request_id, result });
             }
@@ -2838,6 +2839,23 @@ fn review_target(arguments: Option<&str>) -> Value {
         "uncommitted" if rest.is_empty() => json!({"type": "uncommittedChanges"}),
         _ => json!({"type": "custom", "instructions": arguments}),
     }
+}
+
+/// One entry per thread id, the most recently updated, where it first
+/// appears. After `thread/revert` Codex 0.173 lists both the new rollout and
+/// the stale one under the same id.
+fn latest_per_thread<'a>(threads: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
+    let mut kept: Vec<&Value> = Vec::new();
+    for thread in threads {
+        match kept.iter_mut().find(|seen| seen["id"] == thread["id"]) {
+            Some(seen) if thread["updatedAt"].as_i64() > seen["updatedAt"].as_i64() => {
+                *seen = thread;
+            }
+            Some(_) => {}
+            None => kept.push(thread),
+        }
+    }
+    kept
 }
 
 fn id_key(id: &Value) -> Option<String> {
