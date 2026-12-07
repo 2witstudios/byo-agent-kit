@@ -2115,6 +2115,44 @@ fn given_a_reverted_thread_listed_twice_should_list_it_once_with_its_latest_stat
         sessions[0].created_at_ms,
         Some(first["createdAt"].as_i64().unwrap() * 1000)
     );
+
+    // and whichever row comes first, the newer rollout is the one kept: the
+    // capture lists it first, so the stale one goes first here as well.
+    let rows = listed["data"].as_array().unwrap();
+    let twice = rows
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .find(|id| rows.iter().filter(|row| row["id"] == *id).count() == 2)
+        .unwrap();
+    let newest = rows
+        .iter()
+        .filter(|row| row["id"] == twice)
+        .map(|row| row["updatedAt"].as_i64().unwrap())
+        .max()
+        .unwrap();
+    let mut stale_first = rows.clone();
+    stale_first.sort_by_key(|row| (row["id"] != twice, row["updatedAt"].as_i64()));
+    assert_ne!(stale_first[0]["updatedAt"].as_i64(), Some(newest));
+    let request = driver
+        .list_sessions("list-2".into())
+        .unwrap()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) if frame["method"] == "thread/list" => Some(frame),
+            _ => None,
+        })
+        .unwrap();
+    let sessions = driver
+        .handle(&json!({"id": request["id"], "result": {"data": stale_first}}))
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::NativeSessions { result, .. } => Some(result.unwrap()),
+            _ => None,
+        })
+        .unwrap();
+    let kept: Vec<_> = sessions.iter().filter(|s| s.id == twice).collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].updated_at_ms, Some(newest * 1000));
 }
 
 #[test]
