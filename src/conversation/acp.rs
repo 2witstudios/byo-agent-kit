@@ -454,18 +454,6 @@ impl AcpDriver {
         }
     }
 
-    /// The agent's own message ID anchoring an item, for a route that acts
-    /// on the agent's session (OpenCode undo through its server API). A reply
-    /// or reasoning item gives its own message ID. A user item gives its own
-    /// when the session was replayed, and otherwise the first reply's of its
-    /// turn, because ACP sends no user message ID on a live turn. OpenCode's
-    /// IDs are time-ordered, so that turn's user message is the greatest user
-    /// ID below it. None when the turn sent no text, or for items from an
-    /// earlier process whose history was not replayed.
-    pub fn native_id(&self, item_id: &str) -> Option<String> {
-        self.native_ids.get(item_id).cloned()
-    }
-
     /// Ask OpenCode for its session list to learn the title it generated.
     /// A lookup has its own string id, outside the numbered calls, and runs
     /// until the generated title is seen: after a turn ends and as the next
@@ -2926,6 +2914,18 @@ impl Driver for AcpDriver {
 
     fn session_opened(&self) -> bool {
         self.session_id.is_some() && !self.broken()
+    }
+
+    /// The agent's own message ID anchoring an item, for a route that acts
+    /// on the agent's session (OpenCode undo through its server API). A reply
+    /// or reasoning item gives its own message ID. A user item gives its own
+    /// when the session was replayed, and otherwise the first reply's of its
+    /// turn, because ACP sends no user message ID on a live turn. OpenCode's
+    /// IDs are time-ordered, so that turn's user message is the greatest user
+    /// ID below it. None when the turn sent no text, or for items from an
+    /// earlier process whose history was not replayed.
+    fn native_id(&self, item_id: &str) -> Option<String> {
+        self.native_ids.get(item_id).cloned()
     }
 
     /// `fork` answers at once: the host opens a new chat whose driver copies
