@@ -25,11 +25,23 @@ use super::{
     EffortOption, Event, FailureKind, FileChange, FileChangeKind, Item, ItemBody, ItemStatus,
     ModeOption, ModelOption, NoticeLevel, OpenOptions, OptionKind, PermissionMode, PlanEntry,
     PlanStatus, RequestKind, RequestOption, RequestStatus, RuntimeRequest, SendIds, SessionCommand,
-    SessionInfoUpdate, Thread, TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage,
+    SessionInfoUpdate, SubagentProgress, Thread, TokenCounts, ToolCategory, TurnStatus, Usage,
+    UserMessage,
 };
 
 /// The agent's own name for its compaction metadata (OpenCode).
 const COMPACTION_META: &str = "opencode/compaction";
+
+/// OpenCode marks every update from a subagent's child session with this
+/// `_meta` key: `{id, parentID, depth, title}`.
+const CHILD_SESSION_META: &str = "opencode/child-session";
+/// The client capability (`_meta`) that asks OpenCode to send child-session
+/// updates as [`CHILD_UPDATE`] notifications, with the child's status.
+const CHILD_UPDATES_OPT_IN: &str = "opencode/child-session-updates";
+/// OpenCode's notification for one child-session event:
+/// `{rootSessionId, childSessionId, parentSessionId, depth, title, type}`,
+/// with `status` or a session `update` (`opencode-subagent` lines 15–22).
+const CHILD_UPDATE: &str = "opencode/session/child_update";
 
 /// Errors that mean the agent's service is still starting, not that the
 /// session cannot be opened. OpenCode 2.1.3 waits 5 seconds for its plugins
@@ -106,6 +118,24 @@ struct Tool {
     diffs: Vec<Value>,
     locations: Value,
     turn_id: Option<String>,
+    /// The subagent item this tool ran under (a child session's tool).
+    parent_item: Option<String>,
+    /// The child session this tool ran in, `None` in the chat's own session.
+    session: Option<String>,
+    /// For a subagent tool: the child session bound to it, and what it did.
+    child: Option<String>,
+    progress: Option<SubagentProgress>,
+    /// Order seen, to bind a child to the latest subagent when no title matches.
+    seq: u64,
+}
+
+/// A subagent's child session (OpenCode).
+struct Child {
+    /// The subagent tool call (a key of `tools`) and its item ID.
+    parent_tool: Option<String>,
+    parent_item: Option<String>,
+    message: Option<OpenMessage>,
+    tools: std::collections::HashSet<String>,
 }
 
 struct OpenMessage {
@@ -113,6 +143,7 @@ struct OpenMessage {
     native_id: String,
     reasoning: bool,
     text: String,
+    parent: Option<String>,
 }
 
 struct Pending {
@@ -175,6 +206,8 @@ pub struct AcpDriver {
     next_id: u64,
     calls: HashMap<u64, Call>,
     tools: HashMap<String, Tool>,
+    tool_seq: u64,
+    children: HashMap<String, Child>,
     message: Option<OpenMessage>,
     message_seq: u64,
     pending: HashMap<String, Pending>,
@@ -242,6 +275,8 @@ impl AcpDriver {
             next_id: 0,
             calls: HashMap::new(),
             tools: HashMap::new(),
+            tool_seq: 0,
+            children: HashMap::new(),
             message: None,
             message_seq: 0,
             pending: HashMap::new(),
@@ -552,7 +587,7 @@ impl AcpDriver {
                 turn_id: self.turn(),
                 status,
                 body,
-                parent_item_id: None,
+                parent_item_id: open.parent.clone(),
                 sender: None,
                 started_at_ms: None,
                 ended_at_ms: None,
@@ -561,6 +596,16 @@ impl AcpDriver {
     }
 
     fn chunk(&mut self, update: &Value, reasoning: bool, out: &mut Vec<Effect>) {
+        self.chunk_under(update, reasoning, None, out);
+    }
+
+    fn chunk_under(
+        &mut self,
+        update: &Value,
+        reasoning: bool,
+        parent: Option<String>,
+        out: &mut Vec<Effect>,
+    ) {
         let text = content_text(&update["content"]);
         if text.is_empty() {
             return;
@@ -596,20 +641,38 @@ impl AcpDriver {
             native_id: native.to_owned(),
             reasoning,
             text,
+            parent,
         };
         out.push(self.message_item(&open, ItemStatus::Running));
         self.message = Some(open);
     }
 
     fn tool_update(&mut self, update: &Value, out: &mut Vec<Effect>) {
+        self.tool_update_in(update, None, out);
+    }
+
+    /// A tool call in the chat's own session, or (`child`: its session and
+    /// subagent item) in a subagent's child session.
+    fn tool_update_in(
+        &mut self,
+        update: &Value,
+        child: Option<(String, Option<String>)>,
+        out: &mut Vec<Effect>,
+    ) {
         let id = str_at(update, "toolCallId").to_owned();
         if id.is_empty() {
             return;
         }
         self.close_message(out);
         let turn_id = self.turn();
+        self.tool_seq += 1;
+        let seq = self.tool_seq;
+        let (session, parent_item) = child.unzip();
         let tool = self.tools.entry(id.clone()).or_insert_with(|| Tool {
             turn_id,
+            session,
+            parent_item: parent_item.flatten(),
+            seq,
             ..Tool::default()
         });
         for (key, slot) in [
@@ -697,18 +760,21 @@ impl AcpDriver {
             }
             _ => {}
         }
+        let child = &update["_meta"][CHILD_SESSION_META];
         if self.replaying {
-            if self.replay.is_some() {
+            // A subagent's frames are not the chat's own history.
+            if self.replay.is_some() && !child.is_object() {
                 self.replay_update(update);
             }
             return;
         }
         // The first update after a prompt shows the agent has taken it.
-        if let Some((event, stop_held)) = self.turns.acknowledge() {
-            out.push(event);
-            if stop_held {
-                out.extend(self.interrupt());
-            }
+        self.acknowledge(out);
+        if child.is_object() {
+            let child_id = str_at(child, "id").to_owned();
+            let parent = str_at(child, "parentID").to_owned();
+            let title = str_at(child, "title").to_owned();
+            return self.child_update(&child_id, &parent, &title, update, out);
         }
         match str_at(update, "sessionUpdate") {
             "agent_message_chunk" => self.chunk(update, false, out),
@@ -748,6 +814,162 @@ impl AcpDriver {
                 }));
             }
             _ => {}
+        }
+    }
+
+    fn acknowledge(&mut self, out: &mut Vec<Effect>) {
+        if let Some((event, stop_held)) = self.turns.acknowledge() {
+            out.push(event);
+            if stop_held {
+                out.extend(self.interrupt());
+            }
+        }
+    }
+
+    /// OpenCode's `opencode/session/child_update` notification.
+    fn child_notification(&mut self, params: &Value, out: &mut Vec<Effect>) {
+        if self.replaying
+            || self.session_id.is_none()
+            || self.session_id.as_deref() != params["rootSessionId"].as_str()
+        {
+            return;
+        }
+        self.acknowledge(out);
+        let child_id = str_at(params, "childSessionId").to_owned();
+        let parent = str_at(params, "parentSessionId").to_owned();
+        let title = str_at(params, "title").to_owned();
+        match str_at(params, "type") {
+            "update" => self.child_update(&child_id, &parent, &title, &params["update"], out),
+            "status" => {
+                self.bind_child(&child_id, &parent, &title);
+                if matches!(
+                    str_at(params, "status"),
+                    "completed" | "failed" | "cancelled"
+                ) {
+                    self.close_child_message(&child_id, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The subagent item a child session's work goes under. A child is bound
+    /// to the subagent tool call in its parent session whose description is
+    /// the child's title, else to the latest one not yet bound: OpenCode
+    /// names no tool call in child frames, and the tool's
+    /// `rawOutput.metadata.sessionID` only arrives once it is done.
+    fn bind_child(&mut self, child_id: &str, parent: &str, title: &str) -> Option<String> {
+        if child_id.is_empty() {
+            return None;
+        }
+        if let Some(child) = self.children.get(child_id) {
+            return child.parent_item.clone();
+        }
+        let root = self.session_id.as_deref();
+        let in_parent = |tool: &Tool| match &tool.session {
+            None => root == Some(parent),
+            Some(session) => session == parent,
+        };
+        let open = |tool: &Tool| is_subagent(tool) && tool.child.is_none() && in_parent(tool);
+        let candidates = self.tools.iter().filter(|(_, tool)| open(tool));
+        let by_title = candidates
+            .clone()
+            .filter(|(_, tool)| !title.is_empty() && subagent_title(tool) == title)
+            .max_by_key(|(_, tool)| tool.seq);
+        let bound = by_title
+            .or_else(|| candidates.max_by_key(|(_, tool)| tool.seq))
+            .map(|(id, _)| id.clone());
+        let parent_item = bound.as_ref().map(|id| scoped(&self.options.id_scope, id));
+        if let Some(id) = &bound
+            && let Some(tool) = self.tools.get_mut(id)
+        {
+            tool.child = Some(child_id.to_owned());
+        }
+        self.children.insert(
+            child_id.to_owned(),
+            Child {
+                parent_tool: bound,
+                parent_item: parent_item.clone(),
+                message: None,
+                tools: Default::default(),
+            },
+        );
+        parent_item
+    }
+
+    /// One session update from a subagent's child session.
+    fn child_update(
+        &mut self,
+        child_id: &str,
+        parent: &str,
+        title: &str,
+        update: &Value,
+        out: &mut Vec<Effect>,
+    ) {
+        let parent_item = self.bind_child(child_id, parent, title);
+        let Some(child) = self.children.get_mut(child_id) else {
+            return;
+        };
+        // The child's own open message stands in for the chat's while its
+        // frames are handled, so neither closes the other.
+        let own = std::mem::replace(&mut self.message, child.message.take());
+        match str_at(update, "sessionUpdate") {
+            "agent_message_chunk" => self.chunk_under(update, false, parent_item.clone(), out),
+            "agent_thought_chunk" => self.chunk_under(update, true, parent_item.clone(), out),
+            "tool_call" | "tool_call_update" => {
+                let tool_id = str_at(update, "toolCallId").to_owned();
+                self.tool_update_in(
+                    update,
+                    Some((child_id.to_owned(), parent_item.clone())),
+                    out,
+                );
+                self.child_progress(child_id, &tool_id, update, out);
+            }
+            _ => {}
+        }
+        let message = std::mem::replace(&mut self.message, own);
+        if let Some(child) = self.children.get_mut(child_id) {
+            child.message = message;
+        }
+    }
+
+    /// Count a child's tool call into its subagent's progress.
+    fn child_progress(
+        &mut self,
+        child_id: &str,
+        tool_id: &str,
+        update: &Value,
+        out: &mut Vec<Effect>,
+    ) {
+        let Some(child) = self.children.get_mut(child_id) else {
+            return;
+        };
+        child.tools.insert(tool_id.to_owned());
+        let uses = child.tools.len() as u32;
+        let Some(parent) = child.parent_tool.clone() else {
+            return;
+        };
+        let Some(tool) = self.tools.get_mut(&parent) else {
+            return;
+        };
+        let progress = tool.progress.get_or_insert_with(SubagentProgress::default);
+        progress.tool_uses = Some(uses);
+        let name = str_at(update, "name");
+        if !name.is_empty() {
+            progress.last_tool = Some(name.to_owned());
+        }
+        out.push(Effect::event(Event::Item {
+            item: tool_item(&scoped(&self.options.id_scope, &parent), tool),
+        }));
+    }
+
+    fn close_child_message(&mut self, child_id: &str, out: &mut Vec<Effect>) {
+        if let Some(open) = self
+            .children
+            .get_mut(child_id)
+            .and_then(|child| child.message.take())
+        {
+            out.push(self.message_item(&open, ItemStatus::Completed));
         }
     }
 
@@ -2064,6 +2286,9 @@ impl Driver for AcpDriver {
                 // client that declares form elicitation; otherwise it
                 // cancels them and tells the model to guess.
                 "elicitation": {"form": {}},
+                // OpenCode: subagent activity as `CHILD_UPDATE` notifications
+                // with the child's status. Other agents ignore the key.
+                "_meta": {CHILD_UPDATES_OPT_IN: true},
             },
             "clientInfo": self.client_info,
         });
@@ -2120,6 +2345,7 @@ impl Driver for AcpDriver {
                 "error": {"code": -32601, "message": "not supported by this client"},
             }))),
             (Some("session/update"), None) => self.update(&frame["params"], &mut out),
+            (Some(CHILD_UPDATE), None) => self.child_notification(&frame["params"], &mut out),
             (Some(_), None) => {}
             (None, Some(_)) => self.response(frame, &mut out),
             (None, None) => {}
@@ -2569,6 +2795,24 @@ fn is_web_search(tool: &Tool) -> bool {
         && !first(&tool.raw_input, &["query", "q"]).is_empty()
 }
 
+/// A tool that hands work to a subagent: OpenCode's `subagent` (its task
+/// tool, kind `think`, `rawInput {agent, description, prompt}`).
+fn is_subagent(tool: &Tool) -> bool {
+    tool.name == "subagent"
+        || (tool.kind == "think"
+            && !str_at(&tool.raw_input, "prompt").is_empty()
+            && !first(&tool.raw_input, &["agent", "subagent_type"]).is_empty())
+}
+
+fn subagent_title(tool: &Tool) -> &str {
+    let description = str_at(&tool.raw_input, "description");
+    if description.is_empty() {
+        &tool.title
+    } else {
+        description
+    }
+}
+
 fn tool_item(id: &str, tool: &Tool) -> Item {
     let status = match tool.status.as_str() {
         "completed" => ItemStatus::Completed,
@@ -2651,6 +2895,14 @@ fn tool_item(id: &str, tool: &Tool) -> Item {
             }
             ItemBody::FileChange { changes }
         }
+        _ if is_subagent(tool) => ItemBody::Subagent {
+            title: subagent_title(tool).to_owned(),
+            agent: Some(first(&tool.raw_input, &["agent", "subagent_type"]))
+                .filter(|agent| !agent.is_empty())
+                .map(str::to_owned),
+            progress: tool.progress.clone(),
+            duration_ms: None,
+        },
         _ if is_web_search(tool) => ItemBody::WebSearch {
             query: first(&tool.raw_input, &["query", "q"]).to_owned(),
             results: Vec::new(),
@@ -2678,7 +2930,7 @@ fn tool_item(id: &str, tool: &Tool) -> Item {
         turn_id: tool.turn_id.clone(),
         status,
         body,
-        parent_item_id: None,
+        parent_item_id: tool.parent_item.clone(),
         sender: None,
         started_at_ms: None,
         ended_at_ms: None,

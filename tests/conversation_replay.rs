@@ -157,8 +157,10 @@ impl Replay {
                 && capabilities.get("terminal").is_some()
             {
                 // ACP client capabilities declared since the capture: form
-                // questions (OpenCode asks no question without it).
+                // questions (OpenCode asks no question without it) and
+                // OpenCode's child-session updates.
                 capabilities["elicitation"] = json!({"form": {}});
+                capabilities["_meta"] = json!({"opencode/child-session-updates": true});
             }
             assert_eq!(
                 written, expected,

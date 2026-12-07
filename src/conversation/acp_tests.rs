@@ -614,9 +614,10 @@ impl Harness {
 }
 
 /// Client capabilities the driver declares that the older captures
-/// (2026-12-01) did not: form questions.
+/// (2026-12-01) did not: form questions and OpenCode's child-session updates.
 fn added_client_capabilities(recorded: &mut Value) {
     recorded["elicitation"] = json!({"form": {}});
+    recorded["_meta"] = json!({"opencode/child-session-updates": true});
 }
 
 fn opencode_agent() -> Value {
@@ -2026,4 +2027,180 @@ fn given_an_agent_without_session_listing_should_not_offer_the_list_sessions_act
         "protocolVersion":1,"agentCapabilities":{"loadSession":true}
     }}));
     assert!(!h.driver.capabilities().list_sessions);
+}
+
+const SUBAGENT: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-subagent.ndjson");
+const SUBAGENT_NO_OPT_IN: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-subagent-no-opt-in.ndjson");
+
+/// Fold a parity capture (2026-12-07) through a fresh driver: every frame
+/// the agent sent, and the person's `send` and `set_model` / `set_effort`
+/// calls. What the driver writes is not compared: those captures were made
+/// by a client that sends requests in its own order.
+fn fold(fixture: &str) -> Harness {
+    let mut h = Harness::new(options());
+    for line in fixture.lines() {
+        let line: Value = serde_json::from_str(line).unwrap();
+        match line["call"].as_str() {
+            Some("send") => h.send(UserMessage {
+                text: line["text"].as_str().unwrap().to_owned(),
+                ..Default::default()
+            }),
+            Some("set_model") => {
+                let effects =
+                    Driver::set_model(&mut h.driver, line["model"].as_str().unwrap()).unwrap();
+                h.absorb(effects);
+            }
+            Some(_) => {}
+            None if line["dir"] == "in" => h.feed(line["frame"].clone()),
+            None => {}
+        }
+    }
+    h
+}
+
+fn item<'a>(h: &'a Harness, id: &str) -> &'a crate::conversation::Item {
+    h.snapshot()
+        .items
+        .iter()
+        .find(|item| item.id == id)
+        .unwrap_or_else(|| panic!("no item {id}"))
+}
+
+fn top_level_replies(h: &Harness) -> Vec<String> {
+    h.snapshot()
+        .items
+        .iter()
+        .filter(|item| item.parent_item_id.is_none())
+        .filter_map(|item| match &item.body {
+            ItemBody::AssistantMessage { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn given_any_acp_chat_should_ask_for_opencode_child_session_updates() {
+    let h = Harness::new(options());
+    assert_eq!(
+        h.writes[0]["params"]["clientCapabilities"]["_meta"]["opencode/child-session-updates"],
+        true
+    );
+}
+
+#[test]
+fn given_an_opencode_subagent_with_child_updates_should_show_it_as_a_subagent_with_its_own_items() {
+    // given / when
+    let h = fold(SUBAGENT);
+
+    // then
+    let parent = "toolu_01TU1xCpUqsYAk6j5T3msa2K";
+    assert_subagent(
+        &h,
+        parent,
+        "ses_db15f6cb9ffeDfASjKDwI7IFxo:toolu_013HWUKHSM5f1HLEXm8L5VWy",
+    );
+}
+
+#[test]
+fn given_an_opencode_subagent_without_child_updates_should_still_keep_its_output_out_of_the_reply()
+{
+    // given / when: child frames arrive as the parent's own session/update.
+    let h = fold(SUBAGENT_NO_OPT_IN);
+
+    // then
+    assert_subagent(
+        &h,
+        "toolu_01EaB38DeRocG1N5cYsvXqNP",
+        "ses_db1238a61ffe2HNOuG1XbjfGvk:toolu_01Xo8rHTDoKERUduc6aVNwgU",
+    );
+}
+
+fn assert_subagent(h: &Harness, parent: &str, child_tool: &str) {
+    let card = item(h, parent);
+    assert_eq!(card.status, ItemStatus::Completed);
+    match &card.body {
+        ItemBody::Subagent {
+            title,
+            agent,
+            progress,
+            ..
+        } => {
+            assert_eq!(title, "Read README first line");
+            assert_eq!(agent.as_deref(), Some("general"));
+            let progress = progress.as_ref().expect("live progress");
+            assert_eq!(progress.tool_uses, Some(1));
+            assert_eq!(progress.last_tool.as_deref(), Some("read"));
+        }
+        other => panic!("not a subagent: {other:?}"),
+    }
+    let tool = item(h, child_tool);
+    assert_eq!(tool.parent_item_id.as_deref(), Some(parent));
+    assert_eq!(tool.status, ItemStatus::Completed);
+    let child_replies: Vec<_> = h
+        .snapshot()
+        .items
+        .iter()
+        .filter(|item| item.parent_item_id.as_deref() == Some(parent))
+        .filter_map(|item| match &item.body {
+            ItemBody::AssistantMessage { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(child_replies, vec!["# Demo"]);
+    assert_eq!(top_level_replies(h), vec!["# Demo".to_owned()]);
+    assert_eq!(
+        h.snapshot().turn.as_ref().unwrap().status,
+        TurnStatus::Completed
+    );
+}
+
+#[test]
+fn given_a_subagent_inside_a_subagent_should_nest_it_under_the_inner_tool_call() {
+    // given: a running turn with a subagent tool (synthetic, after the
+    // opencode-subagent shapes).
+    let mut h = Harness::open(options(), opencode_agent(), json!({}));
+    h.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+    let subagent = |id: &str, description: &str| {
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "name": "subagent",
+            "kind": "think", "status": "in_progress",
+            "rawInput": {"agent": "general", "description": description, "prompt": "p"}})
+    };
+    h.update(subagent("outer", "Outer"));
+    let child = |id: &str, parent: &str, depth: u8, title: &str, update: Value| {
+        json!({"jsonrpc": "2.0", "method": "opencode/session/child_update", "params": {
+            "rootSessionId": SESSION, "childSessionId": id, "parentSessionId": parent,
+            "depth": depth, "title": title, "type": "update", "update": update}})
+    };
+
+    // when
+    h.feed(child("c1", SESSION, 1, "Outer", {
+        let mut inner = subagent("c1:inner", "Inner");
+        inner["_meta"] = json!({"opencode/child-session": {"id": "c1"}});
+        inner
+    }));
+    h.feed(child(
+        "c2",
+        "c1",
+        2,
+        "Inner",
+        json!({
+        "sessionUpdate": "agent_message_chunk", "messageId": "m2",
+        "content": {"type": "text", "text": "deep"}}),
+    ));
+
+    // then
+    assert_eq!(
+        item(&h, "c1:inner").parent_item_id.as_deref(),
+        Some("outer")
+    );
+    assert_eq!(
+        item(&h, "msg:m2").parent_item_id.as_deref(),
+        Some("c1:inner")
+    );
+    assert!(top_level_replies(&h).is_empty());
 }
