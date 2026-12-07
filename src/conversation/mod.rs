@@ -637,6 +637,9 @@ impl RuntimeRequest {
     }
 }
 
+/// What a secret question's answer shows as in the transcript.
+pub const SECRET_ANSWER: &str = "(hidden)";
+
 /// Declined or cancelled by the option's kind, whatever input came with it
 /// (the driver sends the refusal); otherwise answered with the answers (or
 /// typed text). An empty decision declines, as an MCP form takes it.
@@ -656,12 +659,23 @@ fn question_outcome(request: &RuntimeRequest, decision: &Decision) -> (QuestionO
     if let Some(outcome) = refusal {
         return (outcome, String::new());
     }
+    // A secret question's answer never reaches the transcript, nor does
+    // typed text when any question is secret: it may be that answer.
+    let secret = |id: &str| request.questions.iter().any(|q| q.id == id && q.secret);
     let answers: Vec<&str> = decision
         .answers
-        .values()
-        .flatten()
-        .map(|answer| answer.trim())
-        .filter(|answer| !answer.is_empty())
+        .iter()
+        .flat_map(|(id, answers)| {
+            let shown = answers
+                .iter()
+                .map(|answer| answer.trim())
+                .filter(|answer| !answer.is_empty());
+            if secret(id) {
+                shown.take(1).map(|_| SECRET_ANSWER).collect::<Vec<_>>()
+            } else {
+                shown.collect()
+            }
+        })
         .collect();
     if !answers.is_empty() {
         return (QuestionOutcome::Answered, answers.join(", "));
@@ -672,7 +686,12 @@ fn question_outcome(request: &RuntimeRequest, decision: &Decision) -> (QuestionO
         .map(str::trim)
         .filter(|t| !t.is_empty())
     {
-        return (QuestionOutcome::Answered, text.to_owned());
+        let shown = if request.questions.iter().any(|q| q.secret) {
+            SECRET_ANSWER
+        } else {
+            text
+        };
+        return (QuestionOutcome::Answered, shown.to_owned());
     }
     if decision.option_id.is_none() {
         return (QuestionOutcome::Declined, String::new());
@@ -1940,6 +1959,60 @@ mod contract_tests {
             } => (outcome, summary),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn given_a_secret_question_should_keep_its_answer_and_typed_text_out_of_the_transcript() {
+        // given: one secret question beside a plain one
+        let question = |id: &str, secret: bool| Question {
+            id: id.into(),
+            header: String::new(),
+            question: id.into(),
+            options: Vec::new(),
+            multi_select: false,
+            allow_custom: true,
+            secret,
+        };
+        let mut request = asked(RequestKind::Question, None);
+        request.questions = vec![question("key", true), question("region", false)];
+        let answered = Decision {
+            answers: [
+                ("key".to_owned(), vec!["hunter2".to_owned()]),
+                ("region".to_owned(), vec!["eu-west".to_owned()]),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let typed = Decision {
+            text: Some("hunter2".into()),
+            ..Default::default()
+        };
+
+        // when: it ends through the public helpers
+        let (outcome, summary) = ended(&request, Some(answered.clone()));
+        let kept = serde_json::to_string(&request.clone().end(Some(&answered))).unwrap()
+            + &serde_json::to_string(&request.clone().end(Some(&typed))).unwrap();
+
+        // then: answered, the plain answer shown, the secret one hidden
+        assert_eq!(outcome, QuestionOutcome::Answered);
+        assert!(summary.contains("eu-west"), "{summary}");
+        assert!(summary.contains(SECRET_ANSWER), "{summary}");
+        assert!(!kept.contains("hunter2"), "{kept}");
+        assert_eq!(
+            ended(&request, Some(typed)),
+            (QuestionOutcome::Answered, SECRET_ANSWER.to_owned())
+        );
+        // while typed text to a request without secrets stays visible
+        let mut plain = request.clone();
+        plain.questions[0].secret = false;
+        let typed = Decision {
+            text: Some("hello".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            ended(&plain, Some(typed)),
+            (QuestionOutcome::Answered, "hello".to_owned())
+        );
     }
 
     #[test]

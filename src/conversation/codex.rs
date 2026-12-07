@@ -3961,12 +3961,11 @@ impl Driver for CodexDriver {
             json!({"id": pending.rpc_id, "result": result}),
         )];
         // Codex gets the answer; the transcript keeps only that a secret
-        // question (`isSecret`) was answered, never what was typed.
-        let shown = shown_decision(&pending.params, decision);
+        // question (`isSecret`) was answered: `end` masks it.
         out.extend(
             pending
                 .request
-                .end(Some(&shown))
+                .end(Some(decision))
                 .into_iter()
                 .map(Effect::event),
         );
@@ -4408,33 +4407,6 @@ fn legacy_approvals() -> Vec<RequestOption> {
 }
 
 /// What a secret answer shows as in the transcript.
-const SECRET_ANSWER: &str = "(hidden)";
-
-/// `decision` as the transcript may keep it: the answers to the questions
-/// Codex marked `isSecret` are masked, and so is typed text when any is.
-fn shown_decision(params: &Value, decision: &Decision) -> Decision {
-    let secret: HashSet<&str> = params["questions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|q| q["isSecret"].as_bool().unwrap_or(false))
-        .map(|q| str_at(q, "id"))
-        .collect();
-    if secret.is_empty() {
-        return decision.clone();
-    }
-    let mut shown = decision.clone();
-    for (id, answers) in &mut shown.answers {
-        if secret.contains(id.as_str()) {
-            *answers = vec![SECRET_ANSWER.to_owned()];
-        }
-    }
-    if shown.text.is_some() {
-        shown.text = Some(SECRET_ANSWER.to_owned());
-    }
-    shown
-}
-
 fn question(q: &Value) -> Question {
     Question {
         id: str_at(q, "id").to_owned(),
