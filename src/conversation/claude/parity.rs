@@ -153,6 +153,9 @@ struct Sent {
     /// The `uuid` of Claude's last assistant record before it: where a fork
     /// "before this message" resumes (`--resume-session-at`).
     before: Option<String>,
+    /// Its turn left the started turns the driver keeps: every turn still
+    /// kept started after it.
+    turn_aged_out: bool,
 }
 
 /// Where a conversation rewind cuts, fixed when it is asked for, so it
@@ -765,7 +768,12 @@ impl ClaudeDriver {
                         }
                     ));
                 }
-                self.conversation_rewound(&item_id, &option, cutoff, out);
+                // The record the conversation now ends at, as Claude says
+                // (`claude-rewind:169`); null when nothing is left before it.
+                let preceding = reply
+                    .get("precedingAssistantUuid")
+                    .map(|uuid| uuid.as_str().filter(|u| !u.is_empty()).map(str::to_owned));
+                self.conversation_rewound(&item_id, &option, cutoff, preceding, out);
                 done
             }
             ActionAsk::StopTask => done,
@@ -874,6 +882,7 @@ impl ClaudeDriver {
         item_id: &str,
         option: &str,
         cutoff: Box<Cutoff>,
+        preceding: Option<Option<String>>,
         out: &mut Vec<Effect>,
     ) {
         let text = match &cutoff.sent.item.body {
@@ -882,8 +891,9 @@ impl ClaudeDriver {
         };
         // The message, what followed it in its turn and every turn after
         // it: Claude no longer has them (`claude-rewind:169`).
-        // A fork after this point resumes from what Claude still has.
-        self.parity.last_assistant_uuid = cutoff.sent.before.clone();
+        // A fork after this point resumes from what Claude still has: the
+        // record Claude names, else the one seen before the message.
+        self.parity.last_assistant_uuid = preceding.unwrap_or_else(|| cutoff.sent.before.clone());
         let parity = &self.parity;
         let target_turn = cutoff.sent.item.turn_id.as_ref();
         let turns_before = cutoff
@@ -957,6 +967,11 @@ impl ClaudeDriver {
                     {
                         self.parity.turn_ids.remove(&old);
                         self.parity.turns_dropped += 1;
+                        for sent in self.parity.sent.values_mut() {
+                            if sent.item.turn_id.as_ref() == Some(&old) {
+                                sent.turn_aged_out = true;
+                            }
+                        }
                     }
                 }
                 Event::Item { item } if self.parity.shown_ids.insert(item.id.clone()) => {
@@ -1018,12 +1033,17 @@ impl ClaudeDriver {
                     .iter()
                     .position(|(id, _)| id == item_id)
                     .map_or(shown_before, |at| parity.shown_dropped + at);
-                let turn_at = sent
-                    .item
-                    .turn_id
-                    .as_ref()
-                    .and_then(|turn| parity.turn_order.iter().position(|t| t == turn))
-                    .map(|at| parity.turns_dropped + at);
+                // A turn that aged out came before every turn still kept;
+                // a message with no turn leaves the turns alone.
+                let turn_at = if sent.turn_aged_out {
+                    parity.turns_dropped.checked_sub(1)
+                } else {
+                    sent.item
+                        .turn_id
+                        .as_ref()
+                        .and_then(|turn| parity.turn_order.iter().position(|t| t == turn))
+                        .map(|at| parity.turns_dropped + at)
+                };
                 let cutoff = Box::new(Cutoff {
                     sent,
                     item_at,
@@ -1215,6 +1235,7 @@ impl ClaudeDriver {
             Sent {
                 item: item.clone(),
                 before,
+                turn_aged_out: false,
             },
         );
     }
@@ -1235,6 +1256,15 @@ impl ClaudeDriver {
             parity.shown.len().max(parity.shown_ids.len()),
             parity.turn_order.len().max(parity.turn_ids.len()),
         )
+    }
+
+    /// Claude started a handed message: a fork "before" it keeps whatever
+    /// Claude recorded since it was handed over.
+    pub(super) fn sent_started(&mut self, id: &str) {
+        let latest = self.parity.last_assistant_uuid.clone();
+        if let Some(sent) = self.parity.sent.get_mut(id) {
+            sent.before = latest;
+        }
     }
 
     /// A follow-up that joined a running turn belongs to that turn.

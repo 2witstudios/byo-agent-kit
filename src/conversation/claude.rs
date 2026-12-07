@@ -939,6 +939,9 @@ impl ClaudeDriver {
         let Some(at) = self.handed.iter().position(|m| m.ids.message_id == uuid) else {
             return;
         };
+        if str_at(frame, "state") == "started" {
+            self.sent_started(uuid);
+        }
         match str_at(frame, "state") {
             "queued" => self.handed[at].native_queued = true,
             "started" if self.handed[at].follow_up_turn.is_some() => {

@@ -2041,6 +2041,53 @@ fn given_a_second_rewind_while_one_runs_should_refuse_it_and_answer_the_first() 
 }
 
 #[test]
+fn given_claude_confirms_a_rewind_should_fork_from_the_record_it_names() {
+    // given: the conversation rewound to the second message
+    // (`claude-rewind:169`), with Claude's reply naming the record before it,
+    // naming none, or leaving the field out
+    for (preceding, expected) in [
+        (
+            Some(json!("confirmed-by-claude")),
+            Some("confirmed-by-claude"),
+        ),
+        (Some(Value::Null), None),
+        (None, Some("9d67a3f2-a586-4a90-9cc6-a40fc948d686")),
+    ] {
+        let (mut replay, reply) = rewind_ready();
+        replay.act(
+            "rewind",
+            ConversationAction::Rewind {
+                item_id: FIRST_MESSAGE.into(),
+                option_id: REWIND_CONVERSATION.into(),
+            },
+        );
+        let id = replay.written("rewind_conversation")[0]["request_id"].clone();
+        let mut frame = reply(169, &id);
+        let answer = frame["response"]["response"].as_object_mut().unwrap();
+        match &preceding {
+            Some(value) => answer.insert("precedingAssistantUuid".into(), value.clone()),
+            None => answer.remove("precedingAssistantUuid"),
+        };
+        let effects = replay.driver.handle(&frame);
+        replay.absorb(effects);
+        assert_eq!(replay.outcomes("rewind"), [ok()], "{preceding:?}");
+
+        // when: the whole conversation is forked
+        let session = replay.snapshot().thread.native_session_id.clone().unwrap();
+
+        // then: it resumes where Claude said the conversation now ends
+        assert_eq!(
+            fork(&mut replay, None),
+            Ok(SessionOrigin::Fork {
+                session_id: session,
+                native_at: expected.map(str::to_owned),
+            }),
+            "{preceding:?}"
+        );
+    }
+}
+
+#[test]
 fn given_a_message_sent_while_a_rewind_runs_should_keep_it() {
     // given: a conversation rewind asked for, then a new message at once.
     let (mut replay, reply) = rewind_ready();
@@ -2406,6 +2453,65 @@ fn given_a_rewind_to_a_follow_up_should_keep_what_came_before_it_in_its_turn() {
 
     // then
     assert_eq!(removed, ["follow-up", "second-reply", "next", "next-reply"]);
+}
+
+#[test]
+fn given_a_target_whose_turn_aged_out_should_rewind_every_later_turn() {
+    // given: a message whose turn left the turn list (more turns started
+    // since than the transcript keeps, none of them showing an item), then
+    // a later prompt
+    let cap = crate::conversation::MAX_TRANSCRIPT_ITEMS;
+    let mut driver = ClaudeDriver::new(options());
+    seed(&mut driver, &[("target", "t-target", true)]);
+    let empty: Vec<Effect> = (0..cap)
+        .map(|n| {
+            Effect::event(Event::TurnStarted {
+                turn_id: format!("quiet-{n}"),
+                started_at_ms: None,
+            })
+        })
+        .collect();
+    driver.note_shown(&empty);
+    seed(
+        &mut driver,
+        &[
+            ("later", "t-later", true),
+            ("later-reply", "t-later", false),
+        ],
+    );
+
+    // when
+    let removed = rewind_to(&mut driver, "target", |_| {});
+
+    // then: Claude no longer has anything after the target
+    assert_eq!(removed, ["target", "later", "later-reply"]);
+}
+
+#[test]
+fn given_a_target_with_no_turn_should_rewind_only_it() {
+    // given: a message that never belonged to a turn, after an earlier one
+    let mut driver = ClaudeDriver::new(options());
+    seed(&mut driver, &[("earlier", "t-earlier", true)]);
+    let item = Item::new(
+        "loose",
+        None,
+        ItemStatus::Completed,
+        ItemBody::UserMessage {
+            text: "loose".into(),
+            attachments: None,
+            mentions: None,
+            rewind: None,
+            review: None,
+        },
+    );
+    driver.note_sent(&item);
+    driver.note_shown(&[Effect::event(Event::Item { item })]);
+
+    // when
+    let removed = rewind_to(&mut driver, "loose", |_| {});
+
+    // then: no turn says what came after it, so earlier turns stay
+    assert_eq!(removed, ["loose"]);
 }
 
 #[test]

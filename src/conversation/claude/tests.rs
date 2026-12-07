@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::conversation::{Attachment, Conversation, Mention, Snapshot, SubagentProgress};
+use crate::conversation::{
+    ActionReply, ActionToken, Attachment, Conversation, ConversationAction, Mention, SessionOrigin,
+    Snapshot, SubagentProgress,
+};
 
 const STARTUP: &str =
     include_str!("../../../tests/fixtures/conversation/live/claude-startup.ndjson");
@@ -1339,6 +1342,55 @@ fn given_a_steer_claude_hands_back_should_not_offer_rewind_to_it_when_the_turn_e
         if item.id == "user-1"
             && matches!(&item.body, ItemBody::UserMessage { rewind: Some(_), .. })))
     );
+}
+
+#[test]
+fn given_claude_records_more_before_starting_a_handed_message_should_fork_before_it_there() {
+    // given: a message handed to Claude after record A (`claude-steer:25`),
+    // then Claude's record B (46) before it starts the message
+    let a = "f2b4a030-5eab-4610-b891-6a5048f8c558";
+    let b = "765858e6-6b6a-4a49-9764-bde4e1eb77d9";
+    for follow_up in [true, false] {
+        let mut driver = running();
+        driver.handle(&follow_up_init("2.1.335"));
+        driver.handle(&frame(STEER, 25));
+        let message = UserMessage {
+            text: "and then this".into(),
+            ..Default::default()
+        };
+        let handed = if follow_up {
+            driver.follow_up_prepared(ids("2"), &message, &[])
+        } else {
+            driver.steer_prepared(ids("2"), &message, &[])
+        };
+        handed.unwrap().unwrap();
+        driver.handle(&follow_up_lifecycle("user-2", "queued"));
+        driver.handle(&frame(STEER, 46));
+
+        // when: Claude starts it
+        driver.handle(&follow_up_lifecycle("user-2", "started"));
+
+        // then: a fork before it keeps B
+        let forked = driver
+            .action(
+                ActionToken(1),
+                &ConversationAction::Fork {
+                    at_item_id: Some("user-2".into()),
+                },
+            )
+            .unwrap();
+        let origin = forked.iter().find_map(|effect| match effect {
+            Effect::ActionResult {
+                result: Ok(ActionReply::Spawn(origin)),
+                ..
+            } => Some(origin.clone()),
+            _ => None,
+        });
+        assert!(
+            matches!(&origin, Some(SessionOrigin::Fork { native_at: Some(at), .. }) if at == b),
+            "follow-up {follow_up}: {origin:?}, not {a}"
+        );
+    }
 }
 
 // ----- Messages: images and mentions
