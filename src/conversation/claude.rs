@@ -949,6 +949,9 @@ impl ClaudeDriver {
                     && message.steered_item.is_some()
                     && !message.cancel_requested
                 {
+                    // Back with the host until it is sent again; nothing
+                    // to rewind to until Claude runs it.
+                    self.forget_sent(uuid);
                     out.push(Effect::Steer {
                         message_id: uuid.to_owned(),
                         outcome: super::SteerOutcome::QueuedForNextTurn,
