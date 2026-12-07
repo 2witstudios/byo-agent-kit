@@ -4,6 +4,8 @@
 
 ### Added
 
+- Codex: run `/plan [request]`, `/rename <name>`, `/model <model> [effort]` and the service-tier commands (`/fast`, `/flex`) as driver controls. Codex's app-server passes slash text to the model unchanged, so these are never sent as text. Other Codex terminal commands are refused with the PurePoint equivalent.
+- Codex: show `configWarning`, `deprecationNotice` and `guardianWarning` as warnings. Every app-server 0.173 notification is now either handled or listed as ignored with a reason.
 - Show and change reasoning effort through `SessionInfo::efforts` and `current_effort`, `Capabilities::set_effort` and `Driver::set_effort`. When a model change drops the selected effort from the offered list, the selection is cleared.
 - Show every rate-limit window an agent reports in `SessionInfo::rate_limits`. A window without the agent's own status counts as a warning from 80% use, and the most constrained window is mirrored into `rate_limit`.
 - Report what the agent is doing between replies, such as retrying, compacting or being rate-limited, through `Event::Activity` and `SessionInfo::activity`. The activity is cleared at every turn end.

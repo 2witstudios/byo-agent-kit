@@ -95,9 +95,12 @@ enum Call {
     },
     Compact,
     Read(Read),
-    /// `thread/name/set` for a rename action.
+    /// `thread/name/set` for a rename action, or for `/rename` (answered
+    /// on the message that asked).
     Rename {
-        token: ActionToken,
+        token: Option<ActionToken>,
+        message_id: Option<String>,
+        name: String,
     },
     /// `thread/revert` for a rewind: the items it removes once Codex agrees.
     Revert {
@@ -687,7 +690,26 @@ impl CodexDriver {
                 self.current_model.as_deref().unwrap_or("this model")
             )));
         }
-        let (command, rest) = slash_command(&msg.text);
+        let (mut command, mut rest) = slash_command(&msg.text);
+        let skill = command.is_some_and(|name| self.skills.iter().any(|(skill, _)| skill == name));
+        let mut before = Vec::new();
+        let planned;
+        let mut msg = msg;
+        if let Some(name) = command.filter(|_| !skill) {
+            if name == "plan" && !rest.is_empty() {
+                // `/plan <text>`: Plan mode, then the text as a Plan turn.
+                before = self.set_mode(Mode::Plan.id())?;
+                planned = UserMessage {
+                    text: rest.to_owned(),
+                    ..msg.clone()
+                };
+                msg = &planned;
+                command = None;
+                rest = "";
+            } else if let Some(result) = self.local_command(&ids, name, rest, msg) {
+                return result;
+            }
+        }
         let work = match command {
             Some("goal") => {
                 if !msg.attachments.is_empty() || !msg.mentions.is_empty() {
@@ -734,7 +756,7 @@ impl CodexDriver {
             work,
             tracked: false,
         });
-        let mut out = Vec::new();
+        let mut out = before;
         self.pump(&mut out);
         Ok(out)
     }
@@ -952,7 +974,12 @@ impl CodexDriver {
 
     /// Name the thread (`thread/name/set`); Codex's `thread/name/updated`
     /// then shows it as the title.
-    fn rename(&mut self, token: ActionToken, title: &str) -> Result<Vec<Effect>, DriverError> {
+    fn rename(
+        &mut self,
+        token: Option<ActionToken>,
+        message_id: Option<String>,
+        title: &str,
+    ) -> Result<Vec<Effect>, DriverError> {
         let title = title.trim();
         if title.is_empty() {
             return Err(DriverError::InvalidDecision(
@@ -964,7 +991,11 @@ impl CodexDriver {
             .clone()
             .ok_or_else(|| DriverError::InvalidDecision("Codex has no thread yet.".into()))?;
         Ok(vec![self.call(
-            Call::Rename { token },
+            Call::Rename {
+                token,
+                message_id,
+                name: title.to_owned(),
+            },
             "thread/name/set",
             json!({"threadId": thread_id, "name": title}),
         )])
@@ -1728,12 +1759,26 @@ impl CodexDriver {
                 }
                 self.pump(out);
             }
-            Call::Rename { token } => {
-                let result = match error {
-                    Some(error) => Err(format!("Codex did not rename the session: {error}")),
-                    None => Ok(ActionReply::Result(ActionResult::Ok)),
-                };
-                out.push(Effect::ActionResult { token, result });
+            Call::Rename {
+                token,
+                message_id,
+                name,
+            } => {
+                let failed =
+                    error.map(|error| format!("Codex did not rename the session: {error}"));
+                if let Some(message_id) = message_id {
+                    let text = failed
+                        .clone()
+                        .unwrap_or_else(|| format!("Renamed to {name}"));
+                    out.extend(self.control_done(message_id, failed.clone().map_or(Ok(text), Err)));
+                }
+                if let Some(token) = token {
+                    let result = match failed {
+                        Some(error) => Err(error),
+                        None => Ok(ActionReply::Result(ActionResult::Ok)),
+                    };
+                    out.push(Effect::ActionResult { token, result });
+                }
             }
             Call::Revert { token, from } => {
                 let result = match error {
@@ -2165,6 +2210,34 @@ impl CodexDriver {
                 kind: CommandKind::Command,
             },
         ];
+        commands.push(SessionCommand {
+            name: "plan".into(),
+            description: "Switch to Plan mode, optionally with a request to plan".into(),
+            argument_hint: Some("[request]".into()),
+            kind: CommandKind::Command,
+        });
+        commands.push(SessionCommand {
+            name: "rename".into(),
+            description: "Rename the session".into(),
+            argument_hint: Some("<name>".into()),
+            kind: CommandKind::Command,
+        });
+        commands.push(SessionCommand {
+            name: "model".into(),
+            description: "Choose the model and reasoning effort for the next turn".into(),
+            argument_hint: Some("<model> [effort]".into()),
+            kind: CommandKind::Command,
+        });
+        for (name, tier) in self.tier_commands() {
+            commands.push(SessionCommand {
+                name,
+                description: tier
+                    .description
+                    .unwrap_or_else(|| format!("Turn the {} service tier on or off", tier.label)),
+                argument_hint: None,
+                kind: CommandKind::Command,
+            });
+        }
         if self.goal_supported {
             commands.push(SessionCommand {
                 name: "goal".into(),
@@ -2533,6 +2606,112 @@ impl CodexDriver {
         Effect::event(Event::Item { item })
     }
 
+    /// Answer a slash command the driver ran itself: a notice on the
+    /// message that asked, then the control is done.
+    fn control_done(&mut self, message_id: String, result: Result<String, String>) -> Vec<Effect> {
+        let (level, text, error) = match result {
+            Ok(text) => (NoticeLevel::Info, text, None),
+            Err(error) => (NoticeLevel::Error, error.clone(), Some(error)),
+        };
+        vec![
+            self.notice(message_id.clone(), level, &text, None),
+            Effect::ControlComplete { message_id, error },
+        ]
+    }
+
+    /// The service tiers `/fast`, `/flex` … switch, by command name (Codex's
+    /// TUI names them after the tier, lowercased).
+    fn tier_commands(&self) -> Vec<(String, SettingChoice)> {
+        self.settings()
+            .into_iter()
+            .find(|setting| setting.id == "service_tier")
+            .map(|setting| setting.choices)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|choice| choice.id != SERVICE_TIER_DEFAULT)
+            .map(|choice| (choice.label.to_lowercase(), choice))
+            .filter(|(name, _)| !name.contains(char::is_whitespace))
+            .collect()
+    }
+
+    /// Run a native slash command that maps to a driver control. `None`
+    /// when `name` is not one; the message is then sent as usual.
+    fn local_command(
+        &mut self,
+        ids: &SendIds,
+        name: &str,
+        rest: &str,
+        msg: &UserMessage,
+    ) -> Option<Result<Vec<Effect>, DriverError>> {
+        let plain = msg.attachments.is_empty() && msg.mentions.is_empty();
+        let message_id = ids.message_id.clone();
+        if let Some((_, tier)) = self.tier_commands().into_iter().find(|(n, _)| n == name) {
+            if !plain || !rest.is_empty() {
+                return Some(Err(DriverError::InvalidDecision(format!(
+                    "/{name} takes no arguments."
+                ))));
+            }
+            let current = self
+                .settings()
+                .into_iter()
+                .find(|setting| setting.id == "service_tier")
+                .and_then(|setting| setting.current);
+            let on = current.as_deref() != Some(tier.id.as_str());
+            let value = if on {
+                tier.id.as_str()
+            } else {
+                SERVICE_TIER_DEFAULT
+            };
+            return Some(self.change_setting("service_tier", value).map(|mut out| {
+                let state = if on { "on" } else { "off" };
+                out.extend(self.control_done(
+                    message_id,
+                    Ok(format!("{} is {state} from the next turn.", tier.label)),
+                ));
+                out
+            }));
+        }
+        match name {
+            "plan" if rest.is_empty() && plain => {
+                Some(self.set_mode(Mode::Plan.id()).map(|mut out| {
+                    out.extend(self.control_done(message_id, Ok("Plan mode is on.".into())));
+                    out
+                }))
+            }
+            "rename" if plain => Some(self.rename(None, Some(message_id), rest)),
+            "model" if plain && !rest.is_empty() => {
+                let mut words = rest.split_whitespace();
+                let model = words.next().unwrap_or_default();
+                let effort = words.next();
+                Some((|| {
+                    let mut out = self.set_model(model)?;
+                    if let Some(effort) = effort {
+                        out.extend(self.set_effort(effort)?);
+                    }
+                    out.extend(
+                        self.control_done(
+                            message_id,
+                            Ok(format!("{model} runs from the next turn.")),
+                        ),
+                    );
+                    Ok(out)
+                })())
+            }
+            "rename" | "model" => Some(Err(DriverError::InvalidDecision(format!(
+                "Use /{name} <{}> without attachments or mentions.",
+                if name == "rename" { "name" } else { "model" }
+            )))),
+            _ => NATIVE_EQUIVALENTS
+                .iter()
+                .find(|(native, _)| *native == name)
+                .map(|(_, equivalent)| {
+                    Err(DriverError::InvalidDecision(format!(
+                        "/{name} is a Codex terminal command. {equivalent}"
+                    )))
+                }),
+        }
+    }
+
     fn notification(&mut self, method: &str, params: &Value, out: &mut Vec<Effect>) {
         let mut origin = self.origin(params);
         if matches!(origin, Origin::Foreign) && method == "turn/started" {
@@ -2594,6 +2773,23 @@ impl CodexDriver {
                     self.warnings += 1;
                     let id = scoped(scope, &format!("warning-{}", self.warnings));
                     out.push(self.notice(id, NoticeLevel::Warning, text, parent));
+                }
+            }
+            "guardianWarning" | "configWarning" | "deprecationNotice" => {
+                let text = match method {
+                    "guardianWarning" => str_at(params, "message").to_owned(),
+                    _ => {
+                        let summary = str_at(params, "summary").trim_end();
+                        match str_at(params, "details") {
+                            "" => summary.to_owned(),
+                            details => format!("{summary}\n{details}"),
+                        }
+                    }
+                };
+                if !text.is_empty() {
+                    self.warnings += 1;
+                    let id = scoped(scope, &format!("warning-{}", self.warnings));
+                    out.push(self.notice(id, NoticeLevel::Warning, &text, parent));
                 }
             }
             "turn/diff/updated" if parent.is_none() => {
@@ -3365,7 +3561,7 @@ impl Driver for CodexDriver {
             }
             ConversationAction::ImplementPlan { item_id } => self.implement_plan(token, item_id),
             ConversationAction::Review { target } => self.review(token, target),
-            ConversationAction::Rename { title } => self.rename(token, title),
+            ConversationAction::Rename { title } => self.rename(Some(token), None, title),
             ConversationAction::Fork { at_item_id } => self.fork(token, at_item_id.as_deref()),
             _ => Err(DriverError::Unsupported("this action")),
         }
@@ -4303,6 +4499,269 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
 
 /// What Codex's TUI sends for "Yes, implement this plan" (codex-plan:58).
 const IMPLEMENT_PLAN: &str = "Implement the plan.";
+
+/// Codex TUI commands (0.173, `tui/src/slash_command.rs`) the driver does
+/// not run, with what to use instead. Commands it runs itself: `/compact`,
+/// `/review`, `/goal`, `/plan`, `/rename`, `/model` and the tier commands
+/// (`/fast`, `/flex`); `/new` and `/resume` are the host's.
+const NATIVE_EQUIVALENTS: &[(&str, &str)] = &[
+    ("fork", "Use Fork on the session or on a message."),
+    (
+        "side",
+        "Use Fork on the session to branch off a side conversation.",
+    ),
+    (
+        "btw",
+        "Use Fork on the session to branch off a side conversation.",
+    ),
+    ("clear", "Use /new to start a new session."),
+    (
+        "permissions",
+        "Choose what Codex may do with the mode picker and the sandbox setting.",
+    ),
+    ("diff", "Each turn's changes show as a diff in the chat."),
+    (
+        "status",
+        "The model, context use and usage limits show in the session details.",
+    ),
+    ("usage", "Usage limits show in the session details."),
+    ("init", "Ask Codex to write an AGENTS.md in a message."),
+    ("cd", "Start a session in the other folder."),
+    ("archive", "Close the session from the session list."),
+    ("delete", "Close the session from the session list."),
+    ("export", "Copy the conversation from the chat."),
+    ("copy", "Copy the reply from the chat."),
+    ("mention", "Mention a file with @."),
+    ("quit", "Close the session."),
+    ("exit", "Close the session."),
+    ("approve", "Approve requests where they show in the chat."),
+    ("worktree", "Start the session in a worktree."),
+];
+
+/// Codex notifications the driver turns into chat state (CX-I). A test
+/// holds every 0.173 notification to this list or [`IGNORED_NOTIFICATIONS`],
+/// so none is dropped unreviewed; `notification` falls through for the rest.
+#[cfg(test)]
+const HANDLED_NOTIFICATIONS: &[&str] = &[
+    "account/rateLimits/updated",
+    "account/updated",
+    "configWarning",
+    "deprecationNotice",
+    "error",
+    "guardianWarning",
+    "item/agentMessage/delta",
+    "item/commandExecution/outputDelta",
+    "item/completed",
+    "item/plan/delta",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/textDelta",
+    "item/started",
+    "mcpServer/startupStatus/updated",
+    "model/rerouted",
+    "serverRequest/resolved",
+    "thread/goal/cleared",
+    "thread/goal/updated",
+    "thread/name/updated",
+    "thread/settings/updated",
+    "thread/tokenUsage/updated",
+    "turn/completed",
+    "turn/diff/updated",
+    "turn/plan/updated",
+    "turn/started",
+    "warning",
+];
+
+/// Codex 0.173 notifications the driver leaves alone on purpose, and why.
+#[cfg(test)]
+const IGNORED_NOTIFICATIONS: &[(&str, &str)] = &[
+    (
+        "account/gatewayOAuth/changed",
+        "account sign-in is managed outside the chat",
+    ),
+    ("account/login/completed", "the driver never starts a login"),
+    (
+        "app/list/updated",
+        "apps (connectors) are not managed from the chat",
+    ),
+    (
+        "autoApprovalReview/strictReviewRequired",
+        "auto-review is not offered; approvals arrive as requests",
+    ),
+    (
+        "command/exec/outputDelta",
+        "only for command/exec, which the driver never calls",
+    ),
+    (
+        "externalAgentConfig/import/completed",
+        "the driver never imports agent config",
+    ),
+    (
+        "externalAgentConfig/import/progress",
+        "the driver never imports agent config",
+    ),
+    (
+        "fs/changed",
+        "only for fs/watch, which the driver never calls",
+    ),
+    (
+        "fuzzyFileSearch/sessionCompleted",
+        "the driver never starts a file search",
+    ),
+    (
+        "fuzzyFileSearch/sessionUpdated",
+        "the driver never starts a file search",
+    ),
+    (
+        "hook/completed",
+        "hook runs show no chat item in Codex's TUI either",
+    ),
+    (
+        "hook/started",
+        "hook runs show no chat item in Codex's TUI either",
+    ),
+    (
+        "item/autoApprovalReview/completed",
+        "auto-review is not offered; approvals arrive as requests",
+    ),
+    (
+        "item/autoApprovalReview/started",
+        "auto-review is not offered; approvals arrive as requests",
+    ),
+    (
+        "item/commandExecution/terminalInteraction",
+        "stdin sent to a command; its output still streams",
+    ),
+    (
+        "item/fileChange/outputDelta",
+        "the file change shows whole from item/completed",
+    ),
+    (
+        "item/fileChange/patchUpdated",
+        "the file change shows whole from item/completed",
+    ),
+    (
+        "item/mcpToolCall/progress",
+        "the tool call shows from item/started and item/completed",
+    ),
+    (
+        "item/reasoning/summaryPartAdded",
+        "the next summaryTextDelta carries the text",
+    ),
+    (
+        "mcpServer/event/stream/notification",
+        "raw MCP server traffic, not chat state",
+    ),
+    (
+        "mcpServer/oauthLogin/completed",
+        "the driver never starts an MCP login",
+    ),
+    (
+        "model/safetyBuffering/updated",
+        "a pause in streaming; the reply still arrives",
+    ),
+    ("model/verification", "account verification, not chat state"),
+    (
+        "modelProvider/authRecoveryCompleted",
+        "the turn retries or fails on its own",
+    ),
+    (
+        "modelProvider/authRecoveryStarted",
+        "the turn retries or fails on its own",
+    ),
+    (
+        "process/exited",
+        "only for process/spawn, which the driver never calls",
+    ),
+    (
+        "process/outputDelta",
+        "only for process/spawn, which the driver never calls",
+    ),
+    ("project/changed", "project registry, not chat state"),
+    ("remoteControl/status/changed", "remote control is not used"),
+    ("skills/changed", "skills are read when the session opens"),
+    ("thread/archived", "archiving happens outside the chat"),
+    (
+        "thread/attachment/updated",
+        "thread attachments are not used",
+    ),
+    ("thread/closed", "the process exit ends the session"),
+    (
+        "thread/compacted",
+        "compaction shows from its contextCompaction item",
+    ),
+    ("thread/deleted", "deleting happens outside the chat"),
+    (
+        "thread/environment/connected",
+        "remote environments are not used",
+    ),
+    (
+        "thread/environment/disconnected",
+        "remote environments are not used",
+    ),
+    ("thread/prediction/updated", "prediction is not used"),
+    ("thread/project/updated", "project registry, not chat state"),
+    ("thread/queue/changed", "the driver keeps its own queue"),
+    ("thread/readState/changed", "read state is the host's"),
+    ("thread/realtime/closed", "voice (realtime) is not offered"),
+    ("thread/realtime/error", "voice (realtime) is not offered"),
+    (
+        "thread/realtime/item/completed",
+        "voice (realtime) is not offered",
+    ),
+    (
+        "thread/realtime/item/started",
+        "voice (realtime) is not offered",
+    ),
+    (
+        "thread/realtime/item/transcript/delta",
+        "voice (realtime) is not offered",
+    ),
+    (
+        "thread/realtime/itemAdded",
+        "voice (realtime) is not offered",
+    ),
+    (
+        "thread/realtime/outputAudio/delta",
+        "voice (realtime) is not offered",
+    ),
+    ("thread/realtime/sdp", "voice (realtime) is not offered"),
+    ("thread/realtime/started", "voice (realtime) is not offered"),
+    (
+        "thread/realtime/transcript/delta",
+        "voice (realtime) is not offered",
+    ),
+    (
+        "thread/realtime/transcript/done",
+        "voice (realtime) is not offered",
+    ),
+    (
+        "thread/reverted",
+        "a rewind is applied when thread/revert answers",
+    ),
+    ("thread/search/partial", "the driver never searches threads"),
+    ("thread/section/changed", "thread sections are not used"),
+    (
+        "thread/started",
+        "the thread/start, resume or fork answer opens the chat",
+    ),
+    (
+        "thread/status/changed",
+        "turn/started and turn/completed carry the same state",
+    ),
+    ("thread/unarchived", "archiving happens outside the chat"),
+    (
+        "turn/moderationMetadata",
+        "moderation metadata, not chat state",
+    ),
+    (
+        "windows/worldWritableWarning",
+        "a Windows sandbox scan; PurePoint runs on macOS",
+    ),
+    (
+        "windowsSandbox/setupCompleted",
+        "the driver never starts Windows sandbox setup",
+    ),
+];
 
 /// Codex's sentinel for the standard tier: no service tier on purpose.
 const SERVICE_TIER_DEFAULT: &str = "default";

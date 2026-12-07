@@ -17,6 +17,9 @@ const SETTINGS: &str = include_str!("../../tests/fixtures/conversation/live/code
 const SUMMARY: &str = include_str!("../../tests/fixtures/conversation/live/codex-summary.ndjson");
 const PLAN_CAPTURE: &str = include_str!("../../tests/fixtures/conversation/live/codex-plan.ndjson");
 const REVIEW: &str = include_str!("../../tests/fixtures/conversation/live/codex-review.ndjson");
+const SLASH: &str = include_str!("../../tests/fixtures/conversation/live/codex-slash.ndjson");
+const NOTIFICATIONS: &str =
+    include_str!("../../tests/fixtures/conversation/codex-0.173-notifications.txt");
 
 /// The frames Codex sent in a capture, for one method.
 fn incoming<'a>(recording: &'a str, method: &'a str) -> impl Iterator<Item = Value> + 'a {
@@ -2962,4 +2965,233 @@ fn given_a_fork_should_spawn_a_chat_that_opens_codexs_copy_cut_after_that_turn()
     assert!(effects.iter().any(|effect| matches!(effect,
         Effect::Write(frame) if frame["method"] == "thread/turns/list"
             && frame["params"]["threadId"] == copied)));
+}
+
+// ---- CX-I: slash commands and notification coverage --------------------
+
+fn notices(replay: &Replay) -> Vec<(String, NoticeLevel)> {
+    replay
+        .snapshot()
+        .items
+        .iter()
+        .filter_map(|item| match &item.body {
+            ItemBody::Notice { text, level } => Some((text.clone(), *level)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn command_names(replay: &Replay) -> Vec<String> {
+    replay
+        .snapshot()
+        .session
+        .commands
+        .iter()
+        .map(|command| command.name.clone())
+        .collect()
+}
+
+#[test]
+fn given_codex_0173_notifications_should_handle_each_or_name_it_ignored() {
+    let schema: Vec<&str> = NOTIFICATIONS
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .collect();
+    assert_eq!(schema.len(), 87);
+    let mut listed: Vec<&str> = HANDLED_NOTIFICATIONS
+        .iter()
+        .chain(IGNORED_NOTIFICATIONS.iter().map(|(method, _)| method))
+        .copied()
+        .collect();
+    listed.sort_unstable();
+    // Every 0.173 notification is listed exactly once, and nothing else.
+    assert_eq!(listed, schema);
+    for (method, why) in IGNORED_NOTIFICATIONS {
+        assert!(!why.is_empty(), "{method} needs a reason");
+    }
+}
+
+#[test]
+fn given_an_ignored_notification_should_change_nothing() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    for (method, _) in IGNORED_NOTIFICATIONS {
+        let effects = replay
+            .driver
+            .handle(&json!({"method": method, "params": {"threadId": thread}}));
+        assert!(effects.is_empty(), "{method} produced {effects:?}");
+    }
+}
+
+#[test]
+fn given_config_and_deprecation_warnings_should_show_them_as_warnings() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let recorded: Vec<Value> = frames(SLASH)
+        .filter(|line| {
+            matches!(
+                line["frame"]["method"].as_str(),
+                Some("configWarning" | "deprecationNotice")
+            )
+        })
+        .map(|line| line["frame"].clone())
+        .collect();
+    assert_eq!(recorded.len(), 2);
+    for frame in &recorded {
+        replay.feed(frame.clone());
+    }
+    let shown = notices(&replay);
+    for frame in &recorded {
+        let summary = str_at(&frame["params"], "summary").trim();
+        assert!(
+            shown
+                .iter()
+                .any(|(text, level)| text.starts_with(summary) && *level == NoticeLevel::Warning),
+            "{summary} not shown in {shown:?}"
+        );
+    }
+    let details = str_at(&recorded[1]["params"], "details");
+    assert!(shown.iter().any(|(text, _)| text.ends_with(details)));
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    replay.feed(json!({"method": "guardianWarning", "params": {
+        "threadId": thread, "message": "Guardian blocked a risky command"
+    }}));
+    assert!(
+        notices(&replay)
+            .iter()
+            .any(|(text, _)| text == "Guardian blocked a risky command")
+    );
+}
+
+#[test]
+fn given_the_native_slash_commands_should_offer_their_supported_equivalents() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let names = command_names(&replay);
+    for name in [
+        "compact", "review", "plan", "rename", "model", "fast", "flex",
+    ] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "/{name} missing: {names:?}"
+        );
+    }
+    // Codex's app-server passes slash text through to the model unchanged
+    // (codex-slash: the mock provider saw "/fast" as the user's words), so
+    // the driver must never send these as text.
+    let literal = frames(SLASH)
+        .find(|line| line["frame"]["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(literal["frame"]["params"]["input"][0]["text"], "/fast");
+
+    replay.text("/fast");
+    assert!(replay.writes.is_empty(), "{:?}", replay.writes);
+    assert_eq!(
+        setting(&replay, "service_tier").current.as_deref(),
+        Some("priority")
+    );
+    replay.text("/fast");
+    assert_eq!(
+        setting(&replay, "service_tier").current.as_deref(),
+        Some("default")
+    );
+    replay.text("/flex");
+    assert_eq!(
+        setting(&replay, "service_tier").current.as_deref(),
+        Some("flex")
+    );
+    assert!(
+        notices(&replay)
+            .iter()
+            .any(|(text, level)| text.contains("Flex") && *level == NoticeLevel::Info)
+    );
+
+    // /plan alone switches mode; with text it also sends that as a Plan turn.
+    replay.text("/plan");
+    assert!(replay.writes.is_empty());
+    assert_eq!(
+        replay.snapshot().session.current_mode.as_deref(),
+        Some("plan")
+    );
+    replay.text("/plan sketch it");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["input"][0]["text"], "sketch it");
+    assert_eq!(turn["params"]["serviceTier"], "flex");
+    assert_eq!(
+        turn["params"]["collaborationMode"]["mode"],
+        recorded_turn(PLAN_CAPTURE, "set mode plan; send: plan a test for add()")["collaborationMode"]
+            ["mode"]
+    );
+}
+
+#[test]
+fn given_rename_and_model_slash_commands_should_use_the_native_controls() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    replay.text("/rename Scratch session");
+    let call = replay.writes.pop_front().unwrap();
+    assert_eq!(call["method"], "thread/name/set");
+    assert_eq!(
+        call["params"],
+        json!({"threadId": thread, "name": "Scratch session"})
+    );
+    replay.feed(json!({"id": call["id"], "result": {}}));
+    assert!(
+        notices(&replay)
+            .iter()
+            .any(|(text, _)| text == "Renamed to Scratch session")
+    );
+    assert!(
+        replay
+            .driver
+            .send_message(&UserMessage {
+                text: "/rename".into(),
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    let model = replay.snapshot().session.models.last().unwrap().id.clone();
+    replay.text(&format!("/model {model}"));
+    assert!(replay.writes.is_empty());
+    assert_eq!(
+        replay.snapshot().session.current_model.as_deref(),
+        Some(model.as_str())
+    );
+    assert!(
+        replay
+            .driver
+            .send_message(&UserMessage {
+                text: "/model no-such-model".into(),
+                ..Default::default()
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn given_a_native_command_without_a_driver_path_should_name_the_equivalent() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    for (text, hint) in [
+        ("/fork", "Fork"),
+        ("/permissions", "mode"),
+        ("/diff", "diff"),
+        ("/status", "session"),
+        ("/side", "Fork"),
+    ] {
+        let error = replay
+            .driver
+            .send_message(&UserMessage {
+                text: text.into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(hint), "{text}: {message}");
+    }
+    assert!(replay.writes.is_empty());
 }
