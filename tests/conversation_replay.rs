@@ -775,7 +775,7 @@ fn given_codex_error_kinds_should_tell_a_usage_limit_from_a_sign_in_failure() {
 /// by a scripted client rather than the drivers: see `live/README.md`. They
 /// hold requests today's drivers do not send yet, so they are checked for
 /// shape and scrubbing and folded through the drivers, not replayed exactly.
-const LIVE: [(&str, DriverKind, &str); 16] = [
+const LIVE: [(&str, DriverKind, &str); 27] = [
     (
         "claude-startup",
         DriverKind::Claude,
@@ -805,6 +805,61 @@ const LIVE: [(&str, DriverKind, &str); 16] = [
         "claude-steer",
         DriverKind::Claude,
         include_str!("fixtures/conversation/live/claude-steer.ndjson"),
+    ),
+    (
+        "claude-effort",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-effort.ndjson"),
+    ),
+    (
+        "claude-effort-launch",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-effort-launch.ndjson"),
+    ),
+    (
+        "claude-rewind",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-rewind.ndjson"),
+    ),
+    (
+        "claude-rewind-off",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-rewind-off.ndjson"),
+    ),
+    (
+        "claude-sessions",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-sessions.ndjson"),
+    ),
+    (
+        "claude-fork",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-fork.ndjson"),
+    ),
+    (
+        "claude-fork-at",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-fork-at.ndjson"),
+    ),
+    (
+        "claude-errors",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-errors.ndjson"),
+    ),
+    (
+        "claude-background",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-background.ndjson"),
+    ),
+    (
+        "claude-mcp",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-mcp.ndjson"),
+    ),
+    (
+        "claude-hooks",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-hooks.ndjson"),
     ),
     (
         "codex-startup",
@@ -871,7 +926,7 @@ fn given_the_live_captures_should_hold_only_recorded_lines_with_no_machine_or_ac
                 || (matches!(value["dir"].as_str(), Some("in" | "out"))
                     && value["frame"].is_object());
             assert!(shaped, "{name}:{} is neither a frame nor a call", n + 1);
-            for leak in ["/Users/", "/private/", "claude-501", "@gmail"] {
+            for leak in ["/Users/", "/private/", "claude-501", "@gmail", "2b74cc74"] {
                 assert!(!line.contains(leak), "{name}:{} holds {leak}", n + 1);
             }
             for word in line.split(|c: char| c == '"' || c.is_whitespace()) {
@@ -929,6 +984,9 @@ fn given_the_live_captures_should_fold_through_todays_drivers_to_a_reply() {
         }
 
         // then
+        if !text.lines().any(|line| line.starts_with(r#"{"call":"send""#)) {
+            continue; // a capture of controls only, with no turn
+        }
         let replied =
             conversation.snapshot().items.iter().any(
                 |i| matches!(&i.body, ItemBody::AssistantMessage { text } if !text.is_empty()),
