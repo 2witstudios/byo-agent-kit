@@ -4620,13 +4620,12 @@ fn given_plans_read_only_echo_should_keep_the_working_sandbox_for_after_plan() {
     finish_turn(&mut replay, "native-1");
 
     // when: a Plan turn runs read-only and Codex echoes that override
-    // (codex-settings line 144)
+    // before it answers turn/start (codex-settings lines 144 then 145)
     let effects = replay.driver.set_mode("plan").unwrap();
     replay.apply(effects);
     replay.text("Plan it");
     let turn = replay.writes.pop_front().unwrap();
     assert_eq!(turn["params"]["sandboxPolicy"]["type"], "readOnly");
-    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-2"}}}));
     let mut echo = frames(SETTINGS)
         .filter(|l| l["dir"] == "in" && l["frame"]["method"] == "thread/settings/updated")
         .find(|l| l["frame"]["params"]["threadSettings"]["sandboxPolicy"]["type"] == "readOnly")
@@ -4634,6 +4633,7 @@ fn given_plans_read_only_echo_should_keep_the_working_sandbox_for_after_plan() {
         .clone();
     echo["params"]["threadId"] = json!(thread);
     replay.feed(echo);
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-2"}}}));
     finish_turn(&mut replay, "native-2");
 
     // then: leaving Plan runs the working sandbox again
