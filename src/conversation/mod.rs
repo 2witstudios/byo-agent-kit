@@ -22,7 +22,7 @@ pub use action::{
 };
 pub use driver::{
     CodexSandbox, Driver, DriverError, Effect, NativeSession, OpenOptions, PermissionMode,
-    PreparedAttachment, SendIds,
+    PreparedAttachment, RemoteControl, SendIds,
 };
 pub use input::{Attachment, Mention, Sender, SenderSource, UserMessage};
 pub use reduce::Conversation;

@@ -3878,3 +3878,61 @@ fn given_a_newer_effort_while_one_is_held_for_the_model_should_not_send_the_held
     );
     assert!(h.notices().is_empty());
 }
+
+#[test]
+fn given_a_newer_effort_before_the_model_offers_effort_should_hold_it_in_place_of_the_older() {
+    // given: `high` is held for the startup model change, and the first
+    // model has no effort control.
+    let mut h = Harness::new(options());
+    assert!(h.driver.set_model("a/one").is_empty());
+    assert!(h.driver.set_effort("high").is_empty());
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
+    let mut session = config_session_without_effort("b/two", "build");
+    session["sessionId"] = json!(SESSION);
+    h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": session}));
+    let model_change = h.last_write().clone();
+
+    // when: the person picks `low` before the model change is confirmed
+    assert!(h.driver.set_effort("low").is_empty());
+    answer(
+        &mut h,
+        &model_change,
+        config_session("a/one", "build", "default"),
+    );
+
+    // then: `low` goes out once the model offers effort, `high` never does
+    let efforts: Vec<_> = h
+        .writes
+        .iter()
+        .filter(|w| w["params"]["configId"] == "effort")
+        .map(|w| w["params"]["value"].clone())
+        .collect();
+    assert_eq!(efforts, [json!("low")]);
+}
+
+#[test]
+fn given_an_effort_while_a_model_change_is_out_should_hold_it_for_the_new_model() {
+    // given: an open session whose model has no effort control
+    let mut h = Harness::open(
+        options(),
+        opencode_agent(),
+        config_session_without_effort("b/two", "build"),
+    );
+    let effects = h.driver.set_model("a/one");
+    h.absorb(effects);
+    let model_change = h.last_write().clone();
+
+    // when
+    assert!(h.driver.set_effort("high").is_empty());
+    answer(
+        &mut h,
+        &model_change,
+        config_session("a/one", "build", "default"),
+    );
+
+    // then
+    assert_eq!(
+        h.last_write()["params"],
+        json!({"sessionId": SESSION, "configId": "effort", "value": "high"})
+    );
+}

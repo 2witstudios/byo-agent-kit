@@ -817,7 +817,7 @@ fn given_codex_error_kinds_should_tell_a_usage_limit_from_a_sign_in_failure() {
 /// by a scripted client rather than the drivers: see `live/README.md`. They
 /// hold requests today's drivers do not send yet, so they are checked for
 /// shape and scrubbing and folded through the drivers, not replayed exactly.
-const LIVE: [(&str, DriverKind, &str); 45] = [
+const LIVE: [(&str, DriverKind, &str); 46] = [
     (
         "claude-startup",
         DriverKind::Claude,
@@ -907,6 +907,11 @@ const LIVE: [(&str, DriverKind, &str); 45] = [
         "claude-hooks",
         DriverKind::Claude,
         include_str!("fixtures/conversation/live/claude-hooks.ndjson"),
+    ),
+    (
+        "claude-modes",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-modes.ndjson"),
     ),
     (
         "codex-startup",

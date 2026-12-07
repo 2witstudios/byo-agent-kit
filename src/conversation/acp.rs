@@ -1682,8 +1682,24 @@ impl AcpDriver {
     /// (`session/set_config_option {configId: effort}`). Shown once the
     /// agent confirms it.
     pub fn set_effort(&mut self, effort: &str) -> Vec<Effect> {
-        // A newer choice replaces one held for the startup model change.
         if !effort.is_empty() {
+            // While a model change is out and the current model offers no
+            // effort, the choice waits for the new model, in place of any
+            // older one held for it.
+            let model_change = self.calls.values().any(|call| {
+                matches!(
+                    call,
+                    Call::Setting {
+                        setting: Setting::Model,
+                        ..
+                    }
+                )
+            });
+            if self.session_id.is_some() && self.effort_control.is_none() && model_change {
+                self.effort_after_model = Some(effort.to_owned());
+                return Vec::new();
+            }
+            // A newer choice replaces one held for the model change.
             self.effort_after_model = None;
         }
         self.setting(Setting::Effort, effort, false)

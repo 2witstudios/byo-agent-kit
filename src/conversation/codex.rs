@@ -1194,11 +1194,13 @@ impl CodexDriver {
         let (from, native) = self.ledger.rewind_point(item_id).ok_or_else(|| {
             DriverError::InvalidDecision("Codex cannot rewind to this message.".into())
         })?;
+        // While history is still loading, its older items have yet to go
+        // in before this one, which would shift the cut.
         if self.busy()
             || self
                 .calls
                 .values()
-                .any(|c| matches!(c, Call::Revert { .. }))
+                .any(|c| matches!(c, Call::Revert { .. } | Call::History))
         {
             return Err(DriverError::InvalidDecision(
                 "Wait for Codex to finish before rewinding.".into(),

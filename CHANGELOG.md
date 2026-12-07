@@ -27,6 +27,8 @@
 - Change the reasoning effort for the next turn, or go back to the default from Claude Code's settings. The driver shows the levels the current model offers and the effort Claude Code actually applied, including when Claude Code lowers it for a model.
 - Change the output style, and turn fast mode on or off on models that have it. When fast mode is unavailable, its description says why.
 - `SessionInfo::mode_cycle` follows Claude Code's Shift+Tab order. Bypass permissions is included only when the session was launched with it, and auto whenever the model offers auto mode.
+- `OpenOptions::remote_control` (a `RemoteControl` with an optional name) turns on Remote Control when the session starts, as the terminal's `--remote-control [name]` does. Claude Code ignores that flag in stream-json mode, so the driver sends Claude's `remote_control` request instead. The chat shows the session link in a notice, and a warning if Claude refuses or the bridge fails later. The connect link is never shown.
+- An approval card's title says why Claude asks, using the reason Claude gives. A safety check that asks even in bypass permissions (such as an `rm` whose target Claude cannot resolve) says so, in the title and in a warning notice placed just before the card.
 - Rewind restores the files Claude edited, rewinds the conversation (removing the rewound items with `Event::ItemsRemoved`), or does both. Each message offers rewind once its turn ends. File checkpoints are turned on at launch.
 - Fork opens a copy of the session, cut before a message of yours or after one of Claude's.
 - List, stop and inspect background tasks. Show the context breakdown, subagent progress, hook output, denied tool calls and every rate-limit window Claude Code reports.
@@ -72,6 +74,8 @@
 
 - Claude Code: every message carries its ID as `uuid`, so Claude Code keeps it as the record's ID for rewind.
 - Claude Code: the text of each rewind option is now fixed by a test: Restore files, Rewind conversation ("Files on disk are not changed") and Restore files and rewind conversation, each saying what it restores.
+- Claude Code: modes carry the titles from Claude Code's own mode table: Manual, Accept edits, Plan, Bypass Permissions, Auto and Don't Ask. Bypass permissions and Claude's classifier-run auto mode were both labelled "Auto". The picker offers the modes Shift+Tab steps through, auto included when the model supports it.
+- Claude Code: the current mode follows the mode Claude reports on `system/status`, so an approved plan or a change made through Remote Control shows at once.
 - ACP: sessions open in the canonical working directory, which OpenCode needs for its snapshots. Opening (and forking) a session retries while the agent's background service is still starting. OpenCode's `_meta` is read only when the agent says it is OpenCode.
 
 ### Fixed
@@ -98,6 +102,10 @@
 - OpenCode: sessions made through a symlinked folder reopen, subagent sessions stay out of the chat's anchors and turns, and a compaction with an unknown status shows as running.
 - OpenCode: a subagent's usage, title, commands and settings never reach the chat's own session. A form's `_custom` text field pairs only with a choice field. A title lookup due while another is out is sent when that one answers. An effort asked for while opening waits for the model asked for with it. A failed second session listing keeps the sessions already found and says why in a notice.
 - OpenCode: a newer effort choice replaces one held for the startup model.
+- OpenCode: an effort chosen while a model change is out is held in place of an older one and applied once the change is confirmed.
+- Codex: a rewind is refused while paged history is still loading, so it cannot remove older messages that arrive afterwards.
+- Claude Code: a rewind also removes later turns that aged out of the kept history, by each turn's place among the turns started. A fork before a handed message leaves that message's own reply out.
+- Claude Code: when Claude refuses Remote Control because the sign-in has expired, the chat shows one warning asking to sign in to Claude Code again (`/login`).
 - `SessionInfo::merge` with an empty window list clears the mirrored `rate_limit`. A question ended with a deny or cancel option is declined or cancelled even when answers came with it. `Conversation::from_snapshot` clears the activity, which belonged to the process that stopped.
 
 ## [0.1.0-alpha.2] · 2026-12-04
