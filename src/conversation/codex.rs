@@ -437,14 +437,7 @@ impl CodexDriver {
             self.held.effort = None;
         }
         // So is a staged tier the new model does not list.
-        if let (Some(tier), Some(info)) = (
-            &self.held.service_tier,
-            self.models.iter().find(|info| info.id == model),
-        ) && tier != SERVICE_TIER_DEFAULT
-            && !info.tiers.iter().any(|offered| offered.id == *tier)
-        {
-            self.held.service_tier = None;
-        }
+        self.drop_unoffered_tier(model);
         let mut out = vec![self.session(SessionInfoUpdate {
             current_model: Some(model.to_owned()),
             // The effort list follows the selected model at once, and so
@@ -1269,6 +1262,11 @@ impl CodexDriver {
         }
         let before = self.capabilities();
         self.current_model = Some(model.clone());
+        // A staged tier the model that runs next does not list is dropped,
+        // as choosing that model would.
+        if let Some(next) = self.selected_model().map(str::to_owned) {
+            self.drop_unoffered_tier(&next);
+        }
         // The new model's effort list replaces the old one; the current
         // effort is what the thread and the new model agree on.
         let efforts = self.effort_options();
@@ -1288,6 +1286,18 @@ impl CodexDriver {
             }));
         }
         self.capabilities_event(&before, out);
+    }
+
+    /// Drop a staged service tier `model` does not list.
+    fn drop_unoffered_tier(&mut self, model: &str) {
+        if let (Some(tier), Some(info)) = (
+            &self.held.service_tier,
+            self.models.iter().find(|info| info.id == model),
+        ) && tier != SERVICE_TIER_DEFAULT
+            && !info.tiers.iter().any(|offered| offered.id == *tier)
+        {
+            self.held.service_tier = None;
+        }
     }
 
     /// Codex's input items for a message: the text, each image as a

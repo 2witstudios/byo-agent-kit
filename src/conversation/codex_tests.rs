@@ -5147,6 +5147,44 @@ fn given_a_model_without_service_tiers_should_drop_speed_fast_and_a_staged_tier(
 }
 
 #[test]
+fn given_codex_reroutes_to_a_model_without_the_staged_tier_should_send_no_tier() {
+    // given: Fast staged, and a model without tiers to reroute to
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let plain = "gpt-6-luna";
+    replay
+        .driver
+        .models
+        .iter_mut()
+        .find(|m| m.id == plain)
+        .unwrap()
+        .tiers
+        .clear();
+    let effects = replay
+        .driver
+        .set_setting("service_tier", "priority")
+        .unwrap();
+    replay.apply(effects);
+
+    // when: Codex reroutes the thread to it
+    replay.feed(json!({"method": "model/rerouted", "params": {
+        "threadId": thread, "toModel": plain
+    }}));
+
+    // then: Speed is gone and the next turn sends no tier
+    let session = replay.snapshot().session;
+    assert!(
+        session.settings.iter().all(|s| s.id != "service_tier"),
+        "{:?}",
+        session.settings
+    );
+    replay.text("hi");
+    let turn = replay.writes.pop_front().unwrap();
+    assert!(turn["params"].get("serviceTier").is_none(), "{turn}");
+}
+
+#[test]
 fn given_plan_text_accepted_before_codexs_config_arrives_should_wait_for_it_after_a_mode_switch() {
     // given: an open thread whose config/read has not answered yet
     let mut driver = CodexDriver::new(OpenOptions {
