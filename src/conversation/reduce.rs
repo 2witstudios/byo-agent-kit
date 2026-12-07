@@ -288,6 +288,7 @@ impl Conversation {
                 self.upsert(item)
             }
             Event::SessionInfo { session } => self.snapshot.session.merge(session),
+            Event::ItemsRemoved { item_ids } => self.remove_items(item_ids),
             Event::Activity { activity } => {
                 let changed = self.snapshot.session.activity != *activity;
                 self.snapshot.session.activity.clone_from(activity);
@@ -370,6 +371,39 @@ impl Conversation {
             }
         }
         self.snapshot.requests.clear();
+        true
+    }
+
+    /// Drop the named items, every item nested under them, and the
+    /// requests raised from any of them.
+    fn remove_items(&mut self, item_ids: &[String]) -> bool {
+        let mut gone: std::collections::HashSet<&str> = item_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| self.index.contains_key(*id))
+            .collect();
+        if gone.is_empty() {
+            return false;
+        }
+        // Children follow their parents, so one pass in order finds them all.
+        for item in &self.snapshot.items {
+            if item
+                .parent_item_id
+                .as_deref()
+                .is_some_and(|parent| gone.contains(parent))
+            {
+                gone.insert(item.id.as_str());
+            }
+        }
+        let gone: std::collections::HashSet<String> = gone.into_iter().map(str::to_owned).collect();
+        self.snapshot.items.retain(|item| !gone.contains(&item.id));
+        self.snapshot.requests.retain(|request| {
+            !request
+                .item_id
+                .as_ref()
+                .is_some_and(|item_id| gone.contains(item_id))
+        });
+        self.reindex();
         true
     }
 
@@ -1230,5 +1264,114 @@ mod tests {
             ItemBody::PlanProposal { text } if text == "1. step"));
         assert!(matches!(&c.snapshot().items[1].body,
             ItemBody::Hook { output, .. } if output == "step"));
+    }
+
+    fn completed(id: &str, parent: Option<&str>) -> Item {
+        let mut item = Item::new(
+            id,
+            None,
+            ItemStatus::Completed,
+            ItemBody::AssistantMessage { text: id.into() },
+        );
+        item.parent_item_id = parent.map(str::to_owned);
+        item
+    }
+
+    #[test]
+    fn given_items_removed_should_drop_them_and_their_children_and_keep_the_rest() {
+        // given: a rewind takes back u2 and the reply nested under it
+        let mut c = conversation();
+        for item in [
+            completed("u1", None),
+            completed("u2", None),
+            completed("tool", Some("u2")),
+            completed("nested", Some("tool")),
+            completed("a3", None),
+        ] {
+            c.apply(&Event::Item { item }, 1);
+        }
+
+        // when
+        let removed = c.apply(
+            &Event::ItemsRemoved {
+                item_ids: vec!["u2".into(), "a3".into(), "never-seen".into()],
+            },
+            2,
+        );
+        let again = c.apply(
+            &Event::ItemsRemoved {
+                item_ids: vec!["u2".into()],
+            },
+            3,
+        );
+
+        // then
+        assert!(removed);
+        assert!(!again, "removing nothing changes nothing");
+        let ids: Vec<&str> = c.snapshot().items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["u1"]);
+        // the index follows: a later upsert of a kept item replaces it in place
+        c.apply(
+            &Event::Item {
+                item: completed("u1", None),
+            },
+            4,
+        );
+        c.apply(
+            &Event::Item {
+                item: completed("u2", None),
+            },
+            5,
+        );
+        let ids: Vec<&str> = c.snapshot().items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["u1", "u2"], "redo re-emits what it restores");
+    }
+
+    #[test]
+    fn given_removed_items_should_also_drop_requests_raised_from_them() {
+        let mut c = conversation();
+        c.apply(
+            &Event::Item {
+                item: completed("tool", None),
+            },
+            1,
+        );
+        let mut request = RuntimeRequest {
+            id: "r1".into(),
+            turn_id: None,
+            item_id: Some("tool".into()),
+            kind: RequestKind::Command,
+            title: "Run".into(),
+            detail: String::new(),
+            options: Vec::new(),
+            questions: Vec::new(),
+            status: RequestStatus::Pending,
+            server: None,
+            url: None,
+        };
+        c.apply(
+            &Event::Request {
+                request: request.clone(),
+            },
+            1,
+        );
+        request.id = "r2".into();
+        request.item_id = None;
+        c.apply(&Event::Request { request }, 1);
+
+        c.apply(
+            &Event::ItemsRemoved {
+                item_ids: vec!["tool".into()],
+            },
+            2,
+        );
+
+        let ids: Vec<&str> = c
+            .snapshot()
+            .requests
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(ids, ["r2"]);
     }
 }
