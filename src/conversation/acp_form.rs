@@ -15,6 +15,32 @@ struct Field {
     values: HashMap<String, Value>,
     required: bool,
     skip: Option<String>,
+    /// A number typed as text: whole numbers only when `integer`, within
+    /// the schema's `minimum` and `maximum`.
+    number: Option<Number>,
+}
+
+struct Number {
+    integer: bool,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+}
+
+impl Number {
+    fn value(&self, typed: &str) -> Option<Value> {
+        let typed = typed.trim();
+        let value: f64 = typed.parse().ok().filter(|n: &f64| n.is_finite())?;
+        if self.minimum.is_some_and(|min| value < min)
+            || self.maximum.is_some_and(|max| value > max)
+        {
+            return None;
+        }
+        if self.integer {
+            typed.parse::<i64>().ok().map(Value::from)
+        } else {
+            serde_json::Number::from_f64(value).map(Value::Number)
+        }
+    }
 }
 
 impl Form {
@@ -72,7 +98,9 @@ impl Form {
             let values = answers
                 .iter()
                 .map(|answer| {
-                    if field.question.allow_custom
+                    if let Some(number) = &field.number {
+                        number.value(answer)
+                    } else if field.question.allow_custom
                         && !answer.trim().is_empty()
                         && answer.len() <= 8192
                     {
@@ -137,9 +165,16 @@ impl Field {
                     return None;
                 }
             }
+            "number" | "integer" => {}
             _ => return None,
         }
-        let allow_custom = str_at(schema, "type") == "string" && options.is_empty();
+        let number = matches!(str_at(schema, "type"), "number" | "integer").then(|| Number {
+            integer: schema["type"] == "integer",
+            minimum: schema["minimum"].as_f64(),
+            maximum: schema["maximum"].as_f64(),
+        });
+        let allow_custom =
+            (str_at(schema, "type") == "string" && options.is_empty()) || number.is_some();
         let skip = (!required).then(|| {
             let mut label = "Skip this field".to_owned();
             while values.contains_key(&label) {
@@ -169,6 +204,74 @@ impl Field {
             values,
             required,
             skip,
+            number,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn form() -> Form {
+        Form::parse(&json!({"mode": "form", "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "title": "How many", "minimum": 1, "maximum": 10},
+                "ratio": {"type": "number", "title": "Ratio"},
+            },
+            "required": ["count"],
+        }}))
+        .expect("numbers are typed answers")
+    }
+
+    fn decision(count: &str, ratio: &str) -> Decision {
+        Decision {
+            answers: BTreeMap::from([
+                ("count".to_owned(), vec![count.to_owned()]),
+                ("ratio".to_owned(), vec![ratio.to_owned()]),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn given_number_fields_should_ask_for_typed_text() {
+        let questions = form().questions();
+        assert!(questions.iter().all(|q| q.allow_custom));
+        assert_eq!(questions[0].header, "How many");
+        assert!(
+            questions[0].options.is_empty(),
+            "a required number has no skip"
+        );
+        assert_eq!(
+            questions[1].options.len(),
+            1,
+            "an optional one can be skipped"
+        );
+    }
+
+    #[test]
+    fn given_typed_numbers_should_send_numbers() {
+        let answer = form().answer(&decision(" 3 ", "0.5")).unwrap();
+        assert_eq!(
+            answer,
+            json!({"action": "accept", "content": {"count": 3, "ratio": 0.5}})
+        );
+        let skipped = form().answer(&decision("3", "Skip this field")).unwrap();
+        assert_eq!(
+            skipped,
+            json!({"action": "accept", "content": {"count": 3}})
+        );
+    }
+
+    #[test]
+    fn given_text_that_is_not_a_fitting_number_should_refuse_it() {
+        for count in ["three", "2.5", "0", "11", ""] {
+            assert!(form().answer(&decision(count, "1")).is_err(), "{count:?}");
+        }
+        assert!(form().answer(&decision("2", "NaN")).is_err());
     }
 }
