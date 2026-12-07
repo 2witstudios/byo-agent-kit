@@ -3195,3 +3195,32 @@ fn given_a_native_command_without_a_driver_path_should_name_the_equivalent() {
     }
     assert!(replay.writes.is_empty());
 }
+
+#[test]
+fn given_recorded_reasoning_summaries_should_show_each_part_as_reasoning() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    replay.text("Say hi");
+    let start = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": start["id"], "result": {"turn": {"id": "native-1"}}}));
+    // The `summary=detailed` turn of codex-summary (lines 18-23).
+    for line in frames(SUMMARY).skip(17).take(6) {
+        let mut frame = line["frame"].clone();
+        frame["params"]["threadId"] = json!(thread);
+        frame["params"]["turnId"] = json!("native-1");
+        replay.feed(frame);
+    }
+    let shown: Vec<String> = replay
+        .snapshot()
+        .items
+        .iter()
+        .filter_map(|item| match &item.body {
+            ItemBody::Reasoning { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].contains("**Checking the file**\n\nI read app.py."));
+    assert!(shown[0].ends_with("Then I answer."));
+}
