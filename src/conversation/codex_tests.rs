@@ -6,6 +6,20 @@ const CONTROLS: &str = include_str!("../../tests/fixtures/conversation/live/code
 const INPUTS: &str = include_str!("../../tests/fixtures/conversation/live/codex-inputs.ndjson");
 const TOOLS: &str = include_str!("../../tests/fixtures/conversation/live/codex-tools.ndjson");
 const PATCH: &str = include_str!("../../tests/fixtures/conversation/live/codex-patch.ndjson");
+const STATUS: &str = include_str!("../../tests/fixtures/conversation/live/codex-status.ndjson");
+const USAGE_LIMIT: &str =
+    include_str!("../../tests/fixtures/conversation/live/codex-usage-limit.ndjson");
+const WEB: &str = include_str!("../../tests/fixtures/conversation/live/codex-web.ndjson");
+const ELICIT: &str = include_str!("../../tests/fixtures/conversation/live/codex-elicit.ndjson");
+const SESSIONS: &str = include_str!("../../tests/fixtures/conversation/live/codex-sessions.ndjson");
+const REVIEW: &str = include_str!("../../tests/fixtures/conversation/live/codex-review.ndjson");
+
+/// The frames Codex sent in a capture, for one method.
+fn incoming<'a>(recording: &'a str, method: &'a str) -> impl Iterator<Item = Value> + 'a {
+    frames(recording)
+        .filter(move |line| line["dir"] == "in" && line["frame"]["method"] == method)
+        .map(|line| line["frame"].clone())
+}
 
 fn frames(recording: &str) -> impl Iterator<Item = Value> + '_ {
     recording
@@ -133,6 +147,11 @@ impl Replay {
     }
 
     fn assert_write(&mut self, mut recorded: Value) {
+        // Captures from before 0.173 did not ask for the experimental API,
+        // which the driver now always does (Plan's `collaborationMode`).
+        if recorded["method"] == "initialize" {
+            recorded["params"]["capabilities"] = json!({"experimentalApi": true});
+        }
         let actual = self
             .writes
             .pop_front()
@@ -522,6 +541,7 @@ fn given_a_resumed_thread_should_read_metadata_and_start_an_inline_review() {
     replay.text("/review Check the tests");
     replay.assert_write(json!({"id": 3, "method": "review/start", "params": {
         "threadId": "saved", "target": {"type": "custom", "instructions": "Check the tests"},
+        "delivery": "inline",
     }}));
     assert_eq!(
         replay.snapshot().thread.native_session_id.as_deref(),
@@ -861,10 +881,11 @@ fn given_codex_updates_should_report_names_notices_search_plans_and_model_capabi
     );
     assert_eq!(snapshot.session.current_model.as_deref(), Some("text-only"));
     assert!(!snapshot.capabilities.attachments);
+    // The fullest window (the secondary, at 100%) decides.
     let limit = snapshot.session.rate_limit.unwrap();
     assert_eq!(
         (limit.status, limit.utilization, limit.resets_at_ms),
-        (RateLimitStatus::Limited, Some(0.94), Some(4200000))
+        (RateLimitStatus::Limited, Some(1.0), Some(5000000))
     );
     assert_eq!(
         snapshot.turn.unwrap().failure,
@@ -1481,7 +1502,380 @@ fn given_a_compact_slash_submission_should_keep_its_assigned_turn_for_the_native
 }
 
 #[test]
+fn given_every_session_should_ask_codex_for_the_experimental_api() {
+    for permission in [PermissionMode::AgentDefault, PermissionMode::Plan] {
+        let mut driver = CodexDriver::new(OpenOptions {
+            cwd: "/work".into(),
+            permission,
+            ..Default::default()
+        });
+        let init = driver
+            .start()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Write(frame) if frame["method"] == "initialize" => Some(frame),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
+    }
+}
+
+#[test]
+fn given_the_real_usage_limit_read_should_show_the_account_limited_until_its_reset() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let Effect::Write(request) =
+        replay
+            .driver
+            .read(Read::RateLimits, "account/rateLimits/read", Value::Null)
+    else {
+        panic!("rate limit read")
+    };
+    let recorded = frames(USAGE_LIMIT)
+        .find(|line| line["dir"] == "in" && line["frame"]["result"]["rateLimits"].is_object())
+        .unwrap()["frame"]
+        .clone();
+    replay.feed(json!({"id": request["id"], "result": recorded["result"]}));
+    let limit = replay.snapshot().session.rate_limit.unwrap();
+    assert_eq!(
+        (limit.status, limit.utilization, limit.resets_at_ms),
+        (RateLimitStatus::Limited, Some(1.0), Some(1_796_888_303_000))
+    );
+
+    // A rolling update for another bucket, with no windows, is not this
+    // account's limit and changes nothing.
+    for frame in incoming(USAGE_LIMIT, "account/rateLimits/updated") {
+        replay.feed(frame);
+    }
+    assert_eq!(replay.snapshot().session.rate_limit.unwrap(), limit);
+}
+
+#[test]
+fn given_sparse_rate_limit_updates_should_keep_both_windows_and_warn_before_the_limit() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let updates: Vec<Value> = incoming(STATUS, "account/rateLimits/updated").collect();
+    // The first carries both windows: 93% of five hours, 41% of a week.
+    replay.feed(updates[0].clone());
+    let warned = replay.snapshot().session.rate_limit.unwrap();
+    assert_eq!(warned.status, RateLimitStatus::Warning);
+    assert_eq!(warned.utilization, Some(0.93));
+    assert_eq!(
+        warned.resets_at_ms,
+        Some(
+            updates[0]["params"]["rateLimits"]["primary"]["resetsAt"]
+                .as_i64()
+                .unwrap()
+                * 1000
+        )
+    );
+    // Codex then reports null windows after responses that carried no
+    // headers: the last reading stands.
+    let nulls = updates
+        .iter()
+        .filter(|u| u["params"]["rateLimits"]["primary"].is_null())
+        .count();
+    assert!(nulls >= 3);
+    for update in &updates[1..] {
+        if update["params"]["rateLimits"]["primary"].is_null() {
+            replay.feed(update.clone());
+            assert_eq!(replay.snapshot().session.rate_limit.unwrap(), warned);
+        } else {
+            replay.feed(update.clone());
+            break;
+        }
+    }
+    // A 429 fills the five-hour window and marks the limit reached.
+    let limited = replay.snapshot().session.rate_limit.unwrap();
+    assert_eq!(limited.status, RateLimitStatus::Limited);
+    assert_eq!(limited.utilization, Some(1.0));
+}
+
+#[test]
+fn given_web_search_results_should_list_each_hit_and_fall_back_to_the_opened_page() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    for mut frame in incoming(WEB, "item/completed") {
+        frame["params"]["threadId"] = json!(thread);
+        replay.feed(frame);
+    }
+    let searches: Vec<(String, Vec<WebResult>)> = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .filter_map(|item| match item.body {
+            ItemBody::WebSearch { query, results } => Some((query, results)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(searches.len(), 4);
+    assert_eq!(searches[0].0, "codex app-server docs");
+    assert_eq!(
+        searches[0].1,
+        [
+            WebResult {
+                title: "Codex app-server docs".into(),
+                url: "https://example.com/docs".into(),
+                snippet: None,
+            },
+            WebResult {
+                title: "Guide".into(),
+                url: "https://example.org/guide".into(),
+                snippet: None,
+            },
+        ]
+    );
+    // Opening a page: the page is the result.
+    assert_eq!(searches[1].1[0].url, "https://example.com/docs");
+    assert_eq!(searches[2].0, "'JSON-RPC' in https://example.com/docs");
+    // A hosted search returns no hits.
+    assert!(searches[3].1.is_empty());
+}
+
+#[test]
+fn given_recorded_mcp_elicitations_should_offer_approvals_and_forms_and_deliver_the_answers() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let lines: Vec<Value> = frames(ELICIT).collect();
+    // Each elicitation and the answer the scripted client sent it.
+    let exchanges: Vec<(Value, Value)> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            line["dir"] == "in" && line["frame"]["method"] == "mcpServer/elicitation/request"
+        })
+        .map(|(at, line)| {
+            let id = &line["frame"]["id"];
+            let answer = lines[at..]
+                .iter()
+                .find(|l| {
+                    l["dir"] == "out" && &l["frame"]["id"] == id && l["frame"]["result"].is_object()
+                })
+                .unwrap()["frame"]["result"]
+                .clone();
+            (line["frame"].clone(), answer)
+        })
+        .collect();
+    assert_eq!(exchanges.len(), 5);
+    for (request, recorded) in exchanges {
+        replay.feed(request.clone());
+        let pending = replay
+            .snapshot()
+            .requests
+            .into_iter()
+            .find(|r| r.status == RequestStatus::Pending)
+            .expect("an open request");
+        let approval = request["params"]["_meta"]["codex_approval_kind"] == "mcp_tool_call";
+        let decision = if approval {
+            let ids: Vec<&str> = pending.options.iter().map(|o| o.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                [
+                    "accept",
+                    "accept-session",
+                    "accept-always",
+                    "decline",
+                    "cancel"
+                ]
+            );
+            assert_eq!(pending.title, "Run the elicit tool ask");
+            assert_eq!(pending.server.as_deref(), Some("elicit"));
+            assert_eq!(pending.url, None);
+            let persisted = recorded["_meta"]["persist"] == "session";
+            Decision {
+                option_id: Some(
+                    if persisted {
+                        "accept-session"
+                    } else {
+                        "accept"
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            }
+        } else {
+            assert_eq!(pending.kind, RequestKind::Question);
+            assert_eq!(pending.title, "Where should I deploy?");
+            let mut ids: Vec<&str> = pending.questions.iter().map(|q| q.id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["confirm", "notes", "target"]);
+            match recorded["action"].as_str().unwrap() {
+                "accept" => Decision {
+                    answers: [
+                        ("target".to_owned(), vec!["staging".to_owned()]),
+                        ("notes".to_owned(), vec!["after lunch".to_owned()]),
+                        ("confirm".to_owned(), vec!["Yes".to_owned()]),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+                action => Decision {
+                    option_id: Some(action.into()),
+                    ..Default::default()
+                },
+            }
+        };
+        let effects = replay.driver.respond(&pending.id, &decision).unwrap();
+        replay.apply(effects);
+        let sent = replay.writes.pop_front().unwrap();
+        assert_eq!(sent["id"], request["id"]);
+        assert_eq!(sent["result"], recorded, "answer to {request}");
+    }
+    assert!(replay.writes.is_empty());
+}
+
+#[test]
+fn given_a_url_elicitation_should_show_the_link_and_accept_once_it_is_opened() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    replay.feed(
+        json!({"id": 9, "method": "mcpServer/elicitation/request", "params": {
+            "threadId": "t", "serverName": "docs", "mode": "url", "elicitationId": "e1",
+            "message": "Sign in to continue", "url": "https://example.com/login",
+        }}),
+    );
+    let pending = replay.snapshot().requests.pop().unwrap();
+    assert_eq!(pending.url.as_deref(), Some("https://example.com/login"));
+    assert_eq!(pending.server.as_deref(), Some("docs"));
+    assert_eq!(pending.detail, "Sign in to continue");
+    let effects = replay
+        .driver
+        .respond(
+            &pending.id,
+            &Decision {
+                option_id: Some("accept".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.writes.pop_front().unwrap()["result"],
+        json!({"action": "accept", "content": null})
+    );
+}
+
+#[test]
+fn given_review_arguments_should_start_the_recorded_review_targets() {
+    // The targets the capture sent, from the TUI's review presets.
+    let recorded: Vec<Value> = frames(REVIEW)
+        .filter(|line| line["dir"] == "out" && line["frame"]["method"] == "review/start")
+        .map(|line| line["frame"]["params"]["target"].clone())
+        .collect();
+    let sha = recorded[1]["sha"].as_str().unwrap().to_owned();
+    for (arguments, expected) in [
+        ("/review", json!({"type": "uncommittedChanges"})),
+        ("/review base main", recorded[0].clone()),
+        ("/review --base main", recorded[0].clone()),
+        (
+            &*format!("/review commit {sha} Change add"),
+            recorded[1].clone(),
+        ),
+        (
+            &*format!("/review commit {sha}"),
+            json!({"type": "commit", "sha": sha}),
+        ),
+        (
+            "/review base the error handling",
+            json!({"type": "custom", "instructions": "base the error handling"}),
+        ),
+        (
+            "/review commit message wording",
+            json!({"type": "custom", "instructions": "commit message wording"}),
+        ),
+    ] {
+        let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+        replay.play(STARTUP);
+        replay.text(arguments);
+        let start = replay.writes.pop_front().unwrap();
+        assert_eq!(start["method"], "review/start", "{arguments}");
+        assert_eq!(start["params"]["target"], expected, "{arguments}");
+        assert_eq!(start["params"]["delivery"], "inline");
+    }
+}
+
+#[test]
+fn given_a_reverted_thread_listed_twice_should_list_it_once_with_its_latest_state() {
+    // After thread/revert, Codex 0.173 lists the new rollout and the stale
+    // one under the same thread id.
+    let listed = frames(SESSIONS)
+        .filter(|line| line["dir"] == "in" && line["frame"]["result"]["data"].is_array())
+        .last()
+        .unwrap()["frame"]["result"]
+        .clone();
+    assert_eq!(listed["data"].as_array().unwrap().len(), 4);
+    let mut driver = CodexDriver::new(OpenOptions {
+        cwd: "/work".into(),
+        ..Default::default()
+    });
+    driver.start();
+    let request = driver
+        .list_sessions("list-1".into())
+        .unwrap()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) if frame["method"] == "thread/list" => Some(frame),
+            _ => None,
+        })
+        .unwrap();
+    let sessions = driver
+        .handle(&json!({"id": request["id"], "result": listed}))
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::NativeSessions { request_id, result } => {
+                assert_eq!(request_id, "list-1");
+                Some(result.unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let ids: Vec<&str> = sessions
+        .iter()
+        .map(|session| &session.id[session.id.len() - 6..])
+        .collect();
+    assert_eq!(ids, ["9ee52b", "85e22e", "b41f4b"]);
+}
+
+#[test]
 fn given_codex_should_offer_the_list_sessions_action_its_thread_list_serves() {
     let driver = CodexDriver::new(OpenOptions::default());
     assert!(driver.capabilities().list_sessions);
+}
+
+#[test]
+fn given_a_model_change_should_drop_a_staged_effort_the_new_model_does_not_take() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let Effect::Write(request) = replay.driver.read(Read::Models, "model/list", json!({})) else {
+        panic!("model list request")
+    };
+    let efforts = |list: &[&str]| -> Vec<Value> {
+        list.iter().map(|e| json!({"reasoningEffort": e})).collect()
+    };
+    replay.feed(json!({"id": request["id"], "result": {"data": [
+        {"id": "gpt-6.2-sol", "supportedReasoningEfforts": efforts(&["low", "medium", "high", "xhigh", "max", "ultra"]), "defaultReasoningEffort": "low"},
+        {"id": "gpt-6-luna", "supportedReasoningEfforts": efforts(&["low", "medium", "high", "xhigh", "max"]), "defaultReasoningEffort": "medium"},
+    ]}}));
+    let effects = replay.driver.set_model("gpt-6.2-sol").unwrap();
+    replay.apply(effects);
+    let effects = replay.driver.set_effort("ultra").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("ultra")
+    );
+
+    let effects = replay.driver.set_model("gpt-6-luna").unwrap();
+    replay.apply(effects);
+    let session = replay.snapshot().session;
+    assert!(session.efforts.iter().all(|e| e.id != "ultra"));
+    assert_ne!(session.current_effort.as_deref(), Some("ultra"));
+    replay.text("think");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["params"]["model"], "gpt-6-luna");
+    let sent = turn["params"]["effort"].as_str().unwrap();
+    assert_eq!(session.current_effort.as_deref(), Some(sent));
+    assert_ne!(sent, "ultra");
 }
