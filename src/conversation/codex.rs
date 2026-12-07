@@ -249,6 +249,9 @@ pub struct CodexDriver {
     /// Why the turn that is ending failed, from Codex's own error kind.
     failure: Option<FailureKind>,
     limit_reset_at_ms: Option<i64>,
+    /// The account's usage limit, merged from Codex's sparse updates.
+    limits: Limits,
+    limits_reported: bool,
     next_id: u64,
     next_read: u64,
     calls: HashMap<String, Call>,
@@ -319,6 +322,8 @@ impl CodexDriver {
             interrupt_sent: false,
             failure: None,
             limit_reset_at_ms: None,
+            limits: Limits::default(),
+            limits_reported: false,
             next_id: 0,
             next_read: 0,
             calls: HashMap::new(),
@@ -1637,13 +1642,16 @@ impl CodexDriver {
                 }
             }
             Read::RateLimits => {
-                if let Some(limit) = rate_limit(&result["rateLimits"]) {
-                    self.limit_reset_at_ms = limit.resets_at_ms;
-                    out.push(self.session(SessionInfoUpdate {
-                        rate_limit: Some(limit),
-                        ..Default::default()
-                    }));
-                }
+                // The multi-bucket view names the account's own limit; the
+                // single snapshot is its backward-compatible copy.
+                let own = &result["rateLimitsByLimitId"]["codex"];
+                let snapshot = if own.is_object() {
+                    own
+                } else {
+                    &result["rateLimits"]
+                };
+                self.limits = Limits::default();
+                self.merge_limits(snapshot, out);
             }
             Read::Mcp => {
                 for server in result["data"].as_array().into_iter().flatten() {
@@ -1668,6 +1676,23 @@ impl CodexDriver {
                 }));
             }
         }
+    }
+
+    /// Merge a usage-limit snapshot and report the limit when it changed.
+    fn merge_limits(&mut self, snapshot: &Value, out: &mut Vec<Effect>) {
+        let before = self.limits.clone();
+        if !self.limits.merge(snapshot) || (self.limits == before && self.limits_reported) {
+            return;
+        }
+        let Some(limit) = self.limits.rate_limit() else {
+            return;
+        };
+        self.limits_reported = true;
+        self.limit_reset_at_ms = limit.resets_at_ms;
+        out.push(self.session(SessionInfoUpdate {
+            rate_limit: Some(limit),
+            ..Default::default()
+        }));
     }
 
     fn set_mcp(&mut self, name: &str, status: McpServerStatus) {
@@ -1953,15 +1978,7 @@ impl CodexDriver {
                     ..Default::default()
                 }));
             }
-            "account/rateLimits/updated" => {
-                if let Some(limit) = rate_limit(&params["rateLimits"]) {
-                    self.limit_reset_at_ms = limit.resets_at_ms;
-                    out.push(self.session(SessionInfoUpdate {
-                        rate_limit: Some(limit),
-                        ..Default::default()
-                    }));
-                }
-            }
+            "account/rateLimits/updated" => self.merge_limits(&params["rateLimits"], out),
             "account/updated" => {
                 let mode = str_at(params, "authMode");
                 if !mode.is_empty() {
@@ -2708,30 +2725,80 @@ fn usage(token_usage: &Value) -> Usage {
     }
 }
 
-/// Codex reports the primary window for the active account limit.
-fn rate_limit(limits: &Value) -> Option<RateLimit> {
-    if !limits.is_object() {
-        return None;
+/// One Codex usage window as last reported (`RateLimitWindow`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LimitWindow {
+    used_percent: f64,
+    window_mins: Option<i64>,
+    resets_at_ms: Option<i64>,
+}
+
+impl LimitWindow {
+    fn parse(window: &Value) -> Option<Self> {
+        Some(Self {
+            used_percent: window["usedPercent"].as_f64()?,
+            window_mins: window["windowDurationMins"].as_i64(),
+            resets_at_ms: window["resetsAt"]
+                .as_i64()
+                .and_then(|s| s.checked_mul(1000)),
+        })
     }
-    let primary = &limits["primary"];
-    let reached = !limits["rateLimitReachedType"].is_null();
-    let used = primary["usedPercent"].as_f64();
-    if used.is_none() && !reached {
-        return None;
+}
+
+/// The account's own (`codex`) usage limit, merged from Codex's sparse
+/// updates: a window Codex leaves null keeps its last value, and a snapshot
+/// for another bucket (`premium`, …) is not this account's limit.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Limits {
+    primary: Option<LimitWindow>,
+    secondary: Option<LimitWindow>,
+    reached: bool,
+}
+
+impl Limits {
+    /// Merge one `RateLimitSnapshot`; false when it was not this account's.
+    fn merge(&mut self, snapshot: &Value) -> bool {
+        if !snapshot.is_object() {
+            return false;
+        }
+        let id = str_at(snapshot, "limitId");
+        if !id.is_empty() && id != "codex" {
+            return false;
+        }
+        let primary = LimitWindow::parse(&snapshot["primary"]);
+        let secondary = LimitWindow::parse(&snapshot["secondary"]);
+        let reached = !snapshot["rateLimitReachedType"].is_null();
+        if primary.is_some() || secondary.is_some() || reached {
+            // A fresh reading says whether the limit is reached now.
+            self.reached = reached;
+        }
+        self.primary = primary.or(self.primary);
+        self.secondary = secondary.or(self.secondary);
+        true
     }
-    let status = match used {
-        _ if reached => RateLimitStatus::Limited,
-        Some(used) if used >= 100.0 => RateLimitStatus::Limited,
-        Some(used) if used >= RATE_LIMIT_WARNING_PERCENT => RateLimitStatus::Warning,
-        _ => RateLimitStatus::Ok,
-    };
-    Some(RateLimit {
-        status,
-        utilization: used.map(|u| (u / 100.0).clamp(0.0, 1.0)),
-        resets_at_ms: primary["resetsAt"]
-            .as_i64()
-            .and_then(|s| s.checked_mul(1000)),
-    })
+
+    /// The fullest window decides the status and the reset time.
+    fn rate_limit(&self) -> Option<RateLimit> {
+        let fullest = [self.primary, self.secondary]
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
+        if fullest.is_none() && !self.reached {
+            return None;
+        }
+        let used = fullest.map(|w| w.used_percent);
+        let status = match used {
+            _ if self.reached => RateLimitStatus::Limited,
+            Some(used) if used >= 100.0 => RateLimitStatus::Limited,
+            Some(used) if used >= RATE_LIMIT_WARNING_PERCENT => RateLimitStatus::Warning,
+            _ => RateLimitStatus::Ok,
+        };
+        Some(RateLimit {
+            status,
+            utilization: used.map(|u| (u / 100.0).clamp(0.0, 1.0)),
+            resets_at_ms: fullest.and_then(|w| w.resets_at_ms),
+        })
+    }
 }
 
 /// Codex's error kind is a bare name, or an object keyed by the name.

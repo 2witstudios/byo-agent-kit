@@ -6,6 +6,16 @@ const CONTROLS: &str = include_str!("../../tests/fixtures/conversation/live/code
 const INPUTS: &str = include_str!("../../tests/fixtures/conversation/live/codex-inputs.ndjson");
 const TOOLS: &str = include_str!("../../tests/fixtures/conversation/live/codex-tools.ndjson");
 const PATCH: &str = include_str!("../../tests/fixtures/conversation/live/codex-patch.ndjson");
+const STATUS: &str = include_str!("../../tests/fixtures/conversation/live/codex-status.ndjson");
+const USAGE_LIMIT: &str =
+    include_str!("../../tests/fixtures/conversation/live/codex-usage-limit.ndjson");
+
+/// The frames Codex sent in a capture, for one method.
+fn incoming<'a>(recording: &'a str, method: &'a str) -> impl Iterator<Item = Value> + 'a {
+    frames(recording)
+        .filter(move |line| line["dir"] == "in" && line["frame"]["method"] == method)
+        .map(|line| line["frame"].clone())
+}
 
 fn frames(recording: &str) -> impl Iterator<Item = Value> + '_ {
     recording
@@ -865,10 +875,11 @@ fn given_codex_updates_should_report_names_notices_search_plans_and_model_capabi
     );
     assert_eq!(snapshot.session.current_model.as_deref(), Some("text-only"));
     assert!(!snapshot.capabilities.attachments);
+    // The fullest window (the secondary, at 100%) decides.
     let limit = snapshot.session.rate_limit.unwrap();
     assert_eq!(
         (limit.status, limit.utilization, limit.resets_at_ms),
-        (RateLimitStatus::Limited, Some(0.94), Some(4200000))
+        (RateLimitStatus::Limited, Some(1.0), Some(5000000))
     );
     assert_eq!(
         snapshot.turn.unwrap().failure,
@@ -1431,4 +1442,75 @@ fn given_every_session_should_ask_codex_for_the_experimental_api() {
             .unwrap();
         assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
     }
+}
+
+#[test]
+fn given_the_real_usage_limit_read_should_show_the_account_limited_until_its_reset() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let Effect::Write(request) =
+        replay
+            .driver
+            .read(Read::RateLimits, "account/rateLimits/read", Value::Null)
+    else {
+        panic!("rate limit read")
+    };
+    let recorded = frames(USAGE_LIMIT)
+        .find(|line| line["dir"] == "in" && line["frame"]["result"]["rateLimits"].is_object())
+        .unwrap()["frame"]
+        .clone();
+    replay.feed(json!({"id": request["id"], "result": recorded["result"]}));
+    let limit = replay.snapshot().session.rate_limit.unwrap();
+    assert_eq!(
+        (limit.status, limit.utilization, limit.resets_at_ms),
+        (RateLimitStatus::Limited, Some(1.0), Some(1_796_888_303_000))
+    );
+
+    // A rolling update for another bucket, with no windows, is not this
+    // account's limit and changes nothing.
+    for frame in incoming(USAGE_LIMIT, "account/rateLimits/updated") {
+        replay.feed(frame);
+    }
+    assert_eq!(replay.snapshot().session.rate_limit.unwrap(), limit);
+}
+
+#[test]
+fn given_sparse_rate_limit_updates_should_keep_both_windows_and_warn_before_the_limit() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let updates: Vec<Value> = incoming(STATUS, "account/rateLimits/updated").collect();
+    // The first carries both windows: 93% of five hours, 41% of a week.
+    replay.feed(updates[0].clone());
+    let warned = replay.snapshot().session.rate_limit.unwrap();
+    assert_eq!(warned.status, RateLimitStatus::Warning);
+    assert_eq!(warned.utilization, Some(0.93));
+    assert_eq!(
+        warned.resets_at_ms,
+        Some(
+            updates[0]["params"]["rateLimits"]["primary"]["resetsAt"]
+                .as_i64()
+                .unwrap()
+                * 1000
+        )
+    );
+    // Codex then reports null windows after responses that carried no
+    // headers: the last reading stands.
+    let nulls = updates
+        .iter()
+        .filter(|u| u["params"]["rateLimits"]["primary"].is_null())
+        .count();
+    assert!(nulls >= 3);
+    for update in &updates[1..] {
+        if update["params"]["rateLimits"]["primary"].is_null() {
+            replay.feed(update.clone());
+            assert_eq!(replay.snapshot().session.rate_limit.unwrap(), warned);
+        } else {
+            replay.feed(update.clone());
+            break;
+        }
+    }
+    // A 429 fills the five-hour window and marks the limit reached.
+    let limited = replay.snapshot().session.rate_limit.unwrap();
+    assert_eq!(limited.status, RateLimitStatus::Limited);
+    assert_eq!(limited.utilization, Some(1.0));
 }
