@@ -942,7 +942,19 @@ impl ClaudeDriver {
         self.parity.order.retain(|id| !removed.contains(id));
         self.parity.shown.retain(|(id, _, _)| !removed.contains(id));
         self.parity.shown_ids.retain(|id| !removed.contains(id));
-        self.forget_records(&item_ids);
+        let forgotten = self.forget_records(&item_ids);
+        // A message sent while the rewind ran came after a record it
+        // discarded: a fork before it cuts where the conversation now ends.
+        let boundary = self.parity.last_assistant_uuid.clone();
+        for sent in self.parity.sent.values_mut() {
+            if sent
+                .before
+                .as_ref()
+                .is_some_and(|uuid| forgotten.contains(uuid))
+            {
+                sent.before = boundary.clone();
+            }
+        }
         out.push(Effect::event(Event::ItemsRemoved { item_ids }));
         let files = if option == REWIND_BOTH {
             " and restored the files Claude edited"
@@ -960,23 +972,30 @@ impl ClaudeDriver {
         ));
     }
 
-    /// Forget where removed items' records are, so a fork cannot cut at a
-    /// record Claude discarded: each item's own record, and its message's
-    /// latest one (at or after any block of it that went). Earlier blocks of
-    /// a message keep their own records.
-    fn forget_records(&mut self, item_ids: &[String]) {
+    /// Forget the records removed items came from, so a fork cannot cut at
+    /// a record Claude discarded: each item's record (and its message's
+    /// latest one, at or after any block of it that went) is resolved to its
+    /// `uuid` first, then every key pointing at one of those is dropped, its
+    /// API message ID and block keys included (a record of tool calls only is
+    /// removed by its tool IDs). Records before the cutoff keep their keys.
+    /// The `uuid`s forgotten.
+    fn forget_records(&mut self, item_ids: &[String]) -> HashSet<String> {
         let scope = format!("{}:", self.options.id_scope);
-        let mut gone: HashSet<String> = HashSet::new();
+        let parity = &mut self.parity;
+        let mut uuids: HashSet<String> = HashSet::new();
         for id in item_ids {
             let native = id.strip_prefix(&scope).unwrap_or(id);
-            gone.insert(native.to_owned());
-            if let Some((message, _)) = native.rsplit_once(':') {
-                gone.insert(message.to_owned());
+            let message = native.rsplit_once(':').map(|(message, _)| message);
+            for key in std::iter::once(native).chain(message) {
+                if let Some(uuid) = parity.native_uuid.get(key) {
+                    uuids.insert(uuid.clone());
+                }
             }
         }
-        let parity = &mut self.parity;
-        parity.native_uuid.retain(|key, _| !gone.contains(key));
-        parity.native_order.retain(|key| !gone.contains(key));
+        parity.native_uuid.retain(|_, uuid| !uuids.contains(uuid));
+        let kept = &parity.native_uuid;
+        parity.native_order.retain(|key| kept.contains_key(key));
+        uuids
     }
 
     /// Note the items and turns these effects show, in order.
