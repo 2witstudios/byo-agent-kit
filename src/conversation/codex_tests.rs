@@ -2862,6 +2862,129 @@ fn given_a_running_turn_should_refuse_to_enter_or_leave_plan() {
     assert!(replay.driver.set_mode(&others[0]).is_ok());
 }
 
+/// The recorded Codex question (codex-plan line 17) on a running turn,
+/// with `edit` applied to its params; returns the request frame.
+fn ask_recorded_question(replay: &mut Replay, edit: impl FnOnce(&mut Value)) -> Value {
+    let thread = running_turn(replay);
+    let mut request = frames(PLAN_CAPTURE)
+        .find(|l| l["dir"] == "in" && l["frame"]["method"] == "item/tool/requestUserInput")
+        .unwrap()["frame"]
+        .clone();
+    request["params"]["threadId"] = json!(thread);
+    request["params"]["turnId"] = json!("native-1");
+    edit(&mut request["params"]);
+    replay.feed(request.clone());
+    request
+}
+
+#[test]
+fn given_a_secret_codex_question_should_send_the_answer_but_never_keep_it_in_the_transcript() {
+    // given: the recorded question, marked `isSecret` as Codex's schema allows
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let request = ask_recorded_question(&mut replay, |params| {
+        params["questions"][0]["isSecret"] = json!(true);
+    });
+    let pending = replay.snapshot().requests.pop().unwrap();
+
+    // when: the person types a secret, as a chosen answer and as free text
+    let decision = Decision {
+        answers: [("lang".to_owned(), vec!["hunter2".to_owned()])].into(),
+        text: Some("hunter2".into()),
+        ..Default::default()
+    };
+    let effects = replay.driver.respond(&pending.id, &decision).unwrap();
+    replay.apply(effects);
+
+    // then: Codex gets the answer...
+    let sent = replay.writes.pop_front().unwrap();
+    assert_eq!(sent["id"], request["id"]);
+    assert_eq!(
+        sent["result"]["answers"]["lang"]["answers"],
+        json!(["hunter2"])
+    );
+    // ...and the transcript keeps that it was answered, not what was typed
+    let snapshot = replay.snapshot();
+    let kept = serde_json::to_string(&snapshot).unwrap();
+    assert!(!kept.contains("hunter2"), "{kept}");
+    let answered = snapshot
+        .items
+        .iter()
+        .find_map(|item| match &item.body {
+            ItemBody::Question { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
+        .expect("a question item");
+    assert_eq!(answered, QuestionOutcome::Answered);
+}
+
+#[test]
+fn given_an_answered_codex_question_should_go_with_its_turn_on_rewind() {
+    // given: a turn whose question the person answered
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    ask_recorded_question(&mut replay, |_| {});
+    let pending = replay.snapshot().requests.pop().unwrap();
+    let decision = Decision {
+        answers: [("lang".to_owned(), vec!["unittest".to_owned()])].into(),
+        ..Default::default()
+    };
+    let effects = replay.driver.respond(&pending.id, &decision).unwrap();
+    replay.apply(effects);
+    replay.writes.clear();
+    finish_turn(&mut replay, "native-1");
+    let question = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| matches!(item.body, ItemBody::Question { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let opener = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| {
+            matches!(
+                &item.body,
+                ItemBody::UserMessage {
+                    rewind: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("the turn's message offers a rewind")
+        .id
+        .clone();
+
+    // when: the person rewinds to before that turn and Codex reverts it
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(7),
+            &ConversationAction::Rewind {
+                item_id: opener,
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    assert_eq!(revert["method"], "thread/revert");
+    replay.feed(json!({"id": revert["id"], "result": {"thread": {"turns": []}}}));
+
+    // then: the answered question went with its turn
+    assert!(
+        replay
+            .snapshot()
+            .items
+            .iter()
+            .all(|item| item.id != question),
+        "the question stayed after its turn was rewound"
+    );
+}
+
 #[test]
 fn given_a_recorded_codex_question_should_ask_it_once_and_send_the_answer_codex_expects() {
     // given: the request_user_input Codex sent in codex-plan (line 17),
