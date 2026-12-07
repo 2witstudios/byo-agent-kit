@@ -81,6 +81,7 @@
 - Claude Code: a hook whose response says nothing ends instead of staying running. Rewind bookkeeping stays bounded to the transcript, and a compaction's turn can be rewound.
 - Claude Code: the session list holds only this folder's sessions, also for long folder names that share a prefix, and never a transcript named like a command-line flag.
 - Claude Code: a rate limit Claude sent is kept when only another window changes. A fork at a block of a reply cuts at that block's own record. Rewinding a turn also removes the question answered in it.
+- Claude Code: a fork after a rewind cuts at the record Claude confirmed. A follow-up's fork boundary is taken when Claude starts it. Rewinding to a message whose turn aged out of the kept history removes every later turn.
 - Codex: a review turn ends. Its inner turn no longer replaces the turn that `turn/completed` names, which left the review running and blocked every later message, compaction and rewind. A review's message offers no rewind, since Codex keeps no start boundary for a review turn.
 - Codex: a fork from a person's message keeps only what came before it, and forking from the first message is refused.
 - Codex: a rewind forgets the plan proposals it removed, so `implement_plan` refuses them.
@@ -92,9 +93,11 @@
 - Codex: a Codex command wins over a skill with the same name; `$name` still sends the skill.
 - Codex: a resumed chat's history, inline or paged, can be rewound, forked and implemented from. A message sent while a rewind is pending waits until Codex has reverted. Fork and rewind follow the order turns began, so an earlier turn's late diff stays with it.
 - Codex: Codex's echo of Plan's read-only sandbox no longer replaces the working sandbox setting.
+- Codex: a `/plan` request queued behind a rewind runs as Plan even if the mode changes before it starts. A Plan turn also waits for `model/list`, so a configured Plan effort the model lacks is not sent. A model reroute drops a staged speed tier the new model lacks. `/fast` stays a Codex command on a model without it, instead of running a skill of that name. Resumed history is placed before a message sent while it loaded, so fork and rewind from that message see it.
 - Codex: a reverted thread is listed once.
 - OpenCode: sessions made through a symlinked folder reopen, subagent sessions stay out of the chat's anchors and turns, and a compaction with an unknown status shows as running.
 - OpenCode: a subagent's usage, title, commands and settings never reach the chat's own session. A form's `_custom` text field pairs only with a choice field. A title lookup due while another is out is sent when that one answers. An effort asked for while opening waits for the model asked for with it. A failed second session listing keeps the sessions already found and says why in a notice.
+- OpenCode: a newer effort choice replaces one held for the startup model.
 - `SessionInfo::merge` with an empty window list clears the mirrored `rate_limit`. A question ended with a deny or cancel option is declined or cancelled even when answers came with it. `Conversation::from_snapshot` clears the activity, which belonged to the process that stopped.
 
 ## [0.1.0-alpha.2] · 2026-12-04
