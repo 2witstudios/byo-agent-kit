@@ -671,7 +671,12 @@ fn question_outcome(request: &RuntimeRequest, decision: &Decision) -> (QuestionO
                 .map(|answer| answer.trim())
                 .filter(|answer| !answer.is_empty());
             if secret(id) {
-                shown.take(1).map(|_| SECRET_ANSWER).collect::<Vec<_>>()
+                // Even a blank secret is what Codex got: answered, hidden.
+                let given = answers.iter().any(|answer| !answer.is_empty());
+                given
+                    .then_some(SECRET_ANSWER)
+                    .into_iter()
+                    .collect::<Vec<_>>()
             } else {
                 shown.collect()
             }
@@ -680,17 +685,14 @@ fn question_outcome(request: &RuntimeRequest, decision: &Decision) -> (QuestionO
     if !answers.is_empty() {
         return (QuestionOutcome::Answered, answers.join(", "));
     }
+    let any_secret = request.questions.iter().any(|q| q.secret);
     if let Some(text) = decision
         .text
         .as_deref()
-        .map(str::trim)
+        .map(|t| if any_secret { t } else { t.trim() })
         .filter(|t| !t.is_empty())
     {
-        let shown = if request.questions.iter().any(|q| q.secret) {
-            SECRET_ANSWER
-        } else {
-            text
-        };
+        let shown = if any_secret { SECRET_ANSWER } else { text };
         return (QuestionOutcome::Answered, shown.to_owned());
     }
     if decision.option_id.is_none() {
@@ -2000,6 +2002,23 @@ mod contract_tests {
         assert!(!kept.contains("hunter2"), "{kept}");
         assert_eq!(
             ended(&request, Some(typed)),
+            (QuestionOutcome::Answered, SECRET_ANSWER.to_owned())
+        );
+        // a blank secret answer is still an answer Codex got: answered, hidden
+        let blank = |answers: Vec<(String, Vec<String>)>, text: Option<String>| Decision {
+            answers: answers.into_iter().collect(),
+            text,
+            ..Default::default()
+        };
+        assert_eq!(
+            ended(
+                &request,
+                Some(blank(vec![("key".into(), vec![" ".into()])], None))
+            ),
+            (QuestionOutcome::Answered, SECRET_ANSWER.to_owned())
+        );
+        assert_eq!(
+            ended(&request, Some(blank(Vec::new(), Some(" ".into())))),
             (QuestionOutcome::Answered, SECRET_ANSWER.to_owned())
         );
         // while typed text to a request without secrets stays visible
