@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 use serde_json::Value;
 
 use super::{
-    Attachment, Capabilities, Decision, DriverKind, Event, Item, ItemBody, ItemStatus, Mention,
-    UserMessage,
+    ActionReply, ActionToken, Attachment, Capabilities, ConversationAction, Decision, DriverKind,
+    Event, Item, ItemBody, ItemStatus, Mention, SessionOrigin, UserMessage,
 };
 
 #[derive(serde::Serialize)]
@@ -186,6 +186,29 @@ pub struct OpenOptions {
     pub agent_version: Option<String>,
     /// Host-provided workspace guidance. Drivers opt in through native channels.
     pub workspace_instructions: Option<String>,
+    /// Set when this chat was made by a `fork` action and has no session of
+    /// its own yet: open a copy of `resume` (cut where it says) instead of
+    /// `resume` itself. Only a driver reporting `Capabilities::fork` is
+    /// handed one.
+    pub fork: Option<SessionOrigin>,
+    /// Turn on the agent's Remote Control when the session starts, as its
+    /// terminal's `--remote-control [name]` does. Only the Claude driver
+    /// uses it; the others ignore it.
+    pub remote_control: Option<RemoteControl>,
+    /// Allow Claude's safety-check asks (`can_use_tool` with
+    /// `decision_reason_type: safetyCheck`) at once while the session's
+    /// current mode is `bypassPermissions`, with a warning notice instead of
+    /// a card. Every other ask, and any ask in another mode, is asked as
+    /// usual. For a host that launched the agent in bypass permissions and
+    /// wants it not to stop. Only the Claude driver uses it.
+    pub allow_safety_checks: bool,
+}
+
+/// Remote Control asked for at launch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteControl {
+    /// The remote session's name. `None` lets the agent name it.
+    pub name: Option<String>,
 }
 
 /// IDs the engine assigns to a submitted message and the turn it starts.
@@ -195,11 +218,25 @@ pub struct SendIds {
     pub turn_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One of the agent's own sessions: what [`Driver::list_sessions`] reports
+/// and what a `list_sessions` action returns.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct NativeSession {
     pub id: String,
     pub cwd: String,
+    /// Its title, or its first message when it has none.
     pub label: String,
+    /// When the session last changed, in Unix milliseconds, when the agent
+    /// reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub updated_at_ms: Option<i64>,
+    /// When the session started, in Unix milliseconds, when the agent
+    /// reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub created_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +276,13 @@ pub enum Effect {
         message_id: String,
         outcome: super::SteerOutcome,
         fallback: bool,
+    },
+    /// The answer to the action handed over with `token`
+    /// ([`Driver::action`]), now or once the agent replied. An `Err` is a
+    /// message for the person, such as the agent's own error.
+    ActionResult {
+        token: ActionToken,
+        result: Result<ActionReply, String>,
     },
 }
 
@@ -329,6 +373,10 @@ pub trait Driver: Send {
     fn session_opened(&self) -> bool {
         false
     }
+    /// List the agent's saved sessions for the working directory. The
+    /// answer is [`Effect::NativeSessions`] carrying `request_id`. This is
+    /// how a host serves [`ConversationAction::ListSessions`], which never
+    /// goes through [`action`](Self::action).
     fn list_sessions(&mut self, _request_id: String) -> Result<Vec<Effect>, DriverError> {
         Err(DriverError::Unsupported("listing native sessions"))
     }
@@ -384,6 +432,10 @@ pub trait Driver: Send {
     fn set_mode(&mut self, _mode: &str) -> Result<Vec<Effect>, DriverError> {
         Err(DriverError::Unsupported("changing the mode"))
     }
+    /// Change the reasoning effort (`Capabilities::set_effort`).
+    fn set_effort(&mut self, _effort: &str) -> Result<Vec<Effect>, DriverError> {
+        Err(DriverError::Unsupported("changing the effort"))
+    }
     /// Hand a message the driver holds (its message ID) to the agent now,
     /// into or ahead of the running turn (`Capabilities::steer`).
     fn send_now(&mut self, _queued_id: &str) -> Result<Vec<Effect>, DriverError> {
@@ -428,6 +480,38 @@ pub trait Driver: Send {
     /// Compact the conversation (`Capabilities::compact`).
     fn compact(&mut self) -> Result<Vec<Effect>, DriverError> {
         Err(DriverError::Unsupported("compacting"))
+    }
+    /// Change one of `SessionInfo::settings`. The host has checked the
+    /// setting exists and takes `value`.
+    fn set_setting(&mut self, _id: &str, _value: &str) -> Result<Vec<Effect>, DriverError> {
+        Err(DriverError::Unsupported("changing this setting"))
+    }
+    /// Start an action (`Capabilities::allows`). Answer it with
+    /// [`Effect::ActionResult`] carrying `token`, in the returned effects or
+    /// later from [`handle`](Self::handle) when the agent replies. The host
+    /// gives up after a timeout, so an answer that never comes is reported,
+    /// not waited on forever. An `Err` here refuses it at once.
+    ///
+    /// Two session actions are the host's own and never come here:
+    /// [`ConversationAction::ListSessions`] goes through
+    /// [`list_sessions`](Self::list_sessions), and
+    /// [`ConversationAction::OpenSession`] opens a new driver with
+    /// `OpenOptions::resume`.
+    fn action(
+        &mut self,
+        _token: ActionToken,
+        _action: &ConversationAction,
+    ) -> Result<Vec<Effect>, DriverError> {
+        Err(DriverError::Unsupported("this action"))
+    }
+    /// The agent's own ID anchoring transcript item `item_id`, for a host
+    /// serving an action through the agent's own API (such as undoing to a
+    /// message). Its meaning is per agent and need not be the item's own
+    /// message: OpenCode over ACP never names a live user message, so its
+    /// driver anchors a user item on the first assistant message of the turn
+    /// it started. `None` when the driver keeps no such link.
+    fn native_id(&self, _item_id: &str) -> Option<String> {
+        None
     }
 }
 
@@ -493,6 +577,8 @@ impl Turns {
                 text: text.to_owned(),
                 attachments,
                 mentions,
+                rewind: None,
+                review: None,
             },
             parent_item_id: None,
             sender: None,
@@ -754,6 +840,14 @@ mod tests {
             Err(DriverError::Unsupported(_))
         ));
         assert!(matches!(driver.compact(), Err(DriverError::Unsupported(_))));
+        assert!(matches!(
+            driver.set_setting("fast_mode", "true"),
+            Err(DriverError::Unsupported(_))
+        ));
+        assert!(matches!(
+            driver.action(ActionToken(1), &ConversationAction::ListSessions),
+            Err(DriverError::Unsupported(_))
+        ));
     }
 
     #[test]

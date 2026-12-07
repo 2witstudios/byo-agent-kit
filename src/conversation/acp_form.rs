@@ -15,6 +15,61 @@ struct Field {
     values: HashMap<String, Value>,
     required: bool,
     skip: Option<String>,
+    /// The property that takes typed text for this choice: OpenCode pairs
+    /// every question `q{i}` with a free-text `q{i}_custom`, which it takes
+    /// over the choice when it is not empty.
+    custom: Option<String>,
+    /// A number typed as text: whole numbers only when `integer`, within
+    /// the schema's `minimum` and `maximum`.
+    number: Option<Number>,
+}
+
+/// The suffix of OpenCode's free-text companion to a choice property.
+const CUSTOM_SUFFIX: &str = "_custom";
+
+/// A string property with no choices of its own, so it takes typed text.
+fn is_text(schema: &Value) -> bool {
+    schema["type"] == "string"
+        && schema.get("oneOf").is_none()
+        && schema.get("anyOf").is_none()
+        && schema.get("enum").is_none()
+}
+
+/// A property whose answer is picked from its listed choices (`oneOf`,
+/// `anyOf` or `enum`, on itself or on an array's items), as OpenCode's
+/// questions are.
+fn is_choice(schema: &Value) -> bool {
+    let choices = if schema["type"] == "array" {
+        &schema["items"]
+    } else {
+        schema
+    };
+    ["oneOf", "anyOf", "enum"]
+        .iter()
+        .any(|key| choices[*key].is_array())
+}
+
+struct Number {
+    integer: bool,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+}
+
+impl Number {
+    fn value(&self, typed: &str) -> Option<Value> {
+        let typed = typed.trim();
+        let value: f64 = typed.parse().ok().filter(|n: &f64| n.is_finite())?;
+        if self.minimum.is_some_and(|min| value < min)
+            || self.maximum.is_some_and(|max| value > max)
+        {
+            return None;
+        }
+        if self.integer {
+            typed.parse::<i64>().ok().map(Value::from)
+        } else {
+            serde_json::Number::from_f64(value).map(Value::Number)
+        }
+    }
 }
 
 impl Form {
@@ -33,9 +88,25 @@ impl Form {
             .flatten()
             .filter_map(Value::as_str)
             .collect();
+        // A text property named after a choice property is that choice's
+        // own answer, not a question of its own. Any other `_custom` field,
+        // such as one beside a number, is a question of its own.
+        let companion = |id: &str| {
+            id.strip_suffix(CUSTOM_SUFFIX)
+                .filter(|base| properties.get(*base).is_some_and(is_choice))
+                .is_some_and(|_| is_text(&properties[id]) && !required.contains(id))
+        };
         let fields = properties
             .iter()
-            .map(|(id, field)| Field::parse(id, field, required.contains(id.as_str())))
+            .filter(|(id, _)| !companion(id))
+            .map(|(id, field)| {
+                let custom = format!("{id}{CUSTOM_SUFFIX}");
+                let custom = properties
+                    .contains_key(&custom)
+                    .then_some(custom)
+                    .filter(|custom| companion(custom));
+                Field::parse(id, field, required.contains(id.as_str()), custom)
+            })
             .collect::<Option<Vec<_>>>()?;
         Some(Self { fields })
     }
@@ -69,10 +140,42 @@ impl Form {
             if answers.is_empty() || (!field.question.multi_select && answers.len() != 1) {
                 return Err(invalid());
             }
+            if let Some(custom) = &field.custom {
+                let (chosen, typed): (Vec<_>, Vec<_>) = answers
+                    .iter()
+                    .partition(|answer| field.values.contains_key(*answer));
+                let typed = typed
+                    .iter()
+                    .map(|text| text.trim())
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if typed.len() > 8192 || (chosen.is_empty() && typed.is_empty()) {
+                    return Err(invalid());
+                }
+                if !chosen.is_empty() {
+                    let values: Vec<Value> = chosen
+                        .iter()
+                        .map(|label| field.values[*label].clone())
+                        .collect();
+                    let value = if field.question.multi_select {
+                        Value::Array(values)
+                    } else {
+                        values[0].clone()
+                    };
+                    content.insert(id.clone(), value);
+                }
+                if !typed.is_empty() {
+                    content.insert(custom.clone(), Value::String(typed));
+                }
+                continue;
+            }
             let values = answers
                 .iter()
                 .map(|answer| {
-                    if field.question.allow_custom
+                    if let Some(number) = &field.number {
+                        number.value(answer)
+                    } else if field.question.allow_custom
                         && !answer.trim().is_empty()
                         && answer.len() <= 8192
                     {
@@ -95,7 +198,7 @@ impl Form {
 }
 
 impl Field {
-    fn parse(id: &str, schema: &Value, required: bool) -> Option<Self> {
+    fn parse(id: &str, schema: &Value, required: bool, custom: Option<String>) -> Option<Self> {
         let mut options = Vec::new();
         let mut values = HashMap::new();
         let multi_select = schema["type"] == "array";
@@ -137,9 +240,17 @@ impl Field {
                     return None;
                 }
             }
+            "number" | "integer" => {}
             _ => return None,
         }
-        let allow_custom = str_at(schema, "type") == "string" && options.is_empty();
+        let number = matches!(str_at(schema, "type"), "number" | "integer").then(|| Number {
+            integer: schema["type"] == "integer",
+            minimum: schema["minimum"].as_f64(),
+            maximum: schema["maximum"].as_f64(),
+        });
+        let allow_custom = (str_at(schema, "type") == "string" && options.is_empty())
+            || custom.is_some()
+            || number.is_some();
         let skip = (!required).then(|| {
             let mut label = "Skip this field".to_owned();
             while values.contains_key(&label) {
@@ -163,12 +274,113 @@ impl Field {
             options,
             multi_select,
             allow_custom,
+            secret: false,
         };
         Some(Self {
             question,
             values,
             required,
             skip,
+            custom,
+            number,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn form() -> Form {
+        Form::parse(&json!({"mode": "form", "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "title": "How many", "minimum": 1, "maximum": 10},
+                "ratio": {"type": "number", "title": "Ratio"},
+            },
+            "required": ["count"],
+        }}))
+        .expect("numbers are typed answers")
+    }
+
+    fn decision(count: &str, ratio: &str) -> Decision {
+        Decision {
+            answers: BTreeMap::from([
+                ("count".to_owned(), vec![count.to_owned()]),
+                ("ratio".to_owned(), vec![ratio.to_owned()]),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn given_number_fields_should_ask_for_typed_text() {
+        let questions = form().questions();
+        assert!(questions.iter().all(|q| q.allow_custom));
+        assert_eq!(questions[0].header, "How many");
+        assert!(
+            questions[0].options.is_empty(),
+            "a required number has no skip"
+        );
+        assert_eq!(
+            questions[1].options.len(),
+            1,
+            "an optional one can be skipped"
+        );
+    }
+
+    #[test]
+    fn given_typed_numbers_should_send_numbers() {
+        let answer = form().answer(&decision(" 3 ", "0.5")).unwrap();
+        assert_eq!(
+            answer,
+            json!({"action": "accept", "content": {"count": 3, "ratio": 0.5}})
+        );
+        let skipped = form().answer(&decision("3", "Skip this field")).unwrap();
+        assert_eq!(
+            skipped,
+            json!({"action": "accept", "content": {"count": 3}})
+        );
+    }
+
+    #[test]
+    fn given_text_that_is_not_a_fitting_number_should_refuse_it() {
+        for count in ["three", "2.5", "0", "11", ""] {
+            assert!(form().answer(&decision(count, "1")).is_err(), "{count:?}");
+        }
+        assert!(form().answer(&decision("2", "NaN")).is_err());
+    }
+
+    #[test]
+    fn given_a_custom_named_text_field_beside_a_number_should_ask_both_questions() {
+        // given: an ordinary form, not OpenCode's choice-and-custom pair
+        let form = Form::parse(&json!({"mode": "form", "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "title": "How many"},
+                "count_custom": {"type": "string", "title": "Label"},
+            },
+            "required": ["count"],
+        }}))
+        .expect("a number and a text field");
+
+        // when
+        let ids: Vec<_> = form.questions().into_iter().map(|q| q.id).collect();
+        let answer = form.answer(&Decision {
+            answers: BTreeMap::from([
+                ("count".to_owned(), vec!["3".to_owned()]),
+                ("count_custom".to_owned(), vec!["apples".to_owned()]),
+            ]),
+            ..Default::default()
+        });
+
+        // then
+        assert_eq!(ids, ["count", "count_custom"]);
+        assert_eq!(
+            answer.unwrap(),
+            json!({"action": "accept", "content": {"count": 3, "count_custom": "apples"}})
+        );
     }
 }

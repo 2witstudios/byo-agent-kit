@@ -80,13 +80,19 @@ struct Outgoing {
     native_started: bool,
     follow_up_turn: Option<String>,
     native_queued: bool,
+    /// The person's message as shown, which rewind and fork go back to.
+    item: Option<Item>,
 }
 
 impl Outgoing {
+    /// Every message carries its own ID as `uuid`, which Claude keeps as the
+    /// record's ID: `rewind_files` and `rewind_conversation` take it
+    /// (`claude-rewind:20`).
     fn frame(&self) -> Value {
         json!({
             "type": "user",
             "message": {"role": "user", "content": self.content},
+            "uuid": self.ids.message_id,
         })
     }
 }
@@ -107,6 +113,10 @@ pub struct ClaudeDriver {
     control_seq: u64,
     /// Control requests this driver sent and is waiting on, by request ID.
     controls: HashMap<String, Value>,
+    /// A `bridge_state` failure seen while our `remote_control` request
+    /// waits: Claude's reply says the same, but if Claude exits first this
+    /// is the only word of it (the reason, if any).
+    bridge_failed: Option<Option<String>>,
     initialized: bool,
     /// The last usage-limit notice: whether the request was refused, and when the limit resets.
     limit: Option<(bool, Option<i64>)>,
@@ -146,6 +156,7 @@ pub struct ClaudeDriver {
     tasks: HashMap<String, String>,
     /// The compaction item still waiting for its summary.
     compaction: Option<Item>,
+    parity: parity::Parity,
 }
 
 impl ClaudeDriver {
@@ -154,7 +165,12 @@ impl ClaudeDriver {
         let thread = Thread {
             agent_version: options.agent_version.clone(),
             driver: DriverKind::Claude,
-            native_session_id: options.resume.clone().or(options.session_id.clone()),
+            // A fork gets its own ID from Claude, in `system/init`.
+            native_session_id: if options.fork.is_some() {
+                None
+            } else {
+                options.resume.clone().or(options.session_id.clone())
+            },
             model: options.model.clone(),
         };
         Self {
@@ -169,6 +185,7 @@ impl ClaudeDriver {
             pending: HashMap::new(),
             control_seq: 0,
             controls: HashMap::new(),
+            bridge_failed: None,
             initialized: false,
             limit: None,
             auth_failed: false,
@@ -194,6 +211,7 @@ impl ClaudeDriver {
             subagents: HashMap::new(),
             tasks: HashMap::new(),
             compaction: None,
+            parity: parity::Parity::default(),
         }
     }
 
@@ -255,6 +273,7 @@ impl ClaudeDriver {
         }
         self.held.push_back(outgoing);
         self.pump(&mut out);
+        self.note_shown(&out);
         Ok(out)
     }
 
@@ -297,6 +316,8 @@ impl ClaudeDriver {
                 text: text.clone(),
                 attachments: (!message.attachments.is_empty()).then(|| message.attachments.clone()),
                 mentions: (!message.mentions.is_empty()).then(|| message.mentions.clone()),
+                rewind: None,
+                review: None,
             },
         );
         item.sender.clone_from(&message.sender);
@@ -312,13 +333,16 @@ impl ClaudeDriver {
             native_started: false,
             follow_up_turn: None,
             native_queued: false,
+            item: Some(item.clone()),
         };
         Ok((outgoing, item))
     }
 
     fn hand_off(&mut self, message: Outgoing) -> Effect {
         let mut frame = message.frame();
-        frame["uuid"] = json!(message.ids.message_id);
+        if let Some(item) = &message.item {
+            self.note_sent(item);
+        }
         frame["priority"] = json!(if message.follow_up_turn.is_some() {
             "next"
         } else {
@@ -423,9 +447,11 @@ impl ClaudeDriver {
             native_started: false,
             follow_up_turn: None,
             native_queued: false,
+            item: None,
         });
         let mut out = Vec::new();
         self.pump(&mut out);
+        self.note_shown(&out);
         Ok(out)
     }
 
@@ -435,7 +461,10 @@ impl ClaudeDriver {
         self.control_seq += 1;
         let id = format!("pu-{subtype}-{}", self.control_seq);
         request["subtype"] = json!(subtype);
-        if matches!(subtype, "set_model" | "set_permission_mode") {
+        if matches!(
+            subtype,
+            "set_model" | "set_permission_mode" | "remote_control"
+        ) {
             self.controls.insert(id.clone(), request.clone());
         }
         Effect::Write(json!({
@@ -520,6 +549,9 @@ impl ClaudeDriver {
                 turn_id,
                 started_at_ms: None,
             }));
+            if let Some(item) = &message.item {
+                self.note_sent(item);
+            }
             out.push(Effect::Write(message.frame()));
         }
     }
@@ -554,6 +586,14 @@ impl ClaudeDriver {
         fn keep_some<T: PartialEq>(new: Option<T>, old: &Option<T>) -> Option<T> {
             new.filter(|v| old.as_ref() != Some(v))
         }
+        let rate_limits = keep(update.rate_limits, &s.rate_limits);
+        // New windows without the scalar would make it the most constrained
+        // window: keep the one Claude sent, even unchanged.
+        let rate_limit = if rate_limits.is_some() {
+            update.rate_limit
+        } else {
+            keep_some(update.rate_limit, &s.rate_limit)
+        };
         let changed = SessionInfoUpdate {
             goal: keep_some(update.goal, &s.goal),
             title: keep_some(update.title, &s.title),
@@ -562,10 +602,17 @@ impl ClaudeDriver {
             current_model: keep_some(update.current_model, &s.current_model),
             modes: keep(update.modes, &s.modes),
             current_mode: keep_some(update.current_mode, &s.current_mode),
+            efforts: keep(update.efforts, &s.efforts),
+            current_effort: keep_some(update.current_effort, &s.current_effort),
             usage: keep_some(update.usage, &s.usage),
-            rate_limit: keep_some(update.rate_limit, &s.rate_limit),
+            rate_limit,
             mcp_servers: keep(update.mcp_servers, &s.mcp_servers),
             account: keep_some(update.account, &s.account),
+            rate_limits,
+            settings: keep(update.settings, &s.settings),
+            mode_cycle: keep(update.mode_cycle, &s.mode_cycle),
+            rewind_options: keep(update.rewind_options, &s.rewind_options),
+            background_tasks: keep(update.background_tasks, &s.background_tasks),
         };
         if self.session.merge(&changed) {
             out.push(Effect::event(Event::SessionInfo {
@@ -630,18 +677,15 @@ impl ClaudeDriver {
         commands
     }
 
-    /// The modes `set_permission_mode` takes, labelled as the design does,
-    /// plus the current one if Claude runs in a mode of its own (`auto`).
+    /// The modes Shift+Tab steps through, as Claude Code titles them, plus
+    /// the current one if Claude runs in a mode of its own.
     fn session_modes(&self) -> Vec<ModeOption> {
-        let mut ids = vec!["default", "acceptEdits", "plan"];
-        if self.options.permission == PermissionMode::Auto {
-            ids.push("bypassPermissions");
-        }
-        let mut modes: Vec<ModeOption> = ids
+        let mut modes: Vec<ModeOption> = self
+            .mode_cycle()
             .into_iter()
             .map(|id| ModeOption {
-                id: id.to_owned(),
-                label: mode_label(id),
+                label: mode_label(&id),
+                id,
                 description: None,
             })
             .collect();
@@ -753,9 +797,10 @@ impl ClaudeDriver {
                 label: plan.to_owned(),
                 plan: Some(plan.to_owned()),
             }),
-            ..Default::default()
+            ..self.parity_initialized(reply)
         };
         self.publish(update, out);
+        out.push(self.read_settings());
     }
 
     /// `system/init`, sent on every turn (`claude-startup:22`).
@@ -823,7 +868,7 @@ impl ClaudeDriver {
             modes: Some(self.session_modes()),
             current_mode: self.mode.clone(),
             mcp_servers: mcp,
-            ..Default::default()
+            ..self.parity_frame(frame)
         };
         self.publish(update, out);
     }
@@ -841,7 +886,19 @@ impl ClaudeDriver {
     fn control_response(&mut self, frame: &Value, out: &mut Vec<Effect>) {
         let response = &frame["response"];
         let id = str_at(response, "request_id");
+        if self.parity_answered(id, response, out) {
+            self.pump(out);
+            return;
+        }
         let ours = self.controls.remove(id);
+        if ours
+            .as_ref()
+            .is_some_and(|request| request["subtype"] == "remote_control")
+        {
+            self.remote_control_answered(id, response, out);
+            self.pump(out);
+            return;
+        }
         if str_at(response, "subtype") != "success" {
             self.pump(out);
             return;
@@ -867,6 +924,7 @@ impl ClaudeDriver {
                         ..Default::default()
                     };
                     self.publish(update, out);
+                    self.parity_model_changed(out);
                 }
             }
             "set_permission_mode" => {
@@ -879,11 +937,29 @@ impl ClaudeDriver {
                         ..Default::default()
                     };
                     self.publish(update, out);
+                    let update = self.parity_frame(&Value::Null);
+                    self.publish(update, out);
                 }
             }
             _ => {}
         }
         self.pump(out);
+    }
+
+    /// A mode Claude reports on `system/status`, whoever changed it: a
+    /// confirmed `set_permission_mode`, an approved plan, or Remote Control.
+    fn mode_reported(&mut self, frame: &Value, out: &mut Vec<Effect>) {
+        let mode = str_at(frame, "permissionMode");
+        if mode.is_empty() {
+            return;
+        }
+        self.mode = Some(mode.to_owned());
+        let update = SessionInfoUpdate {
+            modes: Some(self.session_modes()),
+            current_mode: Some(mode.to_owned()),
+            ..self.parity_frame(&Value::Null)
+        };
+        self.publish(update, out);
     }
 
     /// Claude's report on a message sent with a `uuid` (`claude-controls:113`).
@@ -892,6 +968,11 @@ impl ClaudeDriver {
         let Some(at) = self.handed.iter().position(|m| m.ids.message_id == uuid) else {
             return;
         };
+        // A follow-up refreshes its fork boundary in `start_follow_up`,
+        // whichever report starts it; a steer does here.
+        if str_at(frame, "state") == "started" && self.handed[at].follow_up_turn.is_none() {
+            self.sent_started(uuid);
+        }
         match str_at(frame, "state") {
             "queued" => self.handed[at].native_queued = true,
             "started" if self.handed[at].follow_up_turn.is_some() => {
@@ -910,6 +991,9 @@ impl ClaudeDriver {
                     && message.steered_item.is_some()
                     && !message.cancel_requested
                 {
+                    // Back with the host until it is sent again; nothing
+                    // to rewind to until Claude runs it.
+                    self.forget_sent(uuid);
                     out.push(Effect::Steer {
                         message_id: uuid.to_owned(),
                         outcome: super::SteerOutcome::QueuedForNextTurn,
@@ -921,6 +1005,7 @@ impl ClaudeDriver {
                 out.push(Effect::event(Event::Unqueued {
                     id: uuid.to_owned(),
                 }));
+                self.forget_sent(uuid);
                 out.push(withdrawn(&message));
                 self.pump(out);
             }
@@ -930,6 +1015,10 @@ impl ClaudeDriver {
 
     fn start_follow_up(&mut self, at: usize, out: &mut Vec<Effect>) {
         let mut message = self.handed.remove(at);
+        // What Claude recorded before it started the message is what a fork
+        // before it keeps (a `system/status` can start it before its
+        // lifecycle does).
+        self.sent_started(&message.ids.message_id);
         let turn_id = match self.turn() {
             Some(turn) => turn,
             None => {
@@ -957,6 +1046,7 @@ impl ClaudeDriver {
             },
             fallback: false,
         });
+        self.sent_joined(&message_id, &turn_id);
         if let Some(mut item) = message.steered_item.take() {
             item.turn_id = Some(turn_id);
             out.push(Effect::event(Event::Item { item }));
@@ -1091,6 +1181,42 @@ impl ClaudeDriver {
 
     fn assistant(&mut self, frame: &Value, parent: Option<String>, out: &mut Vec<Effect>) {
         let message = &frame["message"];
+        self.note_assistant(frame);
+        if parent.is_none() {
+            self.output_resumed(out);
+        }
+        // An API failure Claude reports as its own message (VIS-E,
+        // `claude-errors:17`): an error notice, not something Claude said.
+        if str_at(message, "model") == "<synthetic>" && !str_at(frame, "error").is_empty() {
+            self.assistant_error(frame);
+            let text = content_text(&message["content"]);
+            if !text.trim().is_empty() {
+                let mut item = Item::new(
+                    self.id(&format!("{}:error", str_at(message, "id"))),
+                    self.turn(),
+                    ItemStatus::Completed,
+                    ItemBody::Notice {
+                        level: NoticeLevel::Error,
+                        text: text.trim().to_owned(),
+                    },
+                );
+                item.parent_item_id = parent;
+                item.ended_at_ms = timestamp(frame);
+                out.push(Effect::event(Event::Item { item }));
+            }
+            return;
+        }
+        self.assistant_error(frame);
+        let at = timestamp(frame);
+        let message_id = str_at(message, "id").to_owned();
+        let streamed = self.streamed.contains(&message_id);
+        let Some(blocks) = message["content"].as_array() else {
+            return;
+        };
+        self.assistant_blocks(blocks, &message_id, streamed, at, parent, out);
+    }
+
+    fn assistant_error(&mut self, frame: &Value) {
         match str_at(frame, "error") {
             "authentication_failed"
             | "oauth_org_not_allowed"
@@ -1103,12 +1229,17 @@ impl ClaudeDriver {
             }
             _ => {}
         }
-        let at = timestamp(frame);
-        let message_id = str_at(message, "id").to_owned();
-        let streamed = self.streamed.contains(&message_id);
-        let Some(blocks) = message["content"].as_array() else {
-            return;
-        };
+    }
+
+    fn assistant_blocks(
+        &mut self,
+        blocks: &[Value],
+        message_id: &str,
+        streamed: bool,
+        at: Option<i64>,
+        parent: Option<String>,
+        out: &mut Vec<Effect>,
+    ) {
         for block in blocks {
             match str_at(block, "type") {
                 kind @ ("tool_use" | "server_tool_use")
@@ -1296,6 +1427,7 @@ impl ClaudeDriver {
         };
         match str_at(frame, "subtype") {
             "task_started" => {
+                self.note_task_started(frame, out);
                 let is_agent = str_at(frame, "task_type") == "local_agent"
                     || !str_at(frame, "subagent_type").is_empty();
                 if !is_agent || tool_use_id.is_empty() {
@@ -1322,6 +1454,8 @@ impl ClaudeDriver {
                 item.body = ItemBody::Subagent {
                     title: str_at(frame, "description").to_owned(),
                     agent: (!agent.is_empty()).then(|| agent.to_owned()),
+                    progress: None,
+                    duration_ms: None,
                 };
                 item.started_at_ms = written_at(frame).or(item.started_at_ms);
                 self.subagents.insert(tool_use_id, item.clone());
@@ -1403,7 +1537,9 @@ impl ClaudeDriver {
             _ => return,
         };
         self.limit = Some((status == RateLimitStatus::Limited, resets_at_ms));
+        let rate_limits = self.rate_windows(info);
         let update = SessionInfoUpdate {
+            rate_limits,
             rate_limit: Some(RateLimit {
                 status,
                 utilization: info["utilization"].as_f64(),
@@ -1514,6 +1650,39 @@ impl ClaudeDriver {
                 )
             }
         };
+        if self.options.allow_safety_checks
+            && self.mode.as_deref() == Some("bypassPermissions")
+            && str_at(body, "decision_reason_type") == "safetyCheck"
+        {
+            self.allow_safety_check(&request_id, input, &detail, body, out);
+            if stop_held {
+                out.extend(self.interrupt());
+            }
+            return;
+        }
+        let reason = match self.ask_reason(body) {
+            Some((reason, safety_check)) => {
+                if safety_check {
+                    // A client that shows only the card's title would not
+                    // say why: say it in the transcript too, where every
+                    // client shows it.
+                    let id = self.id(&format!("{request_id}-why"));
+                    out.push(Effect::event(Event::Item {
+                        item: Item::new(
+                            id,
+                            self.turn(),
+                            ItemStatus::Completed,
+                            ItemBody::Notice {
+                                level: NoticeLevel::Warning,
+                                text: reason.clone(),
+                            },
+                        ),
+                    }));
+                }
+                Some(reason)
+            }
+            None => None,
+        };
         let tool_use_id = str_at(body, "tool_use_id");
         let request = RuntimeRequest {
             id: self.id(&request_id),
@@ -1522,9 +1691,12 @@ impl ClaudeDriver {
             kind,
             title,
             detail,
+            reason,
             options,
             questions,
             status: RequestStatus::Pending,
+            server: None,
+            url: None,
         };
         out.push(Effect::event(Event::Request {
             request: request.clone(),
@@ -1541,6 +1713,75 @@ impl ClaudeDriver {
         if stop_held {
             out.extend(self.interrupt());
         }
+    }
+
+    /// Allow a safety check the host asked to allow in bypass permissions
+    /// (`OpenOptions::allow_safety_checks`): answered at once, unchanged, and
+    /// recorded in the transcript as a warning with Claude's reason and what
+    /// it allowed.
+    fn allow_safety_check(
+        &mut self,
+        request_id: &str,
+        input: Value,
+        detail: &str,
+        body: &Value,
+        out: &mut Vec<Effect>,
+    ) {
+        let reason = without_escapes(str_at(body, "decision_reason"));
+        let reason = reason.trim();
+        let mut text = format!("Allowed in {}", mode_label("bypassPermissions"));
+        if !reason.is_empty() {
+            text.push_str(&format!(": {reason}"));
+        }
+        if !detail.is_empty() {
+            text.push('\n');
+            text.push_str(detail);
+        }
+        let id = self.id(&format!("{request_id}-why"));
+        out.push(Effect::event(Event::Item {
+            item: Item::new(
+                id,
+                self.turn(),
+                ItemStatus::Completed,
+                ItemBody::Notice {
+                    level: NoticeLevel::Warning,
+                    text,
+                },
+            ),
+        }));
+        out.push(Effect::Write(json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": {"behavior": "allow", "updatedInput": input},
+            },
+        })));
+    }
+
+    /// Why Claude asks, for the card: the reason it gives "for the consent
+    /// line of the host's dialog". A safety check asks even in bypass
+    /// permissions (`classifier_approvable` is set whenever one is
+    /// involved, nested in a compound command too), so the card says so.
+    fn ask_reason(&self, body: &Value) -> Option<(String, bool)> {
+        let reason = without_escapes(str_at(body, "decision_reason"));
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return None;
+        }
+        let safety_check = body.get("classifier_approvable").is_some()
+            || str_at(body, "decision_reason_type") == "safetyCheck";
+        let text = if !safety_check {
+            reason.to_owned()
+        } else if self.mode.as_deref() == Some("bypassPermissions") {
+            format!(
+                "Claude's safety check asks even in {}: {reason}",
+                mode_label("bypassPermissions")
+            )
+        } else {
+            format!("Claude's safety check: {reason}")
+        };
+        Some((text, safety_check))
     }
 
     fn result(&mut self, frame: &Value, out: &mut Vec<Effect>) {
@@ -1584,6 +1825,8 @@ impl ClaudeDriver {
             };
             self.publish(update, out);
         }
+        let update = self.parity_frame(frame);
+        self.publish(update, out);
 
         // Send now can interrupt Claude without an explicit stop request.
         let steered = self
@@ -1602,6 +1845,7 @@ impl ClaudeDriver {
         let Some(turn_id) = self.turns.finish() else {
             return;
         };
+        let ended = turn_id.clone();
         let failed =
             frame["is_error"].as_bool().unwrap_or(false) || str_at(frame, "subtype") != "success";
         let limited = self.limit.is_some_and(|(refused, _)| refused);
@@ -1636,7 +1880,9 @@ impl ClaudeDriver {
         self.streams.clear();
         self.streamed.clear();
         self.pending.clear();
+        self.parity.elicitations.clear();
         self.compaction = None;
+        self.turn_cleared();
         let turn_usage = frame["usage"].is_object().then(|| Usage {
             total: Some(counts(&frame["usage"], TokenCounts::default())),
             ..self.usage()
@@ -1651,6 +1897,7 @@ impl ClaudeDriver {
             error,
             usage: turn_usage,
         }));
+        self.parity_turn_ended(frame, &ended, out);
         if let Some(at) = self
             .handed
             .iter()
@@ -1677,11 +1924,20 @@ impl Driver for ClaudeDriver {
             resume: true,
             set_model: true,
             set_mode: true,
+            // `apply_flag_settings {effortLevel}` (`claude-effort:13–17`).
+            set_effort: true,
             attachments: true,
             steer: self.steer,
             native_follow_up: self.native_follow_up,
             compact: true,
             cost: true,
+            fork: true,
+            rewind: true,
+            background_tasks: true,
+            context_breakdown: true,
+            mcp_actions: true,
+            rename: true,
+            ..Default::default()
         }
     }
 
@@ -1698,7 +1954,26 @@ impl Driver for ClaudeDriver {
         ]
         .map(String::from)
         .into();
-        if let Some(id) = &self.options.resume {
+        // File checkpoints, for rewind (SES-C), and tool hooks' output (CL-D).
+        args.extend([
+            "--settings".into(),
+            parity::CHECKPOINTING.into(),
+            "--include-hook-events".into(),
+        ]);
+        if let Some(super::SessionOrigin::Fork {
+            session_id,
+            native_at,
+        }) = &self.options.fork
+        {
+            args.extend([
+                "--resume".into(),
+                session_id.clone(),
+                "--fork-session".into(),
+            ]);
+            if let Some(at) = native_at {
+                args.extend(["--resume-session-at".into(), at.clone()]);
+            }
+        } else if let Some(id) = &self.options.resume {
             args.extend(["--resume".into(), id.clone()]);
         } else if let Some(id) = &self.options.session_id {
             args.extend(["--session-id".into(), id.clone()]);
@@ -1733,6 +2008,7 @@ impl Driver for ClaudeDriver {
         if self.options.permission == PermissionMode::Plan {
             effects.push(self.control("set_permission_mode", json!({"mode": "plan"})));
         }
+        effects.extend(self.remote_control_request());
         effects
     }
 
@@ -1778,6 +2054,9 @@ impl Driver for ClaudeDriver {
                 }
             }
         }
+        if kind == "system" && subtype == "status" {
+            self.mode_reported(frame, &mut out);
+        }
         let working = root
             && (matches!(kind, "stream_event" | "assistant")
                 || (kind == "system" && subtype == "status"));
@@ -1800,7 +2079,8 @@ impl Driver for ClaudeDriver {
                 "init" => self.init(frame, &mut out),
                 "compact_boundary" => self.compacted(frame, &mut out),
                 "task_started" | "task_updated" | "task_notification" => self.task(frame, &mut out),
-                _ => {}
+                "bridge_state" => self.bridge_state(frame, &mut out),
+                _ => self.parity_system(frame, &mut out),
             },
             "rate_limit_event" => self.rate_limit(frame, &mut out),
             "active_goal" if root => {
@@ -1822,14 +2102,22 @@ impl Driver for ClaudeDriver {
                     &mut out,
                 );
             }
-            "stream_event" => self.stream_event(&frame["event"], parent, &mut out),
+            "stream_event" => {
+                if root {
+                    self.output_resumed(&mut out);
+                }
+                self.stream_event(&frame["event"], parent, &mut out);
+            }
             "assistant" => self.assistant(frame, parent, &mut out),
             "user" => self.user(frame, root, &mut out),
             "command_lifecycle" => self.lifecycle(frame, &mut out),
             "control_response" => self.control_response(frame, &mut out),
             "control_request" => {
-                if str_at(&frame["request"], "subtype") == "can_use_tool" {
+                let subtype = str_at(&frame["request"], "subtype");
+                if subtype == "can_use_tool" {
                     self.permission(frame, &mut out);
+                } else if subtype == "elicitation" {
+                    self.elicitation(frame, &mut out);
                 } else {
                     // Any other request needs an answer or the agent waits forever.
                     out.push(Effect::Write(json!({
@@ -1844,16 +2132,15 @@ impl Driver for ClaudeDriver {
             }
             "control_cancel_request" => {
                 let id = self.id(str_at(frame, "request_id"));
-                if let Some(mut pending) = self.pending.remove(&id) {
-                    pending.request.status = RequestStatus::Cancelled;
-                    out.push(Effect::event(Event::Request {
-                        request: pending.request,
-                    }));
+                self.forget_elicitation(&id);
+                if let Some(pending) = self.pending.remove(&id) {
+                    out.extend(pending.request.end(None).into_iter().map(Effect::event));
                 }
             }
             "result" => self.result(frame, &mut out),
             _ => {}
         }
+        self.note_shown(&out);
         out
     }
 
@@ -1981,6 +2268,26 @@ impl Driver for ClaudeDriver {
             .pending
             .get(request_id)
             .ok_or_else(|| DriverError::UnknownRequest(request_id.to_owned()))?;
+        if let Some(answer) = self.elicitation_answer(request_id, decision) {
+            let answer = answer?;
+            self.forget_elicitation(request_id);
+            let pending = self.pending.remove(request_id).expect("checked above");
+            let mut out = vec![Effect::Write(json!({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": pending.native_id, "response": answer},
+            }))];
+            out.extend(
+                pending
+                    .request
+                    .end(Some(decision))
+                    .into_iter()
+                    .map(Effect::event),
+            );
+            // The answer is a transcript item: rewind takes it with its turn.
+            self.note_shown(&out);
+            return Ok(out);
+        }
+        let mut denied = None;
         let deny = |text: &str| json!({"behavior": "deny", "message": text});
         let reason = decision
             .text
@@ -2012,7 +2319,10 @@ impl Driver for ClaudeDriver {
                     "updatedInput": pending.input,
                     "updatedPermissions": pending.suggestions,
                 }),
-                Some(DENY) => deny(&reason),
+                Some(DENY) => {
+                    denied = pending.request.item_id.clone();
+                    deny(&reason)
+                }
                 other => {
                     return Err(DriverError::InvalidDecision(format!(
                         "request {request_id} has no option {other:?}"
@@ -2020,29 +2330,48 @@ impl Driver for ClaudeDriver {
                 }
             }
         };
-        let mut pending = self.pending.remove(request_id).expect("checked above");
-        pending.request.status = RequestStatus::Resolved;
-        Ok(vec![
-            Effect::Write(json!({
-                "type": "control_response",
-                "response": {"subtype": "success", "request_id": pending.native_id, "response": response},
-            })),
-            Effect::event(Event::Request {
-                request: pending.request,
-            }),
-        ])
+        if let Some(item_id) = denied {
+            // Shown as the denied tool call already: not again at the end (CL-E).
+            let scope = format!("{}:", self.options.id_scope);
+            let native = item_id.strip_prefix(&scope).unwrap_or(&item_id).to_owned();
+            self.note_denied(&native);
+        }
+        let pending = self.pending.remove(request_id).expect("checked above");
+        let mut out = vec![Effect::Write(json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": pending.native_id, "response": response},
+        }))];
+        out.extend(
+            pending
+                .request
+                .end(Some(decision))
+                .into_iter()
+                .map(Effect::event),
+        );
+        self.note_shown(&out);
+        Ok(out)
     }
 
     fn closed(&mut self, exit_code: Option<i32>) -> Vec<Effect> {
         let interrupted = self.turns.interrupting;
-        self.pending.clear();
+        // Nothing can answer them now: end each, as when Claude cancels one,
+        // including those asked outside any turn (an MCP page to open).
+        let mut pending: Vec<_> = self.pending.drain().collect();
+        pending.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out: Vec<Effect> = pending
+            .into_iter()
+            .flat_map(|(_, pending)| pending.request.end(None))
+            .map(Effect::event)
+            .collect();
         self.streams.clear();
+        if let Some(notice) = self.remote_control_unanswered() {
+            out.push(notice);
+        }
         self.controls.clear();
         let reason = match exit_code {
             Some(code) => format!("Claude Code exited with code {code}"),
             None => "Claude Code exited".into(),
         };
-        let mut out = Vec::new();
         if let Some(turn_id) = self.turns.finish() {
             out.push(Effect::event(Event::TurnEnded {
                 stop_reason: None,
@@ -2062,12 +2391,15 @@ impl Driver for ClaudeDriver {
         // Messages still waiting were never given to the agent, or never
         // started: say so, rather than leave them looking as if they will run.
         let mut unsent: Vec<(String, Option<String>)> = Vec::new();
-        for message in self.handed.drain(..) {
+        let handed: Vec<_> = self.handed.drain(..).collect();
+        for message in handed {
+            self.forget_sent(&message.ids.message_id);
             if message.steered_item.is_some() {
                 continue;
             }
             unsent.push((message.ids.turn_id, Some(message.ids.message_id)));
         }
+        self.abandon_asks(&reason, &mut out);
         for message in self.held.drain(..) {
             unsent.push((
                 message.ids.turn_id,
@@ -2101,6 +2433,22 @@ impl Driver for ClaudeDriver {
     fn busy(&self) -> bool {
         self.turns.busy() || !self.held.is_empty() || !self.handed.is_empty()
     }
+
+    fn set_effort(&mut self, effort: &str) -> Result<Vec<Effect>, DriverError> {
+        self.change_effort(effort)
+    }
+
+    fn set_setting(&mut self, id: &str, value: &str) -> Result<Vec<Effect>, DriverError> {
+        self.change_setting(id, value)
+    }
+
+    fn action(
+        &mut self,
+        token: super::ActionToken,
+        action: &super::ConversationAction,
+    ) -> Result<Vec<Effect>, DriverError> {
+        self.start_action(token, action)
+    }
 }
 
 fn not_queued(id: &str) -> DriverError {
@@ -2109,7 +2457,10 @@ fn not_queued(id: &str) -> DriverError {
 
 fn message_body(text: String, reasoning: bool) -> ItemBody {
     if reasoning {
-        ItemBody::Reasoning { text }
+        ItemBody::Reasoning {
+            text,
+            summary: false,
+        }
     } else {
         ItemBody::AssistantMessage { text }
     }
@@ -2126,6 +2477,8 @@ fn withdrawn(message: &Outgoing) -> Effect {
                 text: message.text.clone(),
                 attachments: None,
                 mentions: None,
+                rewind: None,
+                review: None,
             },
         ),
     })
@@ -2209,13 +2562,40 @@ fn names(list: &Value) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-fn mode_label(id: &str) -> String {
+/// Text without the terminal escape sequences Claude may put in it.
+fn without_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.next_if_eq(&'[').is_some() {
+            // CSI: parameters and intermediates up to a final byte.
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            chars.next();
+        }
+    }
+    out
+}
+
+/// A mode's title in Claude Code's own mode table (2.1.335). Bypass
+/// permissions and Claude's classifier-run auto mode are different modes:
+/// only the first skips Claude's prompts.
+pub(super) fn mode_label(id: &str) -> String {
     match id {
-        "default" => "Ask first",
+        "default" => "Manual",
         "acceptEdits" => "Accept edits",
         "plan" => "Plan",
-        "bypassPermissions" | "auto" => "Auto",
-        "dontAsk" => "Don't ask",
+        "bypassPermissions" => "Bypass Permissions",
+        "auto" => "Auto",
+        "dontAsk" => "Don't Ask",
         other => other,
     }
     .to_owned()
@@ -2285,6 +2665,7 @@ fn questions(input: &Value) -> Vec<Question> {
                         .unwrap_or_default(),
                     multi_select: q["multiSelect"].as_bool().unwrap_or(false),
                     allow_custom: true,
+                    secret: false,
                 })
                 .collect()
         })
@@ -2368,6 +2749,7 @@ fn web_results(detail: &Value) -> Vec<WebResult> {
             found.push(WebResult {
                 title: str_at(v, "title").to_owned(),
                 url: url.to_owned(),
+                snippet: None,
             });
         }
     };
@@ -2401,6 +2783,7 @@ fn tool_item(id: &str, call: &ToolCall, status: ItemStatus, output: &str, detail
             kind,
             diff,
             hunks: hunks.clone(),
+            diagnostics: Vec::new(),
         }
     };
     let body = match call.name.as_str() {
@@ -2467,6 +2850,8 @@ fn tool_item(id: &str, call: &ToolCall, status: ItemStatus, output: &str, detail
             ItemBody::Subagent {
                 title: str_at(input, "description").to_owned(),
                 agent: (!agent.is_empty()).then(|| agent.to_owned()),
+                progress: None,
+                duration_ms: None,
             }
         }
         name => ItemBody::Tool {
@@ -2490,5 +2875,10 @@ fn tool_item(id: &str, call: &ToolCall, status: ItemStatus, output: &str, detail
     item
 }
 
+mod parity;
+#[cfg(test)]
+mod parity_tests;
+mod remote;
+pub mod sessions;
 #[cfg(test)]
 mod tests;

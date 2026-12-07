@@ -43,6 +43,8 @@ impl Conversation {
         {
             turn.status = TurnStatus::Interrupted;
         }
+        // A retry, compaction or wait belonged to the process that stopped.
+        snapshot.session.activity = None;
         for delivery in snapshot.deliveries.values_mut() {
             if delivery.state == super::DeliveryState::Queued
                 && delivery.steer_outcome == Some(super::SteerOutcome::Pending)
@@ -67,6 +69,8 @@ impl Conversation {
                             text: queued.text.clone(),
                             attachments: None,
                             mentions: None,
+                            rewind: None,
+                            review: None,
                         },
                     );
                     item.sender.clone_from(&queued.sender);
@@ -272,6 +276,8 @@ impl Conversation {
                     turn.retry_at_ms = *retry_at_ms;
                     turn.usage.clone_from(usage);
                     turn.stop_reason.clone_from(stop_reason);
+                    // A pause belongs to the turn it paused.
+                    self.snapshot.session.activity = None;
                 }
                 ended
             }
@@ -285,6 +291,12 @@ impl Conversation {
                 self.upsert(item)
             }
             Event::SessionInfo { session } => self.snapshot.session.merge(session),
+            Event::ItemsRemoved { item_ids } => self.remove_items(item_ids),
+            Event::Activity { activity } => {
+                let changed = self.snapshot.session.activity != *activity;
+                self.snapshot.session.activity.clone_from(activity);
+                changed
+            }
             Event::Queued { message } => {
                 match self.snapshot.queued.iter_mut().find(|m| m.id == message.id) {
                     Some(held) if held == message => false,
@@ -365,6 +377,46 @@ impl Conversation {
         true
     }
 
+    /// Drop the named items, every item nested under them, and the
+    /// requests raised from any of them.
+    fn remove_items(&mut self, item_ids: &[String]) -> bool {
+        let mut gone: std::collections::HashSet<&str> = item_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| self.index.contains_key(*id))
+            .collect();
+        if gone.is_empty() {
+            return false;
+        }
+        // Nothing orders a child after its parent, so repeat until a pass
+        // finds no more.
+        loop {
+            let before = gone.len();
+            for item in &self.snapshot.items {
+                if item
+                    .parent_item_id
+                    .as_deref()
+                    .is_some_and(|parent| gone.contains(parent))
+                {
+                    gone.insert(item.id.as_str());
+                }
+            }
+            if gone.len() == before {
+                break;
+            }
+        }
+        let gone: std::collections::HashSet<String> = gone.into_iter().map(str::to_owned).collect();
+        self.snapshot.items.retain(|item| !gone.contains(&item.id));
+        self.snapshot.requests.retain(|request| {
+            !request
+                .item_id
+                .as_ref()
+                .is_some_and(|item_id| gone.contains(item_id))
+        });
+        self.reindex();
+        true
+    }
+
     fn upsert(&mut self, item: Item) -> bool {
         if let Some(&i) = self.index.get(&item.id) {
             if self.snapshot.items[i] == item {
@@ -391,15 +443,22 @@ impl Conversation {
         };
         let target = match &mut self.snapshot.items[i].body {
             ItemBody::AssistantMessage { text }
-            | ItemBody::Reasoning { text }
+            | ItemBody::Reasoning { text, .. }
             | ItemBody::UserMessage { text, .. }
+            | ItemBody::PlanProposal { text }
             | ItemBody::Notice { text, .. } => text,
-            ItemBody::Command { output, .. } | ItemBody::Tool { output, .. } => output,
+            ItemBody::Command { output, .. }
+            | ItemBody::Tool { output, .. }
+            | ItemBody::Hook { output, .. } => output,
             ItemBody::FileChange { .. }
+            | ItemBody::PermissionDenied { .. }
+            | ItemBody::TurnDiff { .. }
+            | ItemBody::GeneratedImage { .. }
             | ItemBody::Plan { .. }
             | ItemBody::WebSearch { .. }
             | ItemBody::Compaction { .. }
             | ItemBody::Subagent { .. }
+            | ItemBody::Question { .. }
             | ItemBody::Unknown => {
                 return false;
             }
@@ -454,9 +513,12 @@ mod tests {
                 kind: RequestKind::Command,
                 title: "Run a command".into(),
                 detail: String::new(),
+                reason: None,
                 options: vec![],
                 questions: vec![],
                 status,
+                server: None,
+                url: None,
             },
         }
     }
@@ -659,15 +721,30 @@ mod tests {
         );
         c.apply(&message("m1", "partial", ItemStatus::Running), 2);
         c.apply(&request("r1", RequestStatus::Pending), 3);
+        c.apply(
+            &Event::Activity {
+                activity: Some(super::super::Activity {
+                    kind: super::super::ActivityKind::Retrying,
+                    message: "Retrying".into(),
+                    attempt: Some(1),
+                    max_attempts: None,
+                    next_retry_at_ms: None,
+                    since_ms: 4,
+                }),
+            },
+            4,
+        );
+        assert!(c.snapshot().session.activity.is_some());
 
         // when
         let reopened = Conversation::from_snapshot(c.snapshot().clone());
 
-        // then
+        // then: the retry belonged to the process that stopped
         let s = reopened.snapshot();
         assert!(!s.is_running());
         assert_eq!(s.items[0].status, ItemStatus::Cancelled);
         assert!(s.requests.is_empty());
+        assert_eq!(s.session.activity, None);
     }
 
     #[test]
@@ -931,7 +1008,10 @@ mod tests {
             "m1",
             None,
             ItemStatus::Completed,
-            ItemBody::Reasoning { text: "x".into() },
+            ItemBody::Reasoning {
+                text: "x".into(),
+                summary: false,
+            },
         );
         item.started_at_ms = Some(3);
         item.ended_at_ms = Some(7);
@@ -1052,6 +1132,8 @@ mod tests {
                 ItemBody::Subagent {
                     title: "t".into(),
                     agent: None,
+                    progress: None,
+                    duration_ms: None,
                 },
             ),
         ] {
@@ -1079,5 +1161,271 @@ mod tests {
 
         // then
         assert_eq!(changed, [false, false, false]);
+    }
+
+    fn running_turn(c: &mut Conversation) {
+        c.apply(
+            &Event::TurnStarted {
+                turn_id: "t1".into(),
+                started_at_ms: Some(1),
+            },
+            1,
+        );
+    }
+
+    fn retrying() -> crate::conversation::Activity {
+        crate::conversation::Activity {
+            kind: crate::conversation::ActivityKind::Retrying,
+            message: "Overloaded; retrying".into(),
+            attempt: Some(2),
+            max_attempts: Some(10),
+            next_retry_at_ms: Some(5_000),
+            since_ms: 2,
+        }
+    }
+
+    #[test]
+    fn given_an_activity_should_show_it_until_the_driver_clears_it() {
+        // given
+        let mut c = conversation();
+        running_turn(&mut c);
+
+        // when
+        let set = c.apply(
+            &Event::Activity {
+                activity: Some(retrying()),
+            },
+            2,
+        );
+        let shown = c.snapshot().session.activity.clone();
+        let cleared = c.apply(&Event::Activity { activity: None }, 3);
+        let again = c.apply(&Event::Activity { activity: None }, 4);
+
+        // then
+        assert!(set);
+        assert_eq!(shown, Some(retrying()));
+        assert!(cleared);
+        assert!(!again, "clearing nothing changes nothing");
+        assert_eq!(c.snapshot().session.activity, None);
+    }
+
+    #[test]
+    fn given_an_activity_when_the_turn_ends_should_clear_it() {
+        // given
+        let mut c = conversation();
+        running_turn(&mut c);
+        c.apply(
+            &Event::Activity {
+                activity: Some(retrying()),
+            },
+            2,
+        );
+
+        // when
+        c.apply(
+            &Event::TurnEnded {
+                stop_reason: None,
+                turn_id: "t1".into(),
+                status: TurnStatus::Failed,
+                ended_at_ms: Some(3),
+                error: Some("overloaded".into()),
+                failure: None,
+                retry_at_ms: None,
+                usage: None,
+            },
+            3,
+        );
+
+        // then
+        assert_eq!(c.snapshot().session.activity, None);
+    }
+
+    #[test]
+    fn given_the_new_item_bodies_should_take_streamed_text_where_they_hold_text() {
+        // given
+        let mut c = conversation();
+        for (id, body) in [
+            ("plan", ItemBody::PlanProposal { text: "1. ".into() }),
+            (
+                "hook",
+                ItemBody::Hook {
+                    event: "PreToolUse".into(),
+                    name: "lint".into(),
+                    output: String::new(),
+                    exit_code: None,
+                    outcome: None,
+                },
+            ),
+            (
+                "diff",
+                ItemBody::TurnDiff {
+                    changes: Vec::new(),
+                },
+            ),
+        ] {
+            c.apply(
+                &Event::Item {
+                    item: Item::new(id, None, ItemStatus::Running, body),
+                },
+                1,
+            );
+        }
+
+        // when
+        let changed: Vec<bool> = ["plan", "hook", "diff"]
+            .iter()
+            .map(|id| {
+                c.apply(
+                    &Event::TextDelta {
+                        item_id: (*id).into(),
+                        text: "step".into(),
+                    },
+                    2,
+                )
+            })
+            .collect();
+
+        // then
+        assert_eq!(changed, [true, true, false]);
+        assert!(matches!(&c.snapshot().items[0].body,
+            ItemBody::PlanProposal { text } if text == "1. step"));
+        assert!(matches!(&c.snapshot().items[1].body,
+            ItemBody::Hook { output, .. } if output == "step"));
+    }
+
+    fn completed(id: &str, parent: Option<&str>) -> Item {
+        let mut item = Item::new(
+            id,
+            None,
+            ItemStatus::Completed,
+            ItemBody::AssistantMessage { text: id.into() },
+        );
+        item.parent_item_id = parent.map(str::to_owned);
+        item
+    }
+
+    #[test]
+    fn given_a_child_stored_before_its_parent_when_the_parent_is_removed_should_drop_the_child() {
+        // given: nothing in `Event::Item` orders a child after its parent
+        let mut c = conversation();
+        for item in [
+            completed("grandchild", Some("child")),
+            completed("child", Some("parent")),
+            completed("parent", None),
+            completed("other", None),
+        ] {
+            c.apply(&Event::Item { item }, 1);
+        }
+
+        // when
+        c.apply(
+            &Event::ItemsRemoved {
+                item_ids: vec!["parent".into()],
+            },
+            2,
+        );
+
+        // then
+        let ids: Vec<&str> = c.snapshot().items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["other"]);
+    }
+
+    #[test]
+    fn given_items_removed_should_drop_them_and_their_children_and_keep_the_rest() {
+        // given: a rewind takes back u2 and the reply nested under it
+        let mut c = conversation();
+        for item in [
+            completed("u1", None),
+            completed("u2", None),
+            completed("tool", Some("u2")),
+            completed("nested", Some("tool")),
+            completed("a3", None),
+        ] {
+            c.apply(&Event::Item { item }, 1);
+        }
+
+        // when
+        let removed = c.apply(
+            &Event::ItemsRemoved {
+                item_ids: vec!["u2".into(), "a3".into(), "never-seen".into()],
+            },
+            2,
+        );
+        let again = c.apply(
+            &Event::ItemsRemoved {
+                item_ids: vec!["u2".into()],
+            },
+            3,
+        );
+
+        // then
+        assert!(removed);
+        assert!(!again, "removing nothing changes nothing");
+        let ids: Vec<&str> = c.snapshot().items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["u1"]);
+        // the index follows: a later upsert of a kept item replaces it in place
+        c.apply(
+            &Event::Item {
+                item: completed("u1", None),
+            },
+            4,
+        );
+        c.apply(
+            &Event::Item {
+                item: completed("u2", None),
+            },
+            5,
+        );
+        let ids: Vec<&str> = c.snapshot().items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["u1", "u2"], "redo re-emits what it restores");
+    }
+
+    #[test]
+    fn given_removed_items_should_also_drop_requests_raised_from_them() {
+        let mut c = conversation();
+        c.apply(
+            &Event::Item {
+                item: completed("tool", None),
+            },
+            1,
+        );
+        let mut request = RuntimeRequest {
+            id: "r1".into(),
+            turn_id: None,
+            item_id: Some("tool".into()),
+            kind: RequestKind::Command,
+            title: "Run".into(),
+            detail: String::new(),
+            reason: None,
+            options: Vec::new(),
+            questions: Vec::new(),
+            status: RequestStatus::Pending,
+            server: None,
+            url: None,
+        };
+        c.apply(
+            &Event::Request {
+                request: request.clone(),
+            },
+            1,
+        );
+        request.id = "r2".into();
+        request.item_id = None;
+        c.apply(&Event::Request { request }, 1);
+
+        c.apply(
+            &Event::ItemsRemoved {
+                item_ids: vec!["tool".into()],
+            },
+            2,
+        );
+
+        let ids: Vec<&str> = c
+            .snapshot()
+            .requests
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(ids, ["r2"]);
     }
 }

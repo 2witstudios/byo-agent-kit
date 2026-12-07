@@ -62,3 +62,44 @@ fn given_supported_agent_commands_should_open_the_protocol_through_the_same_api(
         );
     }
 }
+
+#[test]
+fn given_an_action_a_driver_does_not_implement_should_refuse_it_at_once() {
+    use byo_agent_kit::{ActionToken, ConversationAction, DriverError};
+    let mut driver = DriverKind::Claude.open(OpenOptions::default());
+
+    let refused = driver.action(ActionToken(1), &ConversationAction::Redo);
+
+    assert!(matches!(refused, Err(DriverError::Unsupported(_))));
+    assert!(!driver.capabilities().allows(&ConversationAction::Redo));
+}
+
+#[test]
+fn given_listed_native_sessions_should_answer_a_list_sessions_action_with_them() {
+    use byo_agent_kit::{ActionResult, NativeSession};
+    let result = ActionResult::Sessions {
+        sessions: vec![NativeSession {
+            id: "s1".into(),
+            cwd: "/work".into(),
+            label: "Fix the parser".into(),
+            updated_at_ms: Some(1_796_618_781_159),
+            created_at_ms: None,
+        }],
+    };
+
+    // An unknown time is left out.
+    let wire = json!({"type":"sessions","sessions":[
+        {"id":"s1","cwd":"/work","label":"Fix the parser","updated_at_ms":1_796_618_781_159_i64}
+    ]});
+    assert_eq!(serde_json::to_value(&result).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<ActionResult>(wire).unwrap(),
+        result
+    );
+}
+
+#[test]
+fn given_a_driver_without_native_links_should_report_no_native_id() {
+    let driver = DriverKind::Codex.open(OpenOptions::default());
+    assert_eq!(driver.native_id("item-1"), None);
+}

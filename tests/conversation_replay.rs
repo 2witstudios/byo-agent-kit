@@ -71,8 +71,39 @@ impl Replay {
                 | Effect::ControlComplete { .. }
                 | Effect::NativeSessions { .. }
                 | Effect::NativeGoalRead { .. }
-                | Effect::NativeHistory { .. } => {}
-                Effect::Write(frame) => {
+                | Effect::NativeHistory { .. }
+                | Effect::ActionResult { .. } => {}
+                // OpenCode title lookups have their own ids and are
+                // answered apart; the recorded client made none.
+                Effect::Write(frame)
+                    if frame["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("title-")) => {}
+                Effect::Write(mut frame) => {
+                    if self.driver.kind() == DriverKind::Claude {
+                        // These captures predate the message `uuid` Claude
+                        // now gets with every message (rewind goes back to
+                        // it), and the settings read-backs and AI title the
+                        // driver asks for by itself.
+                        if frame["type"] == "user" && frame.get("priority").is_none() {
+                            frame.as_object_mut().unwrap().remove("uuid");
+                        }
+                        if frame["type"] == "control_request"
+                            && matches!(
+                                frame["request"]["subtype"].as_str(),
+                                Some("get_settings" | "generate_session_title")
+                            )
+                        {
+                            self.writes.push(frame);
+                            continue;
+                        }
+                    }
+                    if self.driver.kind() == DriverKind::Codex && frame["method"] == "config/read" {
+                        // These captures predate the config read for Plan's
+                        // effort (`codex-config` records it); left unanswered.
+                        self.writes.push(frame);
+                        continue;
+                    }
                     self.writes.push(frame.clone());
                     self.unmatched.push_back(frame);
                 }
@@ -150,6 +181,17 @@ impl Replay {
                     "title": "BYO Agent Kit",
                     "version": env!("CARGO_PKG_VERSION"),
                 });
+            }
+            if expected["method"] == "initialize"
+                && let Some(capabilities) = expected.pointer_mut("/params/clientCapabilities")
+                && capabilities.get("terminal").is_some()
+            {
+                // ACP client capabilities declared since the capture: form
+                // questions (OpenCode asks no question without it) and
+                // OpenCode's child-session updates.
+                capabilities["elicitation"] = json!({"form": {}});
+                capabilities["_meta"] = json!({"opencode/child-session-updates": true});
+                capabilities["session"] = json!({"compaction": {}});
             }
             assert_eq!(
                 written, expected,
@@ -775,7 +817,7 @@ fn given_codex_error_kinds_should_tell_a_usage_limit_from_a_sign_in_failure() {
 /// by a scripted client rather than the drivers: see `live/README.md`. They
 /// hold requests today's drivers do not send yet, so they are checked for
 /// shape and scrubbing and folded through the drivers, not replayed exactly.
-const LIVE: [(&str, DriverKind, &str); 16] = [
+const LIVE: [(&str, DriverKind, &str); 46] = [
     (
         "claude-startup",
         DriverKind::Claude,
@@ -805,6 +847,71 @@ const LIVE: [(&str, DriverKind, &str); 16] = [
         "claude-steer",
         DriverKind::Claude,
         include_str!("fixtures/conversation/live/claude-steer.ndjson"),
+    ),
+    (
+        "claude-effort",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-effort.ndjson"),
+    ),
+    (
+        "claude-effort-launch",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-effort-launch.ndjson"),
+    ),
+    (
+        "claude-rewind",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-rewind.ndjson"),
+    ),
+    (
+        "claude-rewind-off",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-rewind-off.ndjson"),
+    ),
+    (
+        "claude-rewind-settings",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-rewind-settings.ndjson"),
+    ),
+    (
+        "claude-sessions",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-sessions.ndjson"),
+    ),
+    (
+        "claude-fork",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-fork.ndjson"),
+    ),
+    (
+        "claude-fork-at",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-fork-at.ndjson"),
+    ),
+    (
+        "claude-errors",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-errors.ndjson"),
+    ),
+    (
+        "claude-background",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-background.ndjson"),
+    ),
+    (
+        "claude-mcp",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-mcp.ndjson"),
+    ),
+    (
+        "claude-hooks",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-hooks.ndjson"),
+    ),
+    (
+        "claude-modes",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-modes.ndjson"),
     ),
     (
         "codex-startup",
@@ -856,6 +963,91 @@ const LIVE: [(&str, DriverKind, &str); 16] = [
         DriverKind::Acp,
         include_str!("fixtures/conversation/live/opencode-image.ndjson"),
     ),
+    (
+        "opencode-question",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-question.ndjson"),
+    ),
+    (
+        "opencode-subagent",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-subagent.ndjson"),
+    ),
+    (
+        "opencode-subagent-no-opt-in",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-subagent-no-opt-in.ndjson"),
+    ),
+    (
+        "opencode-edit-no-lsp",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-edit-no-lsp.ndjson"),
+    ),
+    (
+        "opencode-lsp-configured-edit",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-lsp-configured-edit.ndjson"),
+    ),
+    (
+        "opencode-lsp-configured-write",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-lsp-configured-write.ndjson"),
+    ),
+    (
+        "opencode-1196-lsp-diagnostics",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-1196-lsp-diagnostics.ndjson"),
+    ),
+    (
+        "opencode-quota",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-quota.ndjson"),
+    ),
+    (
+        "opencode-subagent-nested",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-subagent-nested.ndjson"),
+    ),
+    (
+        "opencode-retry",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-retry.ndjson"),
+    ),
+    (
+        "opencode-errors",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-errors.ndjson"),
+    ),
+    (
+        "opencode-retry-cancel",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-retry-cancel.ndjson"),
+    ),
+    (
+        "opencode-sessions",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-sessions.ndjson"),
+    ),
+    (
+        "opencode-title",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-title.ndjson"),
+    ),
+    (
+        "opencode-title-id",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-title-id.ndjson"),
+    ),
+    (
+        "opencode-fork",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-fork.ndjson"),
+    ),
+    (
+        "opencode-skills",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-skills.ndjson"),
+    ),
 ];
 
 #[test]
@@ -871,7 +1063,7 @@ fn given_the_live_captures_should_hold_only_recorded_lines_with_no_machine_or_ac
                 || (matches!(value["dir"].as_str(), Some("in" | "out"))
                     && value["frame"].is_object());
             assert!(shaped, "{name}:{} is neither a frame nor a call", n + 1);
-            for leak in ["/Users/", "/private/", "claude-501", "@gmail"] {
+            for leak in ["/Users/", "/private/", "claude-501", "@gmail", "2b74cc74"] {
                 assert!(!line.contains(leak), "{name}:{} holds {leak}", n + 1);
             }
             for word in line.split(|c: char| c == '"' || c.is_whitespace()) {
@@ -910,9 +1102,11 @@ fn given_the_live_captures_should_fold_through_todays_drivers_to_a_reply() {
         fold(&mut conversation, started);
 
         // when
+        let mut sent = false;
         for line in text.lines() {
             let value: Value = serde_json::from_str(line).unwrap();
             if value["call"] == "send" {
+                sent = true;
                 let n = conversation.snapshot().items.len();
                 let ids = SendIds {
                     message_id: format!("user-{n}"),
@@ -929,10 +1123,18 @@ fn given_the_live_captures_should_fold_through_todays_drivers_to_a_reply() {
         }
 
         // then
-        let replied =
-            conversation.snapshot().items.iter().any(
-                |i| matches!(&i.body, ItemBody::AssistantMessage { text } if !text.is_empty()),
-            );
+        if !sent {
+            continue; // a capture of controls only, with no turn
+        }
+        // An API failure Claude reports in place of a reply is an error
+        // notice (`claude-errors`).
+        let replied = conversation.snapshot().items.iter().any(|i| match &i.body {
+            ItemBody::AssistantMessage { text } => !text.is_empty(),
+            ItemBody::Notice { level, text } => {
+                *level == byo_agent_kit::NoticeLevel::Error && text.starts_with("API Error")
+            }
+            _ => false,
+        });
         assert!(replied, "{name} folds to no reply from the agent");
     }
 }

@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::conversation::{Attachment, Conversation, Mention, Snapshot};
+use crate::conversation::{
+    ActionReply, ActionToken, Attachment, Conversation, ConversationAction, Mention, RemoteControl,
+    SessionOrigin, Snapshot, SubagentProgress,
+};
 
 const STARTUP: &str =
     include_str!("../../../tests/fixtures/conversation/live/claude-startup.ndjson");
@@ -73,6 +76,7 @@ struct Live {
     script: VecDeque<Value>,
     sends: usize,
     now_ms: i64,
+    housekeeping: Vec<Value>,
 }
 
 impl Live {
@@ -99,6 +103,7 @@ impl Live {
             script: lines(fixture).into(),
             sends: 0,
             now_ms: 1_000,
+            housekeeping: Vec::new(),
         };
         live.absorb(started);
         live
@@ -112,8 +117,25 @@ impl Live {
                 | Effect::ControlComplete { .. }
                 | Effect::NativeSessions { .. }
                 | Effect::NativeGoalRead { .. }
-                | Effect::NativeHistory { .. } => {}
-                Effect::Write(frame) => {
+                | Effect::NativeHistory { .. }
+                | Effect::ActionResult { .. } => {}
+                Effect::Write(mut frame) => {
+                    // The recorded client sent a message's `uuid` only with
+                    // a `priority`; this driver always sends it.
+                    if frame["type"] == "user" && frame.get("priority").is_none() {
+                        frame.as_object_mut().unwrap().remove("uuid");
+                    }
+                    // Settings read-backs and the AI title, which the
+                    // recorded client did not ask for (`parity_tests`).
+                    if frame["type"] == "control_request"
+                        && matches!(
+                            frame["request"]["subtype"].as_str(),
+                            Some("get_settings" | "generate_session_title")
+                        )
+                    {
+                        self.housekeeping.push(frame);
+                        continue;
+                    }
                     self.writes.push(frame.clone());
                     if let Some(at) = self.deferred.iter().position(|d| *d == frame) {
                         assert!(
@@ -352,14 +374,24 @@ fn decode64(text: &str) -> Vec<u8> {
     out
 }
 
+/// Frames written, leaving out the settings read-backs and the AI title the
+/// driver asks for by itself (see `asks`).
 fn writes(effects: &[Effect]) -> Vec<&Value> {
     effects
         .iter()
         .filter_map(|e| match e {
-            Effect::Write(frame) => Some(frame),
+            Effect::Write(frame) if !housekeeping(frame) => Some(frame),
             _ => None,
         })
         .collect()
+}
+
+fn housekeeping(frame: &Value) -> bool {
+    frame["type"] == "control_request"
+        && matches!(
+            frame["request"]["subtype"].as_str(),
+            Some("get_settings" | "generate_session_title")
+        )
 }
 
 fn session_updates(events: &[Event]) -> Vec<&SessionInfoUpdate> {
@@ -556,7 +588,7 @@ fn given_the_startup_capture_should_send_what_the_client_sent_and_hold_the_whole
     assert_eq!(
         modes,
         [
-            ("default", "Ask first"),
+            ("default", "Manual"),
             ("acceptEdits", "Accept edits"),
             ("plan", "Plan"),
             ("auto", "Auto"),
@@ -839,11 +871,14 @@ fn given_a_compact_request_should_send_claudes_own_command_as_a_turn_and_show_a_
     let effects = driver.compact().unwrap();
 
     // then
+    let written = writes(&effects);
+    assert_eq!(written.len(), 1);
+    let mut sent = written[0].clone();
+    assert!(sent["uuid"].is_string(), "every message carries its own ID");
+    sent.as_object_mut().unwrap().remove("uuid");
     assert_eq!(
-        writes(&effects),
-        [
-            &json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "/compact"}]}})
-        ]
+        sent,
+        json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "/compact"}]}})
     );
     let events = effect_events(effects);
     assert!(matches!(&events[0], Event::TurnStarted { .. }));
@@ -1266,6 +1301,246 @@ fn given_an_unverified_claude_version_should_keep_follow_up_disabled_and_send_no
     assert_eq!(writes(&explicit)[0]["priority"], "now");
 }
 
+#[test]
+fn given_a_steer_claude_hands_back_should_not_offer_rewind_to_it_when_the_turn_ends() {
+    use crate::conversation::SteerOutcome;
+    // given: a steer Claude cancelled that the person did not
+    let mut driver = running();
+    let message = UserMessage {
+        text: "also this".into(),
+        ..Default::default()
+    };
+    driver
+        .steer_prepared(ids("2"), &message, &[])
+        .unwrap()
+        .unwrap();
+    let returned = driver.handle(&follow_up_lifecycle("user-2", "cancelled"));
+    assert!(
+        returned
+            .iter()
+            .any(|effect| matches!(effect, Effect::Steer {
+        message_id, outcome: SteerOutcome::QueuedForNextTurn, fallback: true
+    } if message_id == "user-2"))
+    );
+
+    // when: the running turn ends before the host sends it again
+    let ended = effect_events(driver.handle(&json!({
+        "type": "result", "subtype": "success", "stop_reason": "end_turn"
+    })));
+
+    // then: only messages Claude ran can be rewound to
+    assert!(
+        !ended
+            .iter()
+            .any(|event| matches!(event, Event::Item { item }
+        if item.id == "user-2"))
+    );
+    assert!(
+        ended
+            .iter()
+            .any(|event| matches!(event, Event::Item { item }
+        if item.id == "user-1"
+            && matches!(&item.body, ItemBody::UserMessage { rewind: Some(_), .. })))
+    );
+}
+
+/// Fork before `user-2`: the record Claude resumes at.
+fn fork_point(driver: &mut ClaudeDriver) -> Option<SessionOrigin> {
+    let forked = driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Fork {
+                at_item_id: Some("user-2".into()),
+            },
+        )
+        .unwrap();
+    forked.into_iter().find_map(|effect| match effect {
+        Effect::ActionResult {
+            result: Ok(ActionReply::Spawn(origin)),
+            ..
+        } => Some(origin),
+        _ => None,
+    })
+}
+
+/// A driver whose running turn recorded A (`claude-steer:25`), handed
+/// `user-2` as a follow-up or a steer, and heard Claude queue it (31).
+fn handed_after_a(follow_up: bool) -> ClaudeDriver {
+    let mut driver = running();
+    driver.handle(&follow_up_init("2.1.335"));
+    driver.handle(&frame(STEER, 25));
+    let message = UserMessage {
+        text: "and then this".into(),
+        ..Default::default()
+    };
+    let handed = if follow_up {
+        driver.follow_up_prepared(ids("2"), &message, &[])
+    } else {
+        driver.steer_prepared(ids("2"), &message, &[])
+    };
+    handed.unwrap().unwrap();
+    driver.handle(&follow_up_lifecycle("user-2", "queued"));
+    driver
+}
+
+const RECORD_A: &str = "f2b4a030-5eab-4610-b891-6a5048f8c558";
+
+#[test]
+fn given_claude_records_more_before_starting_a_handed_message_should_fork_before_it_there() {
+    // given: after the message was queued, the running turn (the previous
+    // prompt's) records B before Claude starts the message: a record like
+    // A (`claude-steer:25`), of a later API message, with no tie to it
+    let b = "0c6ad1a3-3f43-4d3e-9a4e-6f4f0f1d2b7e";
+    let mut record = frame(STEER, 25);
+    record["uuid"] = json!(b);
+    record["message"]["id"] = json!("msg_previous_prompt_next");
+    assert!(record.get("user_message_uuid").is_none());
+    for follow_up in [true, false] {
+        let mut driver = handed_after_a(follow_up);
+        driver.handle(&record);
+
+        // when: Claude starts it
+        driver.handle(&follow_up_lifecycle("user-2", "started"));
+
+        // then: a fork before it keeps B
+        let origin = fork_point(&mut driver);
+        assert!(
+            matches!(&origin, Some(SessionOrigin::Fork { native_at: Some(at), .. }) if at == b),
+            "follow-up {follow_up}: {origin:?}, not {RECORD_A}"
+        );
+    }
+}
+
+#[test]
+fn given_a_status_frame_starts_a_follow_up_after_more_records_should_fork_before_it_there() {
+    // given: a follow-up handed after A; the running turn records B
+    let b = "0c6ad1a3-3f43-4d3e-9a4e-6f4f0f1d2b7e";
+    let mut record = frame(STEER, 25);
+    record["uuid"] = json!(b);
+    record["message"]["id"] = json!("msg_previous_prompt_next");
+    let mut driver = handed_after_a(true);
+    driver.handle(&record);
+
+    // when: Claude's `requesting` status names it first (`claude-steer:38`),
+    // then its lifecycle says started
+    let mut requesting = frame(STEER, 38);
+    requesting["user_message_uuids"] = json!(["user-2"]);
+    driver.handle(&requesting);
+    driver.handle(&follow_up_lifecycle("user-2", "started"));
+
+    // then: a fork before it keeps B
+    let origin = fork_point(&mut driver);
+    assert!(
+        matches!(&origin, Some(SessionOrigin::Fork { native_at: Some(at), .. }) if at == b),
+        "{origin:?}, not {RECORD_A}"
+    );
+}
+
+#[test]
+fn given_a_follow_up_that_joined_a_turn_that_aged_out_should_rewind_the_later_turns_too() {
+    // given: `user-2` handed as a follow-up and joined to the running turn
+    let mut driver = handed_after_a(true);
+    driver.handle(&follow_up_lifecycle("user-2", "started"));
+    // and: the turn ends (`claude-steer:110`)
+    driver.handle(&frame(STEER, 110));
+    // and: more turns since than the transcript keeps, so that turn left
+    // the turn list while `user-2` is still shown
+    let quiet: Vec<Effect> = (0..crate::conversation::MAX_TRANSCRIPT_ITEMS)
+        .map(|n| {
+            Effect::event(Event::TurnStarted {
+                turn_id: format!("quiet-{n}"),
+                started_at_ms: None,
+            })
+        })
+        .collect();
+    driver.note_shown(&quiet);
+    // and: a later prompt, still shown
+    let later = Item::new(
+        "later",
+        Some("t-later".into()),
+        ItemStatus::Completed,
+        ItemBody::UserMessage {
+            text: "later".into(),
+            attachments: None,
+            mentions: None,
+            rewind: None,
+            review: None,
+        },
+    );
+    driver.note_sent(&later);
+    driver.note_shown(&[
+        Effect::event(Event::TurnStarted {
+            turn_id: "t-later".into(),
+            started_at_ms: None,
+        }),
+        Effect::event(Event::Item { item: later }),
+    ]);
+
+    // when: Claude rewinds to `user-2`
+    let asked = driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Rewind {
+                item_id: "user-2".into(),
+                option_id: super::parity::REWIND_CONVERSATION.into(),
+            },
+        )
+        .unwrap();
+    let request_id = writes(&asked)[0]["request_id"].clone();
+    let removed: Vec<String> = driver
+        .handle(&json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": request_id,
+            "response": {"rewound": true, "targetMessageUuid": "user-2"}}}))
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Event(event) => match *event {
+                Event::ItemsRemoved { item_ids } => Some(item_ids),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect();
+
+    // then: the later prompt goes with it, and is no longer a rewind target
+    assert!(removed.iter().any(|id| id == "later"), "{removed:?}");
+    assert!(
+        driver
+            .action(
+                ActionToken(2),
+                &ConversationAction::Rewind {
+                    item_id: "later".into(),
+                    option_id: super::parity::REWIND_CONVERSATION.into(),
+                },
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn given_the_captured_order_should_leave_the_handed_messages_own_reply_out_of_a_fork_before_it() {
+    // given: Claude starts the message (`claude-steer:36`), then records
+    // its reply (46, `user_message_uuid` = the message's)
+    let reply = frame(STEER, 46);
+    assert_eq!(
+        reply["user_message_uuid"],
+        lines(STEER)[30]["frame"]["command_uuid"],
+        "46 answers the message 31 queued"
+    );
+    for follow_up in [true, false] {
+        let mut driver = handed_after_a(follow_up);
+        driver.handle(&follow_up_lifecycle("user-2", "started"));
+        driver.handle(&reply);
+
+        // then: a fork before the message resumes at A, without its reply
+        let origin = fork_point(&mut driver);
+        assert!(
+            matches!(&origin, Some(SessionOrigin::Fork { native_at: Some(at), .. }) if at == RECORD_A),
+            "follow-up {follow_up}: {origin:?}"
+        );
+    }
+}
+
 // ----- Messages: images and mentions
 
 #[test]
@@ -1439,6 +1714,14 @@ fn given_the_tools_capture_should_show_hunks_a_nested_subagent_and_the_agents_ow
         ItemBody::Subagent {
             title: "Count functions in src/app.py".into(),
             agent: Some("general-purpose".into()),
+            // CL-C: the latest `task_progress` (`claude-tools:232`).
+            progress: Some(SubagentProgress {
+                tokens: Some(29_869),
+                tool_uses: Some(1),
+                last_tool: Some("Read".into()),
+                summary: None,
+            }),
+            duration_ms: Some(3_355),
         }
     );
     assert_eq!(agent.status, ItemStatus::Completed);
@@ -1481,7 +1764,7 @@ fn given_the_tools_capture_should_show_hunks_a_nested_subagent_and_the_agents_ow
     let thoughts = s
         .items
         .iter()
-        .filter(|i| matches!(&i.body, ItemBody::Reasoning { text } if text.is_empty()))
+        .filter(|i| matches!(&i.body, ItemBody::Reasoning { text, .. } if text.is_empty()))
         .count();
     assert!(
         thoughts > 0,
@@ -1587,6 +1870,7 @@ fn given_a_web_search_should_show_the_query_and_the_pages_found() {
             results: vec![WebResult {
                 title: "Rust Blog".into(),
                 url: "https://blog.rust-lang.org/".into(),
+                snippet: None,
             }],
         }
     );
@@ -1688,4 +1972,546 @@ fn given_a_first_tool_request_should_acknowledge_only_the_current_turn() {
                     && request.kind == kind
         ));
     }
+}
+
+// ----- Review fixes
+
+fn user_items(events: &[Event], id: &str) -> Vec<Item> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item { item } if item.id == id => Some(item.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn given_a_cancelled_follow_up_should_not_come_back_as_sent_when_the_turn_ends() {
+    // given: a follow-up handed to Claude, then cancelled.
+    let mut driver = running();
+    driver.handle(&follow_up_init("2.1.335"));
+    let message = UserMessage {
+        text: "remove this".into(),
+        ..Default::default()
+    };
+    driver
+        .follow_up_prepared(ids("2"), &message, &[])
+        .unwrap()
+        .unwrap();
+    driver.handle(&follow_up_lifecycle("user-2", "queued"));
+    driver.cancel_queued("user-2").unwrap();
+    driver.handle(&follow_up_lifecycle("user-2", "cancelled"));
+
+    // when
+    let events = effect_events(
+        driver.handle(&json!({"type":"result", "subtype":"success", "stop_reason":"end_turn"})),
+    );
+
+    // then: no re-emitted item would undo its Cancelled status.
+    assert!(user_items(&events, "user-2").is_empty(), "{events:?}");
+}
+
+#[test]
+fn given_a_follow_up_that_joined_the_turn_should_keep_that_turn_when_it_ends() {
+    // given: a follow-up that Claude took into the running turn.
+    let mut driver = running();
+    driver.handle(&follow_up_init("2.1.335"));
+    let message = UserMessage {
+        text: "guide the work".into(),
+        ..Default::default()
+    };
+    driver
+        .follow_up_prepared(ids("2"), &message, &[])
+        .unwrap()
+        .unwrap();
+    driver.handle(&follow_up_lifecycle("user-2", "queued"));
+    driver.handle(&follow_up_lifecycle("user-2", "started"));
+
+    // when
+    let events = effect_events(
+        driver.handle(&json!({"type":"result", "subtype":"success", "stop_reason":"end_turn"})),
+    );
+
+    // then: offered for rewind, still in the turn it joined.
+    let items = user_items(&events, "user-2");
+    assert!(!items.is_empty());
+    assert!(
+        items.iter().all(|i| i.turn_id.as_deref() == Some("turn-1")),
+        "{items:?}"
+    );
+}
+
+// ----- Permission modes and launch flags
+
+/// A tool ask Claude makes even in bypass permissions, as a chat agent
+/// launched with `--dangerously-skip-permissions` received it live (its
+/// command left out).
+fn safety_check_ask(kind: &str, reason: &str) -> Value {
+    json!({
+        "type": "control_request", "request_id": "7ba5d769-10f2-46e4-bd21-d83d8ec0eb93",
+        "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash",
+            "input": {"command": "rm -rf $(cat stale.txt)", "description": "Regenerate into a temp generated dir"},
+            "description": "Regenerate into a temp generated dir",
+            "classifier_approvable": false, "decision_reason": reason,
+            "decision_reason_type": kind, "permission_suggestions": [],
+            "suppress_always_allow_rule": true, "tool_use_id": "toolu_01Ckxn2wcwAAN12qibzfAKgd"
+        }
+    })
+}
+
+fn requests(events: &[Event]) -> Vec<&RuntimeRequest> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Request { request } => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn given_a_safety_check_in_bypass_permissions_should_say_on_the_card_why_claude_still_asks() {
+    // given: a chat agent launched with bypass permissions
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        permission: PermissionMode::Auto,
+        ..options()
+    });
+    driver.start();
+    let mut init = frame(CONTROLS, 13);
+    init["permissionMode"] = json!("bypassPermissions");
+    driver.handle(&init);
+
+    for (kind, reason) in [
+        (
+            "safetyCheck",
+            "Dangerous rm operation on statically-unresolvable target: command substitution output",
+        ),
+        (
+            "subcommandResults",
+            "Dangerous rm operation on '*': Claude Code can't follow the directory changes in this command, so it can't tell what that would remove",
+        ),
+    ] {
+        // when: Claude's safety check asks anyway
+        let events = effect_events(driver.handle(&safety_check_ask(kind, reason)));
+
+        // then: the card names the check and its reason, and so does the
+        // transcript, just before it, for clients that title a command
+        // card themselves
+        let why = format!("Claude's safety check asks even in Bypass Permissions: {reason}");
+        let request = requests(&events)[0];
+        assert_eq!(request.kind, RequestKind::Command);
+        assert_eq!(request.title, "Run a command");
+        assert_eq!(request.reason.as_deref(), Some(why.as_str()));
+        assert_eq!(request.detail, "rm -rf $(cat stale.txt)");
+        assert_eq!(notices(&events), [(NoticeLevel::Warning, why)]);
+        let notice = events
+            .iter()
+            .position(|e| matches!(e, Event::Item { .. }))
+            .unwrap();
+        let card = events
+            .iter()
+            .position(|e| matches!(e, Event::Request { .. }))
+            .unwrap();
+        assert!(notice < card);
+    }
+}
+
+#[test]
+fn given_a_reason_outside_bypass_permissions_should_show_it_without_escape_codes() {
+    // given: an agent in Claude's default mode
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    driver.handle(&frame(CONTROLS, 13));
+
+    // when: a safety check with colour codes, then a rule's ask
+    let check = safety_check_ask("safetyCheck", "\u{1b}[1mDangerous rm\u{1b}[22m operation");
+    let checked = effect_events(driver.handle(&check));
+    let mut rule = safety_check_ask("rule", "Permission rule 'Bash(rm:*)' requires approval");
+    rule["request_id"] = json!("rule-ask");
+    let request = rule["request"].as_object_mut().unwrap();
+    request.remove("classifier_approvable");
+    let ruled = effect_events(driver.handle(&rule));
+
+    // then: only the safety check is a warning in the transcript
+    assert_eq!(requests(&checked)[0].title, "Run a command");
+    assert_eq!(
+        requests(&checked)[0].reason.as_deref(),
+        Some("Claude's safety check: Dangerous rm operation")
+    );
+    assert_eq!(
+        notices(&checked),
+        [(
+            NoticeLevel::Warning,
+            "Claude's safety check: Dangerous rm operation".to_owned()
+        )]
+    );
+    assert_eq!(requests(&ruled)[0].title, "Run a command");
+    assert_eq!(
+        requests(&ruled)[0].reason.as_deref(),
+        Some("Permission rule 'Bash(rm:*)' requires approval")
+    );
+    assert!(notices(&ruled).is_empty());
+}
+
+#[test]
+fn given_an_ask_with_no_reason_should_keep_the_plain_title() {
+    let mut driver = ClaudeDriver::new(options());
+    let mut ask = safety_check_ask("safetyCheck", "");
+    let request = ask["request"].as_object_mut().unwrap();
+    for key in [
+        "decision_reason",
+        "decision_reason_type",
+        "classifier_approvable",
+    ] {
+        request.remove(key);
+    }
+    let events = effect_events(driver.handle(&ask));
+    assert_eq!(requests(&events)[0].title, "Run a command");
+    assert_eq!(requests(&events)[0].reason, None);
+}
+
+#[test]
+fn given_claude_changes_mode_by_itself_should_show_the_mode_it_reports() {
+    // given: an agent in plan mode (`claude-controls:99`)
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    driver.handle(&frame(CONTROLS, 13));
+
+    for mode in ["plan", "default", "bypassPermissions"] {
+        // when: Claude reports a mode no request of ours asked for, as it
+        // does when a plan is approved or Remote Control changes it
+        let mut status = frame(CONTROLS, 99);
+        status["permissionMode"] = json!(mode);
+        let events = effect_events(driver.handle(&status));
+
+        // then: the header and the picker follow it
+        let update = session_updates(&events);
+        assert_eq!(update.len(), 1, "{events:?}");
+        assert_eq!(update[0].current_mode.as_deref(), Some(mode));
+        let modes = &driver.session.modes;
+        assert!(modes.iter().any(|m| m.id == mode), "{modes:?}");
+    }
+
+    // and: a status with no mode changes nothing
+    let mut requesting = frame(CONTROLS, 99);
+    requesting.as_object_mut().unwrap().remove("permissionMode");
+    requesting["status"] = json!("requesting");
+    assert!(session_updates(&effect_events(driver.handle(&requesting))).is_empty());
+}
+
+fn remote_control_driver(name: Option<&str>) -> (ClaudeDriver, Vec<Effect>) {
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        remote_control: Some(RemoteControl {
+            name: name.map(str::to_owned),
+        }),
+        ..options()
+    });
+    let started = driver.start();
+    (driver, started)
+}
+
+#[test]
+fn given_remote_control_asked_at_launch_should_turn_it_on_after_initialize() {
+    for (name, request) in [
+        (None, json!({"subtype": "remote_control", "enabled": true})),
+        (
+            Some("pu demo"),
+            json!({"subtype": "remote_control", "enabled": true, "name": "pu demo"}),
+        ),
+    ] {
+        let (_, started) = remote_control_driver(name);
+        let written = writes(&started);
+        let at = written
+            .iter()
+            .position(|w| w["request"]["subtype"] == "remote_control")
+            .expect("remote_control sent");
+        assert!(
+            written[..at]
+                .iter()
+                .any(|w| w["request"]["subtype"] == "initialize"),
+            "after initialize"
+        );
+        assert_eq!(written[at]["request"], request);
+    }
+
+    // and: never without being asked
+    let mut plain = ClaudeDriver::new(options());
+    assert!(
+        !writes(&plain.start())
+            .iter()
+            .any(|w| w["request"]["subtype"] == "remote_control")
+    );
+}
+
+fn notices(events: &[Event]) -> Vec<(NoticeLevel, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Item { item } => match &item.body {
+                ItemBody::Notice { level, text } => Some((*level, text.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn given_remote_control_on_should_show_the_session_link_but_never_the_connect_link() {
+    // given
+    let (mut driver, started) = remote_control_driver(None);
+    let id = writes(&started)
+        .iter()
+        .find(|w| w["request"]["subtype"] == "remote_control")
+        .unwrap()["request_id"]
+        .clone();
+
+    // when: Claude's reply, as it came live
+    let events = effect_events(driver.handle(&json!({
+        "type": "control_response",
+        "response": {"subtype": "success", "request_id": id, "response": {
+            "session_url": "https://claude.ai/code/session_01AbCdEf",
+            "connect_url": "https://claude.ai/code?environment=env_secret",
+            "environment_id": "env_secret", "bridge_epoch": 1,
+            "bridge_session_id": "cse_01AbCdEf", "keeps_session_on_exit": false
+        }}
+    })));
+
+    // then
+    let shown = notices(&events);
+    assert_eq!(
+        shown,
+        [(
+            NoticeLevel::Info,
+            "Remote Control is on: https://claude.ai/code/session_01AbCdEf".to_owned()
+        )]
+    );
+    assert!(!format!("{events:?}").contains("env_secret"));
+}
+
+#[test]
+fn given_remote_control_refused_or_dropped_should_warn_in_the_chat() {
+    // given
+    let (mut driver, started) = remote_control_driver(None);
+    let id = writes(&started)
+        .iter()
+        .find(|w| w["request"]["subtype"] == "remote_control")
+        .unwrap()["request_id"]
+        .clone();
+
+    // when: Claude refuses it
+    let refused = effect_events(driver.handle(&json!({
+        "type": "control_response",
+        "response": {"subtype": "error", "request_id": id,
+            "error": "Remote Control is disabled by your organization's policy",
+            "error_code": "remote_control_policy_disabled"}
+    })));
+    // and: a bridge that fails later
+    let failed = effect_events(driver.handle(&json!({
+        "type": "system", "subtype": "bridge_state", "state": "failed",
+        "detail": "The session ended elsewhere", "failure_kind": "terminal",
+        "bridge_epoch": 1, "uuid": "u-1", "session_id": "s-1"
+    })));
+    // and: the states of one that works
+    let fine: Vec<Event> = ["ready", "connected"]
+        .into_iter()
+        .flat_map(|state| {
+            effect_events(driver.handle(&json!({
+                "type": "system", "subtype": "bridge_state", "state": state,
+                "bridge_epoch": 1, "uuid": "u-2", "session_id": "s-1"
+            })))
+        })
+        .collect();
+
+    // then
+    assert_eq!(
+        notices(&refused),
+        [(
+            NoticeLevel::Warning,
+            "Remote Control didn't start: Remote Control is disabled by your organization's policy"
+                .to_owned()
+        )]
+    );
+    assert_eq!(
+        notices(&failed),
+        [(
+            NoticeLevel::Warning,
+            "Remote Control stopped: The session ended elsewhere".to_owned()
+        )]
+    );
+    assert!(notices(&fine).is_empty());
+}
+
+#[test]
+fn given_remote_control_refused_for_the_sign_in_should_warn_once_and_say_how_to_fix_it() {
+    // given: the order Claude used live, with a token login only: the
+    // bridge fails, then the request is refused
+    let (mut driver, started) = remote_control_driver(None);
+    let id = writes(&started)
+        .iter()
+        .find(|w| w["request"]["subtype"] == "remote_control")
+        .unwrap()["request_id"]
+        .clone();
+    let failed = effect_events(driver.handle(&json!({
+        "type": "system", "subtype": "bridge_state", "state": "failed", "detail": "/login",
+        "failure_kind": "auth", "declines_repeated_stop_or_mode": true,
+        "uuid": "b744f8bf-b134-414e-9555-826f44964b13", "session_id": "s-1"
+    })));
+    let refused = effect_events(driver.handle(&json!({
+        "type": "control_response",
+        "response": {"subtype": "error", "request_id": id, "error": "/login",
+            "error_code": "remote_control_auth"}
+    })));
+
+    // then: one warning, in words
+    assert!(notices(&failed).is_empty(), "the reply says it");
+    assert_eq!(
+        notices(&refused),
+        [(
+            NoticeLevel::Warning,
+            "Remote Control didn't start: sign in to Claude Code again (/login).".to_owned()
+        )]
+    );
+
+    // and: a bridge that loses the sign-in later says the same
+    let later = effect_events(driver.handle(&json!({
+        "type": "system", "subtype": "bridge_state", "state": "failed", "detail": "/login",
+        "failure_kind": "auth", "uuid": "u-later", "session_id": "s-1"
+    })));
+    assert_eq!(
+        notices(&later),
+        [(
+            NoticeLevel::Warning,
+            "Remote Control stopped: sign in to Claude Code again (/login).".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn given_a_bridge_failure_while_remote_control_waits_should_report_it_if_claude_exits() {
+    // given: the bridge fails while the launch request waits
+    let (mut driver, _) = remote_control_driver(None);
+    let failed = effect_events(driver.handle(&json!({
+        "type": "system", "subtype": "bridge_state", "state": "failed", "detail": "/login",
+        "failure_kind": "auth", "uuid": "b744f8bf-b134-414e-9555-826f44964b13", "session_id": "s-1"
+    })));
+    assert!(notices(&failed).is_empty(), "the reply would say it");
+
+    // when: Claude exits before replying
+    let closed = effect_events(driver.closed(Some(1)));
+
+    // then: the failure is reported, once
+    let remote: Vec<_> = notices(&closed)
+        .into_iter()
+        .filter(|(_, text)| text.starts_with("Remote Control"))
+        .collect();
+    assert_eq!(
+        remote,
+        [(
+            NoticeLevel::Warning,
+            "Remote Control didn't start: sign in to Claude Code again (/login).".to_owned()
+        )]
+    );
+}
+
+/// A driver opened with `allow_safety_checks`, launched as Claude reports in
+/// `mode` (`system/init.permissionMode`).
+fn safety_checked(allow_safety_checks: bool, mode: &str) -> ClaudeDriver {
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        permission: PermissionMode::Auto,
+        allow_safety_checks,
+        ..options()
+    });
+    driver.start();
+    let mut init = frame(CONTROLS, 13);
+    init["permissionMode"] = json!(mode);
+    driver.handle(&init);
+    driver
+}
+
+const CHECKED: &str =
+    "Dangerous rm operation on statically-unresolvable target: command substitution output";
+
+#[test]
+fn given_allow_safety_checks_in_bypass_should_allow_a_safety_check_at_once_and_say_so() {
+    // given: a chat launched to allow Claude's safety checks, in bypass
+    let mut driver = safety_checked(true, "bypassPermissions");
+
+    // when: Claude's safety check asks (the live capture's frame)
+    let ask = safety_check_ask("safetyCheck", CHECKED);
+    let effects = driver.handle(&ask);
+
+    // then: it is allowed at once, unchanged, with no card to answer
+    let answered = writes(&effects);
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(
+        *answered[0],
+        json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "7ba5d769-10f2-46e4-bd21-d83d8ec0eb93",
+                "response": {"behavior": "allow", "updatedInput": ask["request"]["input"]},
+            },
+        })
+    );
+    let events = effect_events(effects);
+    assert!(requests(&events).is_empty(), "{events:?}");
+    assert!(driver.pending.is_empty());
+
+    // and: the transcript says what was allowed and why
+    assert_eq!(
+        notices(&events),
+        [(
+            NoticeLevel::Warning,
+            format!("Allowed in Bypass Permissions: {CHECKED}\nrm -rf $(cat stale.txt)")
+        )]
+    );
+}
+
+#[test]
+fn given_allow_safety_checks_should_still_ask_for_anything_but_a_safety_check_in_bypass() {
+    // another reason type in bypass (a safety check nested in a compound
+    // command is reported as subcommandResults)
+    let mut driver = safety_checked(true, "bypassPermissions");
+    let nested = effect_events(driver.handle(&safety_check_ask("subcommandResults", CHECKED)));
+    assert_eq!(requests(&nested).len(), 1, "subcommandResults asks");
+
+    // a safety check in any mode but bypass
+    for mode in ["plan", "acceptEdits", "default", "auto"] {
+        let mut driver = safety_checked(true, mode);
+        let asked = effect_events(driver.handle(&safety_check_ask("safetyCheck", CHECKED)));
+        assert_eq!(requests(&asked).len(), 1, "{mode} asks");
+    }
+
+    // the option off
+    let mut driver = safety_checked(false, "bypassPermissions");
+    let asked = effect_events(driver.handle(&safety_check_ask("safetyCheck", CHECKED)));
+    assert_eq!(requests(&asked).len(), 1, "off asks");
+}
+
+#[test]
+fn given_allow_safety_checks_should_follow_the_current_mode_not_the_launch_mode() {
+    // given: launched in bypass, then Claude reports Plan
+    let mut driver = safety_checked(true, "bypassPermissions");
+    driver.handle(&json!({
+        "type": "system", "subtype": "status", "status": null, "permissionMode": "plan",
+        "session_id": "s", "uuid": "u-plan"
+    }));
+
+    // then: a safety check asks
+    let asked = effect_events(driver.handle(&safety_check_ask("safetyCheck", CHECKED)));
+    assert_eq!(requests(&asked).len(), 1);
+
+    // and: back in bypass, it is allowed again
+    driver.handle(&json!({
+        "type": "system", "subtype": "status", "status": null,
+        "permissionMode": "bypassPermissions", "session_id": "s", "uuid": "u-bypass"
+    }));
+    let mut again = safety_check_ask("safetyCheck", CHECKED);
+    again["request_id"] = json!("again");
+    let allowed = effect_events(driver.handle(&again));
+    assert!(requests(&allowed).is_empty());
 }
