@@ -1,5 +1,5 @@
 use super::*;
-use crate::conversation::{Attachment, Conversation, Mention, Snapshot};
+use crate::conversation::{Attachment, Conversation, Mention, QuestionOutcome, Snapshot};
 
 const STARTUP: &str = include_str!("../../tests/fixtures/conversation/live/codex-startup.ndjson");
 const CONTROLS: &str = include_str!("../../tests/fixtures/conversation/live/codex-controls.ndjson");
@@ -1778,6 +1778,7 @@ fn given_recorded_mcp_elicitations_should_offer_approvals_and_forms_and_deliver_
         })
         .collect();
     assert_eq!(exchanges.len(), 5);
+    let mut expected = Vec::new();
     for (request, recorded) in exchanges {
         replay.feed(request.clone());
         let pending = replay
@@ -1820,6 +1821,14 @@ fn given_recorded_mcp_elicitations_should_offer_approvals_and_forms_and_deliver_
             let mut ids: Vec<&str> = pending.questions.iter().map(|q| q.id.as_str()).collect();
             ids.sort_unstable();
             assert_eq!(ids, ["confirm", "notes", "target"]);
+            expected.push(match recorded["action"].as_str().unwrap() {
+                "accept" => (
+                    QuestionOutcome::Answered,
+                    "Yes, after lunch, staging".to_owned(),
+                ),
+                "decline" => (QuestionOutcome::Declined, String::new()),
+                _ => (QuestionOutcome::Cancelled, String::new()),
+            });
             match recorded["action"].as_str().unwrap() {
                 "accept" => Decision {
                     answers: [
@@ -1843,6 +1852,56 @@ fn given_recorded_mcp_elicitations_should_offer_approvals_and_forms_and_deliver_
         assert_eq!(sent["result"], recorded, "answer to {request}");
     }
     assert!(replay.writes.is_empty());
+    // Each form leaves how it ended in the transcript; approvals do not.
+    let ended: Vec<(QuestionOutcome, String)> = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .filter_map(|item| match item.body {
+            ItemBody::Question {
+                outcome,
+                summary,
+                server,
+                ..
+            } => {
+                assert_eq!(server.as_deref(), Some("elicit"));
+                assert!(item.id.starts_with("question:"));
+                Some((outcome, summary))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(ended, expected);
+}
+
+#[test]
+fn given_a_question_codex_resolves_itself_should_leave_it_cancelled_in_the_transcript() {
+    // given: a form Codex asks
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let form = frames(ELICIT)
+        .find(|line| {
+            line["dir"] == "in"
+                && line["frame"]["method"] == "mcpServer/elicitation/request"
+                && line["frame"]["params"]["_meta"]["codex_approval_kind"] != "mcp_tool_call"
+        })
+        .unwrap()["frame"]
+        .clone();
+    replay.feed(form.clone());
+    assert_eq!(replay.snapshot().requests.len(), 1);
+
+    // when: Codex resolves it without this client's answer (the turn stopped)
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    replay.feed(json!({"method": "serverRequest/resolved",
+        "params": {"threadId": thread, "requestId": form["id"]}}));
+
+    // then
+    let snapshot = replay.snapshot();
+    assert!(snapshot.requests.is_empty());
+    assert!(snapshot.items.iter().any(|item| matches!(&item.body,
+        ItemBody::Question { outcome: QuestionOutcome::Cancelled, title, .. }
+            if title == "Where should I deploy?")));
 }
 
 #[test]

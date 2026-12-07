@@ -386,6 +386,25 @@ pub enum ItemBody {
     PlanProposal {
         text: String,
     },
+    /// A question the agent asked (or an MCP server's request) and how it
+    /// ended, left in the transcript once it is no longer pending. The item
+    /// ID is `question:` and the request's ID.
+    Question {
+        /// The request's title.
+        title: String,
+        /// The MCP server that asked, for an MCP elicitation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        server: Option<String>,
+        /// Answered on a page the person opened (an MCP URL elicitation,
+        /// such as a sign-in).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        page: bool,
+        outcome: QuestionOutcome,
+        /// The answers given, comma-separated, or the text typed instead.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        summary: String,
+    },
     /// An item type added after this client was built (CONV-006): read so
     /// the rest of the conversation still decodes, and shown as nothing.
     /// Never sent.
@@ -538,6 +557,103 @@ pub struct RuntimeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub url: Option<String>,
+}
+
+/// How a question ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionOutcome {
+    Answered,
+    Declined,
+    /// Cancelled by the person, or withdrawn by the agent (such as when the
+    /// turn was stopped).
+    Cancelled,
+}
+
+impl RuntimeRequest {
+    /// A question (an MCP form included) or a page to open, rather than an
+    /// approval. An MCP tool approval names its server but is not one.
+    pub fn is_question(&self) -> bool {
+        self.kind == RequestKind::Question || self.url.is_some()
+    }
+
+    /// The transcript item a question leaves once it ends: answered with
+    /// `decision`, or cancelled when there is none. `None` for approvals,
+    /// which their tool items already show.
+    pub fn outcome_item(&self, decision: Option<&Decision>) -> Option<Item> {
+        if !self.is_question() {
+            return None;
+        }
+        let (outcome, summary) = match decision {
+            None => (QuestionOutcome::Cancelled, String::new()),
+            Some(decision) => question_outcome(self, decision),
+        };
+        Some(Item::new(
+            format!("question:{}", self.id),
+            self.turn_id.clone(),
+            ItemStatus::Completed,
+            ItemBody::Question {
+                title: self.title.clone(),
+                server: self.server.clone(),
+                page: self.url.is_some(),
+                outcome,
+                summary,
+            },
+        ))
+    }
+
+    /// The events for this request ending: the request itself, no longer
+    /// pending, then the question item it leaves, if any. `decision` is the
+    /// person's answer; `None` means the request was cancelled.
+    pub fn end(mut self, decision: Option<&Decision>) -> Vec<Event> {
+        self.status = if decision.is_some() {
+            RequestStatus::Resolved
+        } else {
+            RequestStatus::Cancelled
+        };
+        let item = self.outcome_item(decision);
+        let mut events = vec![Event::Request { request: self }];
+        events.extend(item.map(|item| Event::Item { item }));
+        events
+    }
+}
+
+/// Answered with the answers (or typed text); declined or cancelled by the
+/// option's kind; an empty decision declines, as an MCP form takes it.
+fn question_outcome(request: &RuntimeRequest, decision: &Decision) -> (QuestionOutcome, String) {
+    let answers: Vec<&str> = decision
+        .answers
+        .values()
+        .flatten()
+        .map(|answer| answer.trim())
+        .filter(|answer| !answer.is_empty())
+        .collect();
+    if !answers.is_empty() {
+        return (QuestionOutcome::Answered, answers.join(", "));
+    }
+    if let Some(text) = decision
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        return (QuestionOutcome::Answered, text.to_owned());
+    }
+    let Some(option) = decision.option_id.as_deref() else {
+        return (QuestionOutcome::Declined, String::new());
+    };
+    let kind = request
+        .options
+        .iter()
+        .find(|o| o.id == option)
+        .map(|o| o.kind);
+    let outcome = match (kind, option) {
+        (Some(OptionKind::Deny), _) | (None, "decline") => QuestionOutcome::Declined,
+        (Some(OptionKind::Cancel), _) | (None, "cancel") => QuestionOutcome::Cancelled,
+        _ => QuestionOutcome::Answered,
+    };
+    (outcome, String::new())
 }
 
 /// A person's answer to a [`RuntimeRequest`].
@@ -1688,6 +1804,176 @@ pub enum Event {
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    fn asked(kind: RequestKind, url: Option<&str>) -> RuntimeRequest {
+        RuntimeRequest {
+            id: "r1".into(),
+            turn_id: Some("t1".into()),
+            item_id: None,
+            kind,
+            title: "Where should I deploy?".into(),
+            detail: String::new(),
+            options: vec![
+                RequestOption {
+                    id: "go".into(),
+                    label: "Done".into(),
+                    kind: OptionKind::AllowOnce,
+                },
+                RequestOption {
+                    id: "no".into(),
+                    label: "Decline".into(),
+                    kind: OptionKind::Deny,
+                },
+                RequestOption {
+                    id: "stop".into(),
+                    label: "Cancel".into(),
+                    kind: OptionKind::Cancel,
+                },
+            ],
+            questions: Vec::new(),
+            status: RequestStatus::Pending,
+            server: Some("deploy".into()),
+            url: url.map(str::to_owned),
+        }
+    }
+
+    fn ended(request: &RuntimeRequest, decision: Option<Decision>) -> (QuestionOutcome, String) {
+        match request.outcome_item(decision.as_ref()).unwrap().body {
+            ItemBody::Question {
+                outcome, summary, ..
+            } => (outcome, summary),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn given_how_a_question_ended_should_record_the_outcome_and_answers() {
+        let question = asked(RequestKind::Question, None);
+        let answers = Decision {
+            answers: [
+                ("a".to_owned(), vec!["staging".to_owned(), " ".to_owned()]),
+                ("b".to_owned(), vec!["after lunch".to_owned()]),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let option = |id: &str| Decision {
+            option_id: Some(id.into()),
+            ..Default::default()
+        };
+        let typed = Decision {
+            text: Some(" blue please ".into()),
+            ..Default::default()
+        };
+        let answered = |summary: &str| (QuestionOutcome::Answered, summary.to_owned());
+        assert_eq!(
+            ended(&question, Some(answers)),
+            answered("staging, after lunch")
+        );
+        assert_eq!(ended(&question, Some(typed)), answered("blue please"));
+        assert_eq!(ended(&question, Some(option("go"))), answered(""));
+        assert_eq!(
+            ended(&question, Some(option("no"))).0,
+            QuestionOutcome::Declined
+        );
+        assert_eq!(
+            ended(&question, Some(option("stop"))).0,
+            QuestionOutcome::Cancelled
+        );
+        // An MCP form's own decline and cancel, which it does not list.
+        assert_eq!(
+            ended(&question, Some(option("decline"))).0,
+            QuestionOutcome::Declined
+        );
+        assert_eq!(
+            ended(&question, Some(option("cancel"))).0,
+            QuestionOutcome::Cancelled
+        );
+        // Nothing given declines, as an MCP form takes it.
+        assert_eq!(
+            ended(&question, Some(Decision::default())).0,
+            QuestionOutcome::Declined
+        );
+        assert_eq!(ended(&question, None).0, QuestionOutcome::Cancelled);
+    }
+
+    #[test]
+    fn given_a_request_ending_should_leave_a_question_item_only_for_questions_and_pages() {
+        // An approval (even an MCP tool's, which names its server) leaves none.
+        let approval = asked(RequestKind::Tool, None);
+        let events = approval.end(None);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0],
+            Event::Request { request } if request.status == RequestStatus::Cancelled));
+
+        // A page to open does, marked as one.
+        let page = asked(RequestKind::Tool, Some("https://auth.example/start"));
+        let decision = Decision {
+            option_id: Some("go".into()),
+            ..Default::default()
+        };
+        let events = page.end(Some(&decision));
+        assert!(matches!(&events[0],
+            Event::Request { request } if request.status == RequestStatus::Resolved));
+        let Event::Item { item } = &events[1] else {
+            panic!("{events:?}")
+        };
+        assert_eq!(item.id, "question:r1");
+        assert_eq!(item.turn_id.as_deref(), Some("t1"));
+        assert_eq!(item.status, ItemStatus::Completed);
+
+        // and reads on the wire as `question`, the page URL left out.
+        let wire = serde_json::to_value(item).unwrap();
+        assert_eq!(wire["type"], "question");
+        assert_eq!(wire["title"], "Where should I deploy?");
+        assert_eq!(wire["server"], "deploy");
+        assert_eq!(wire["page"], true);
+        assert_eq!(wire["outcome"], "answered");
+        assert!(wire.get("summary").is_none());
+        assert!(!wire.to_string().contains("auth.example"));
+        assert_eq!(serde_json::from_value::<Item>(wire).unwrap(), *item);
+    }
+
+    #[test]
+    fn given_an_ended_question_should_stay_in_a_reduced_and_restored_conversation() {
+        let mut c = Conversation::new(
+            "ag-1",
+            Thread {
+                agent_version: None,
+                driver: DriverKind::Acp,
+                native_session_id: None,
+                model: None,
+            },
+            Capabilities::default(),
+        );
+        let question = asked(RequestKind::Question, None);
+        c.apply(
+            &Event::Request {
+                request: question.clone(),
+            },
+            1,
+        );
+        for event in question.end(None) {
+            c.apply(&event, 2);
+        }
+        assert!(c.snapshot().requests.is_empty());
+        let saved = serde_json::to_string(c.snapshot()).unwrap();
+        let restored = Conversation::from_snapshot(serde_json::from_str(&saved).unwrap());
+        assert!(
+            restored
+                .snapshot()
+                .items
+                .iter()
+                .any(|item| item.id == "question:r1"
+                    && matches!(
+                        item.body,
+                        ItemBody::Question {
+                            outcome: QuestionOutcome::Cancelled,
+                            ..
+                        }
+                    ))
+        );
+    }
 
     fn window(id: &str, status: RateLimitStatus, used: Option<f64>) -> RateLimitWindow {
         RateLimitWindow {

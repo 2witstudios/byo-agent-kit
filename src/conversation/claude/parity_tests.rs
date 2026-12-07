@@ -20,7 +20,8 @@ use super::parity::{
 use super::*;
 use crate::conversation::{
     ActionReply, ActionResult, ActionToken, ActivityKind, BackgroundTaskKind, Conversation,
-    ConversationAction, HookOutcome, SessionOrigin, SettingApplies, SettingKind, Snapshot,
+    ConversationAction, HookOutcome, QuestionOutcome, SessionOrigin, SettingApplies, SettingKind,
+    Snapshot,
 };
 
 macro_rules! fixture {
@@ -1547,6 +1548,24 @@ fn given_an_mcp_form_question_should_ask_it_and_answer_as_recorded() {
             .requests
             .iter()
             .all(|r| r.status != RequestStatus::Pending)
+    ); // Each leaves how it ended in the transcript.
+    let ended: Vec<(QuestionOutcome, Option<String>)> = replay
+        .snapshot()
+        .items
+        .iter()
+        .filter_map(|item| match &item.body {
+            ItemBody::Question {
+                outcome, server, ..
+            } => Some((*outcome, server.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ended,
+        [
+            (QuestionOutcome::Answered, Some("demo".to_owned())),
+            (QuestionOutcome::Declined, Some("demo".to_owned())),
+        ]
     );
 }
 
@@ -1615,7 +1634,10 @@ fn given_a_cancelled_mcp_question_should_forget_it() {
         "request": {"subtype": "elicitation", "mcp_server_name": "demo", "message": "Name?",
         "mode": "form", "requested_schema": {"type": "object",
         "properties": {"name": {"type": "string"}}}}}));
-    driver.handle(&json!({"type": "control_cancel_request", "request_id": "e3"}));
+    let effects = driver.handle(&json!({"type": "control_cancel_request", "request_id": "e3"}));
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::Event(event)
+        if matches!(&**event, Event::Item { item } if item.id == "question:s:e3"
+            && matches!(item.body, ItemBody::Question { outcome: QuestionOutcome::Cancelled, .. })))));
     assert!(matches!(
         driver.respond("s:e3", &Decision::default()),
         Err(DriverError::UnknownRequest(_))

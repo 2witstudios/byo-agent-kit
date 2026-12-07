@@ -2929,7 +2929,7 @@ impl Driver for AcpDriver {
         }))];
         // The protocol requires every open permission request to be answered
         // as cancelled when the turn is cancelled.
-        for (_, mut pending) in self.pending.drain() {
+        for (_, pending) in self.pending.drain() {
             out.push(Effect::Write(json!({
                 "jsonrpc": "2.0",
                 "id": pending.rpc_id,
@@ -2939,10 +2939,7 @@ impl Driver for AcpDriver {
                     json!({"outcome": {"outcome": "cancelled"}})
                 },
             })));
-            pending.request.status = RequestStatus::Cancelled;
-            out.push(Effect::event(Event::Request {
-                request: pending.request,
-            }));
+            out.extend(pending.request.end(None).into_iter().map(Effect::event));
         }
         out
     }
@@ -2975,18 +2972,20 @@ impl Driver for AcpDriver {
                 json!({"outcome": {"outcome": "selected", "optionId": option}})
             }
         };
-        let mut pending = self.pending.remove(request_id).expect("checked above");
-        pending.request.status = RequestStatus::Resolved;
-        Ok(vec![
-            Effect::Write(json!({
-                "jsonrpc": "2.0",
-                "id": pending.rpc_id,
-                "result": result,
-            })),
-            Effect::event(Event::Request {
-                request: pending.request,
-            }),
-        ])
+        let pending = self.pending.remove(request_id).expect("checked above");
+        let mut out = vec![Effect::Write(json!({
+            "jsonrpc": "2.0",
+            "id": pending.rpc_id,
+            "result": result,
+        }))];
+        out.extend(
+            pending
+                .request
+                .end(Some(decision))
+                .into_iter()
+                .map(Effect::event),
+        );
+        Ok(out)
     }
 
     fn closed(&mut self, exit_code: Option<i32>) -> Vec<Effect> {

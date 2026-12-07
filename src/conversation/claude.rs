@@ -1975,11 +1975,8 @@ impl Driver for ClaudeDriver {
             "control_cancel_request" => {
                 let id = self.id(str_at(frame, "request_id"));
                 self.forget_elicitation(&id);
-                if let Some(mut pending) = self.pending.remove(&id) {
-                    pending.request.status = RequestStatus::Cancelled;
-                    out.push(Effect::event(Event::Request {
-                        request: pending.request,
-                    }));
+                if let Some(pending) = self.pending.remove(&id) {
+                    out.extend(pending.request.end(None).into_iter().map(Effect::event));
                 }
             }
             "result" => self.result(frame, &mut out),
@@ -2116,17 +2113,19 @@ impl Driver for ClaudeDriver {
         if let Some(answer) = self.elicitation_answer(request_id, decision) {
             let answer = answer?;
             self.forget_elicitation(request_id);
-            let mut pending = self.pending.remove(request_id).expect("checked above");
-            pending.request.status = RequestStatus::Resolved;
-            return Ok(vec![
-                Effect::Write(json!({
-                    "type": "control_response",
-                    "response": {"subtype": "success", "request_id": pending.native_id, "response": answer},
-                })),
-                Effect::event(Event::Request {
-                    request: pending.request,
-                }),
-            ]);
+            let pending = self.pending.remove(request_id).expect("checked above");
+            let mut out = vec![Effect::Write(json!({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": pending.native_id, "response": answer},
+            }))];
+            out.extend(
+                pending
+                    .request
+                    .end(Some(decision))
+                    .into_iter()
+                    .map(Effect::event),
+            );
+            return Ok(out);
         }
         let mut denied = None;
         let deny = |text: &str| json!({"behavior": "deny", "message": text});
@@ -2177,17 +2176,19 @@ impl Driver for ClaudeDriver {
             let native = item_id.strip_prefix(&scope).unwrap_or(&item_id).to_owned();
             self.note_denied(&native);
         }
-        let mut pending = self.pending.remove(request_id).expect("checked above");
-        pending.request.status = RequestStatus::Resolved;
-        Ok(vec![
-            Effect::Write(json!({
-                "type": "control_response",
-                "response": {"subtype": "success", "request_id": pending.native_id, "response": response},
-            })),
-            Effect::event(Event::Request {
-                request: pending.request,
-            }),
-        ])
+        let pending = self.pending.remove(request_id).expect("checked above");
+        let mut out = vec![Effect::Write(json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": pending.native_id, "response": response},
+        }))];
+        out.extend(
+            pending
+                .request
+                .end(Some(decision))
+                .into_iter()
+                .map(Effect::event),
+        );
+        Ok(out)
     }
 
     fn closed(&mut self, exit_code: Option<i32>) -> Vec<Effect> {

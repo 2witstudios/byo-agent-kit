@@ -15,7 +15,9 @@ use crate::conversation::{
     OptionKind, PreparedAttachment, SendIds, SessionOrigin, Snapshot, Thread, TokenCounts,
     TurnStatus, UserMessage,
 };
-use crate::conversation::{Diagnostic, DiagnosticSeverity, FileChange, NativeSession};
+use crate::conversation::{
+    Diagnostic, DiagnosticSeverity, FileChange, NativeSession, QuestionOutcome,
+};
 
 const STARTUP: &str =
     include_str!("../../tests/fixtures/conversation/live/opencode-startup.ndjson");
@@ -1959,6 +1961,45 @@ fn given_answers_to_an_opencode_question_should_send_them_and_show_the_reply_tha
             .requests
             .iter()
             .all(|r| r.status != crate::conversation::RequestStatus::Pending)
+    );
+    // The answer stays in the transcript, where the question was.
+    let question = h
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| item.id == format!("question:{id}"))
+        .cloned()
+        .expect("the answered question");
+    assert!(matches!(question.body,
+        ItemBody::Question { outcome: QuestionOutcome::Answered, ref summary, server: None, page: false, .. }
+            if summary == "Blue, Large"));
+}
+
+#[test]
+fn given_a_stopped_turn_with_an_open_question_should_leave_it_cancelled_in_the_transcript() {
+    // given
+    let mut h = question_asked();
+    let id = h.snapshot().requests.last().unwrap().id.clone();
+
+    // when
+    let effects = h.driver.interrupt();
+    h.absorb(effects);
+
+    // then
+    let snapshot = h.snapshot();
+    assert!(snapshot.requests.is_empty());
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .any(|item| item.id == format!("question:{id}")
+                && matches!(
+                    item.body,
+                    ItemBody::Question {
+                        outcome: QuestionOutcome::Cancelled,
+                        ..
+                    }
+                ))
     );
 }
 

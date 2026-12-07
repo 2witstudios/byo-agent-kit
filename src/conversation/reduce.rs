@@ -455,6 +455,7 @@ impl Conversation {
             | ItemBody::WebSearch { .. }
             | ItemBody::Compaction { .. }
             | ItemBody::Subagent { .. }
+            | ItemBody::Question { .. }
             | ItemBody::Unknown => {
                 return false;
             }

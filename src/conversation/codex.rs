@@ -2820,11 +2820,10 @@ impl CodexDriver {
             }
             "serverRequest/resolved" => {
                 let id = scoped(scope, &request_key(&params["requestId"]));
-                if let Some(mut pending) = self.pending.remove(&id) {
-                    pending.request.status = RequestStatus::Resolved;
-                    out.push(Effect::event(Event::Request {
-                        request: pending.request,
-                    }));
+                // Resolved without an answer from this client: the turn
+                // was stopped, or another client answered.
+                if let Some(pending) = self.pending.remove(&id) {
+                    out.extend(pending.request.end(None).into_iter().map(Effect::event));
                 }
             }
             "warning" => {
@@ -3714,14 +3713,18 @@ impl Driver for CodexDriver {
             },
             _ => json!({"decision": option()?}),
         };
-        let mut pending = self.pending.remove(request_id).expect("checked above");
-        pending.request.status = RequestStatus::Resolved;
-        Ok(vec![
-            Effect::Write(json!({"id": pending.rpc_id, "result": result})),
-            Effect::event(Event::Request {
-                request: pending.request,
-            }),
-        ])
+        let pending = self.pending.remove(request_id).expect("checked above");
+        let mut out = vec![Effect::Write(
+            json!({"id": pending.rpc_id, "result": result}),
+        )];
+        out.extend(
+            pending
+                .request
+                .end(Some(decision))
+                .into_iter()
+                .map(Effect::event),
+        );
+        Ok(out)
     }
 
     fn closed(&mut self, exit_code: Option<i32>) -> Vec<Effect> {
