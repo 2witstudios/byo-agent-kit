@@ -15,6 +15,7 @@ const SESSIONS: &str = include_str!("../../tests/fixtures/conversation/live/code
 const IMAGE: &str = include_str!("../../tests/fixtures/conversation/live/codex-image.ndjson");
 const SETTINGS: &str = include_str!("../../tests/fixtures/conversation/live/codex-settings.ndjson");
 const SUMMARY: &str = include_str!("../../tests/fixtures/conversation/live/codex-summary.ndjson");
+const PLAN_CAPTURE: &str = include_str!("../../tests/fixtures/conversation/live/codex-plan.ndjson");
 const REVIEW: &str = include_str!("../../tests/fixtures/conversation/live/codex-review.ndjson");
 
 /// The frames Codex sent in a capture, for one method.
@@ -358,7 +359,8 @@ fn given_recorded_startup_should_read_metadata_and_fold_usage_without_cost_or_em
             .iter()
             .map(|mode| mode.id.as_str())
             .collect::<Vec<_>>(),
-        ["ask", "accept_edits", "auto"]
+        // Plan is a collaboration mode any chat can switch to.
+        ["ask", "accept_edits", "auto", "plan"]
     );
     let models = &session.models;
     for entry in frames(STARTUP).nth(14).unwrap()["frame"]["result"]["data"]
@@ -903,8 +905,9 @@ fn given_codex_updates_should_report_names_notices_search_plans_and_model_capabi
     );
     assert!(snapshot.items.iter().any(|i| matches!(&i.body,
         ItemBody::WebSearch { query, results } if query == "protocol" && results[0].url == "https://example.com/")));
+    // A `plan` item is a `<proposed_plan>` block: a plan proposal.
     assert!(snapshot.items.iter().any(|i| matches!(&i.body,
-        ItemBody::AssistantMessage { text } if text == "Read the source.")));
+        ItemBody::PlanProposal { text } if text == "Read the source.")));
     for (expected, severity) in [
         ("Using fallback model", NoticeLevel::Warning),
         ("Retrying in 1 second", NoticeLevel::Warning),
@@ -2384,4 +2387,134 @@ fn given_an_unknown_setting_or_value_should_refuse_it() {
             .set_setting("output_style", "default")
             .is_err()
     );
+}
+
+/// The recorded `plan` item (a `<proposed_plan>` block) of the second session.
+fn recorded_plan_item() -> Value {
+    incoming(PLAN_CAPTURE, "item/completed")
+        .filter(|frame| frame["params"]["item"]["type"] == "plan")
+        .last()
+        .unwrap()
+}
+
+fn finish_turn(replay: &mut Replay, native: &str) {
+    let thread = replay.snapshot().thread.native_session_id;
+    replay.feed(json!({"method": "turn/completed", "params": {
+        "threadId": thread, "turn": {"id": native, "status": "completed"}
+    }}));
+}
+
+#[test]
+fn given_any_chat_should_offer_plan_and_cycle_between_its_mode_and_plan() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let session = replay.snapshot().session;
+    let modes: Vec<&str> = session.modes.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(modes, ["ask", "accept_edits", "auto", "plan"]);
+    let current = session.current_mode.clone().unwrap();
+    // Shift+Tab in Codex toggles Default and Plan.
+    assert_eq!(session.mode_cycle, [current.clone(), "plan".to_owned()]);
+
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_mode.as_deref(),
+        Some("plan")
+    );
+    assert_eq!(
+        replay.snapshot().session.mode_cycle,
+        [current, "plan".to_owned()]
+    );
+    replay.text("Plan a test for add()");
+    let turn = replay.writes.pop_front().unwrap();
+    let recorded = recorded_turn(PLAN_CAPTURE, "set mode plan; send: plan a test for add()");
+    assert_eq!(
+        turn["params"]["collaborationMode"]["mode"],
+        recorded["collaborationMode"]["mode"]
+    );
+}
+
+#[test]
+fn given_a_running_turn_should_refuse_to_enter_or_leave_plan() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    replay.text("hi");
+    let turn = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-1"}}}));
+    assert!(replay.driver.set_mode("plan").is_err());
+    // Other mode changes still wait for the next turn.
+    assert!(replay.driver.set_mode("ask").is_ok());
+    finish_turn(&mut replay, "native-1");
+    assert!(replay.driver.set_mode("plan").is_ok());
+}
+
+#[test]
+fn given_a_proposed_plan_should_show_a_plan_proposal_and_implement_it_on_approval() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    assert!(replay.driver.capabilities().implement_plan);
+    let work_mode = replay.snapshot().session.current_mode.clone().unwrap();
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    replay.text("Plan a test for add()");
+    let turn = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-1"}}}));
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let mut plan = recorded_plan_item();
+    plan["params"]["threadId"] = json!(thread);
+    plan["params"]["turnId"] = json!("native-1");
+    replay.feed(plan.clone());
+    let proposal = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .find(|item| matches!(item.body, ItemBody::PlanProposal { .. }))
+        .expect("a plan proposal");
+    assert_eq!(
+        proposal.body,
+        ItemBody::PlanProposal {
+            text: plan["params"]["item"]["text"].as_str().unwrap().to_owned()
+        }
+    );
+    let implement = ConversationAction::ImplementPlan {
+        item_id: proposal.id.clone(),
+    };
+    // Not while the plan turn still runs.
+    assert!(replay.driver.action(ActionToken(1), &implement).is_err());
+    finish_turn(&mut replay, "native-1");
+    assert!(
+        replay
+            .driver
+            .action(
+                ActionToken(2),
+                &ConversationAction::ImplementPlan {
+                    item_id: "not-a-plan".into()
+                }
+            )
+            .is_err()
+    );
+
+    let effects = replay.driver.action(ActionToken(3), &implement).unwrap();
+    assert_eq!(
+        action_results(&effects),
+        [Ok(ActionReply::Result(ActionResult::Ok))]
+    );
+    replay.apply(effects);
+    let start = replay.writes.pop_front().unwrap();
+    let recorded = recorded_turn(
+        PLAN_CAPTURE,
+        "implement plan: collaborationMode default + 'Implement the plan.' (what the TUI's 'Yes, implement this plan' sends)",
+    );
+    assert_eq!(start["method"], "turn/start");
+    assert_eq!(start["params"]["input"], recorded["input"]);
+    assert_eq!(
+        start["params"]["collaborationMode"]["mode"],
+        recorded["collaborationMode"]["mode"]
+    );
+    // Back in the mode the chat worked in before planning.
+    assert_eq!(replay.snapshot().session.current_mode, Some(work_mode));
+    let shown = replay.snapshot().items;
+    assert!(shown.iter().any(|item| matches!(
+        &item.body, ItemBody::UserMessage { text, .. } if text == "Implement the plan."
+    )));
 }
