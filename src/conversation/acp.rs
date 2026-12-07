@@ -31,6 +31,15 @@ use super::{
 /// The agent's own name for its compaction metadata (OpenCode).
 const COMPACTION_META: &str = "opencode/compaction";
 
+/// Errors that mean the agent's service is still starting, not that the
+/// session cannot be opened. OpenCode 2.1.3 waits 5 seconds for its plugins
+/// to activate and then fails with the first, so an immediate retry gives
+/// them another 5 seconds (`opencode-question` lines 3–6).
+const STARTING_ERRORS: [&str; 2] = ["ServiceUnavailableError", "ServerUnavailable"];
+
+/// Tries after the first, about 30 seconds of a service still starting.
+const OPEN_RETRIES: u8 = 6;
+
 enum Call {
     Initialize,
     ListSessions(String),
@@ -129,6 +138,8 @@ pub struct AcpDriver {
     verified_resume_cwd: Option<String>,
     can_delete: bool,
     initialized: bool,
+    /// Times opening the session was retried while the service started.
+    open_retries: u8,
     auth_hint: String,
     /// True while the agent replays an earlier session's history on load.
     replaying: bool,
@@ -201,6 +212,7 @@ impl AcpDriver {
             verified_resume_cwd: None,
             can_delete: false,
             initialized: false,
+            open_retries: 0,
             auth_hint: String::new(),
             replaying: false,
             replay: None,
@@ -1463,6 +1475,15 @@ impl AcpDriver {
             }
             Call::OpenSession { loading } => {
                 self.replaying = false;
+                if error.is_some()
+                    && self.open_retries < OPEN_RETRIES
+                    && STARTING_ERRORS.contains(&str_at(&frame["error"]["data"], "errorName"))
+                {
+                    self.open_retries += 1;
+                    self.replay = None;
+                    self.open_session(out);
+                    return;
+                }
                 if let Some(error) = error {
                     let hint = if self.auth_hint.is_empty() {
                         String::new()

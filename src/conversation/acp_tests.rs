@@ -1611,3 +1611,75 @@ fn given_reused_point_guard_rpc_ids_should_reject_stale_approvals_in_the_same_pr
         Err(crate::conversation::DriverError::UnknownRequest(_))
     ));
 }
+
+const QUESTION: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-question.ndjson");
+
+/// The recorded frame on this 1-based line of a live capture.
+fn frame_at(fixture: &str, line: usize) -> Value {
+    let value: Value = serde_json::from_str(fixture.lines().nth(line - 1).unwrap()).unwrap();
+    value["frame"].clone()
+}
+
+#[test]
+fn given_a_cold_opencode_service_should_retry_opening_the_session_until_it_is_ready() {
+    // given: opencode-question 1–6, where the first session/new meets plugins
+    // still activating (the adapter waits 5 s, then fails) and the second works.
+    let mut h = Harness::new(options());
+    h.feed(frame_at(QUESTION, 2));
+    assert_eq!(h.last_write(), &frame_at(QUESTION, 3));
+
+    // when
+    h.feed(frame_at(QUESTION, 4));
+
+    // then: the same request is sent again, at once, and the session opens.
+    assert_eq!(h.last_write(), &frame_at(QUESTION, 5));
+    h.feed(frame_at(QUESTION, 6));
+    assert_eq!(
+        h.snapshot().thread.native_session_id.as_deref(),
+        Some("ses_db161530cffehxSvums3E2ZYYE")
+    );
+    assert!(!h.driver.broken());
+    assert!(h.notices().is_empty(), "{:?}", h.notices());
+}
+
+#[test]
+fn given_a_service_that_never_becomes_ready_should_give_up_after_a_bounded_number_of_tries() {
+    // given
+    let mut h = Harness::new(options());
+    h.feed(frame_at(QUESTION, 2));
+
+    // when
+    let mut opens = 1;
+    while h.last_write()["method"] == "session/new" && opens < 20 {
+        let id = h.last_write()["id"].clone();
+        let writes = h.writes.len();
+        h.feed(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,
+            "message":"Internal error: OpenCode server is unavailable",
+            "data":{"errorName":"ServerUnavailable"}}}));
+        if h.writes.len() == writes {
+            break;
+        }
+        opens += 1;
+    }
+
+    // then
+    assert_eq!(opens, 7, "one try and six retries");
+    assert!(h.driver.broken());
+}
+
+#[test]
+fn given_any_other_error_opening_the_session_should_fail_without_retrying() {
+    // given
+    let mut h = Harness::new(options());
+    h.feed(frame_at(QUESTION, 2));
+    let writes = h.writes.len();
+
+    // when
+    h.feed(json!({"jsonrpc":"2.0","id":2,"error":{"code":-32602,
+        "message":"Invalid params: directory mismatch","data":{"errorName":"ACPInvalidRequestError"}}}));
+
+    // then
+    assert_eq!(h.writes.len(), writes);
+    assert!(h.driver.broken());
+}

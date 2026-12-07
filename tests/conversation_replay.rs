@@ -775,7 +775,7 @@ fn given_codex_error_kinds_should_tell_a_usage_limit_from_a_sign_in_failure() {
 /// by a scripted client rather than the drivers: see `live/README.md`. They
 /// hold requests today's drivers do not send yet, so they are checked for
 /// shape and scrubbing and folded through the drivers, not replayed exactly.
-const LIVE: [(&str, DriverKind, &str); 16] = [
+const LIVE: [(&str, DriverKind, &str); 26] = [
     (
         "claude-startup",
         DriverKind::Claude,
@@ -855,6 +855,56 @@ const LIVE: [(&str, DriverKind, &str); 16] = [
         "opencode-image",
         DriverKind::Acp,
         include_str!("fixtures/conversation/live/opencode-image.ndjson"),
+    ),
+    (
+        "opencode-question",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-question.ndjson"),
+    ),
+    (
+        "opencode-subagent",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-subagent.ndjson"),
+    ),
+    (
+        "opencode-subagent-no-opt-in",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-subagent-no-opt-in.ndjson"),
+    ),
+    (
+        "opencode-edit-no-lsp",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-edit-no-lsp.ndjson"),
+    ),
+    (
+        "opencode-lsp-configured-edit",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-lsp-configured-edit.ndjson"),
+    ),
+    (
+        "opencode-lsp-configured-write",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-lsp-configured-write.ndjson"),
+    ),
+    (
+        "opencode-retry",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-retry.ndjson"),
+    ),
+    (
+        "opencode-errors",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-errors.ndjson"),
+    ),
+    (
+        "opencode-retry-cancel",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-retry-cancel.ndjson"),
+    ),
+    (
+        "opencode-sessions",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-sessions.ndjson"),
     ),
 ];
 
