@@ -385,14 +385,21 @@ impl Conversation {
         if gone.is_empty() {
             return false;
         }
-        // Children follow their parents, so one pass in order finds them all.
-        for item in &self.snapshot.items {
-            if item
-                .parent_item_id
-                .as_deref()
-                .is_some_and(|parent| gone.contains(parent))
-            {
-                gone.insert(item.id.as_str());
+        // Nothing orders a child after its parent, so repeat until a pass
+        // finds no more.
+        loop {
+            let before = gone.len();
+            for item in &self.snapshot.items {
+                if item
+                    .parent_item_id
+                    .as_deref()
+                    .is_some_and(|parent| gone.contains(parent))
+                {
+                    gone.insert(item.id.as_str());
+                }
+            }
+            if gone.len() == before {
+                break;
             }
         }
         let gone: std::collections::HashSet<String> = gone.into_iter().map(str::to_owned).collect();
@@ -1275,6 +1282,32 @@ mod tests {
         );
         item.parent_item_id = parent.map(str::to_owned);
         item
+    }
+
+    #[test]
+    fn given_a_child_stored_before_its_parent_when_the_parent_is_removed_should_drop_the_child() {
+        // given: nothing in `Event::Item` orders a child after its parent
+        let mut c = conversation();
+        for item in [
+            completed("grandchild", Some("child")),
+            completed("child", Some("parent")),
+            completed("parent", None),
+            completed("other", None),
+        ] {
+            c.apply(&Event::Item { item }, 1);
+        }
+
+        // when
+        c.apply(
+            &Event::ItemsRemoved {
+                item_ids: vec!["parent".into()],
+            },
+            2,
+        );
+
+        // then
+        let ids: Vec<&str> = c.snapshot().items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["other"]);
     }
 
     #[test]
