@@ -4551,3 +4551,46 @@ fn given_a_review_turn_should_not_offer_a_rewind_codex_cannot_do() {
             .is_err()
     );
 }
+
+#[test]
+fn given_plans_read_only_echo_should_keep_the_working_sandbox_for_after_plan() {
+    // given: a workspace-write chat
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let work = replay.snapshot().session.current_mode.clone().unwrap();
+    let effects = replay
+        .driver
+        .set_setting("sandbox", "workspace-write")
+        .unwrap();
+    replay.apply(effects);
+    replay.text("hi");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-1"}}}));
+    finish_turn(&mut replay, "native-1");
+
+    // when: a Plan turn runs read-only and Codex echoes that override
+    // (codex-settings line 144)
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    replay.text("Plan it");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["params"]["sandboxPolicy"]["type"], "readOnly");
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-2"}}}));
+    let mut echo = frames(SETTINGS)
+        .filter(|l| l["dir"] == "in" && l["frame"]["method"] == "thread/settings/updated")
+        .find(|l| l["frame"]["params"]["threadSettings"]["sandboxPolicy"]["type"] == "readOnly")
+        .unwrap()["frame"]
+        .clone();
+    echo["params"]["threadId"] = json!(thread);
+    replay.feed(echo);
+    finish_turn(&mut replay, "native-2");
+
+    // then: leaving Plan runs the working sandbox again
+    let effects = replay.driver.set_mode(&work).unwrap();
+    replay.apply(effects);
+    replay.text("Implement it");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+}

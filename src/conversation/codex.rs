@@ -1102,7 +1102,11 @@ impl CodexDriver {
     /// (`thread/settings/updated`).
     fn thread_settings(&mut self, settings: &Value, out: &mut Vec<Effect>) {
         let before = self.settings();
-        if settings["sandboxPolicy"].is_object() {
+        // A Plan turn runs read-only by our override; Codex echoing it is not
+        // the working policy, which leaving Plan restores.
+        let plan_echo = self.current_mode == Some(Mode::Plan)
+            && str_at(&settings["sandboxPolicy"], "type") == CodexSandbox::ReadOnly.policy_type();
+        if settings["sandboxPolicy"].is_object() && !plan_echo {
             self.thread_sandbox = Some(settings["sandboxPolicy"].clone());
             // What Codex runs with now is the configured sandbox.
             let kind = str_at(&settings["sandboxPolicy"], "type");
