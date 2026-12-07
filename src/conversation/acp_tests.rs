@@ -2171,7 +2171,7 @@ fn assert_subagent(h: &Harness, parent: &str, child_tool: &str) {
 fn given_a_subagent_inside_a_subagent_should_nest_it_under_the_inner_tool_call() {
     // given: a running turn with a subagent tool (synthetic, after the
     // opencode-subagent shapes).
-    let mut h = Harness::open(options(), opencode_agent(), json!({}));
+    let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
     h.send(UserMessage {
         text: "go".into(),
         ..Default::default()
@@ -2288,7 +2288,7 @@ fn given_a_provider_error_should_fail_the_turn_with_the_providers_own_message() 
 #[test]
 fn given_a_provider_quota_error_should_fail_the_turn_as_a_usage_limit() {
     // given
-    let mut h = Harness::open(options(), opencode_agent(), json!({}));
+    let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
     h.send(UserMessage {
         text: "go".into(),
         ..Default::default()
@@ -2490,4 +2490,55 @@ fn given_an_effort_the_model_does_not_offer_should_warn_and_keep_the_current_one
         "{:?}",
         h.notices()
     );
+}
+
+/// OpenCode 2.1.3 as it introduces itself (opencode-question line 2).
+fn opencode_2_1_3() -> Value {
+    frame_at(QUESTION, 2)["result"].clone()
+}
+
+#[test]
+fn given_opencode_should_step_through_its_agents_with_shift_tab_in_the_listed_order() {
+    // given / when: opencode-question 6, modes build and plan.
+    let h = fold_to(QUESTION, 6);
+
+    // then
+    assert_eq!(
+        h.snapshot().session.mode_cycle,
+        vec!["build".to_owned(), "plan".to_owned()]
+    );
+}
+
+#[test]
+fn given_another_acp_agent_should_leave_shift_tab_and_opencodes_own_meta_alone() {
+    // given: an agent that is not OpenCode, with modes.
+    let mut h = Harness::open(
+        options(),
+        opencode_agent(),
+        config_session("a/one", "build", "default"),
+    );
+    h.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+
+    // when: frames carrying OpenCode's keys.
+    h.update(
+        json!({"sessionUpdate": "agent_message_chunk", "messageId": "m1",
+        "content": {"type": "text", "text": "hi"},
+        "_meta": {"opencode/child-session": {"id": "c", "parentID": SESSION}}}),
+    );
+    h.update(json!({"sessionUpdate": "session_info_update",
+        "_meta": {"opencode/retry": {"attempt": 2, "error": {"message": "busy"}}}}));
+    h.feed(
+        json!({"jsonrpc": "2.0", "method": "opencode/session/child_update", "params": {
+        "rootSessionId": SESSION, "childSessionId": "c", "parentSessionId": SESSION,
+        "type": "update", "update": {"sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "child"}}}}),
+    );
+
+    // then
+    assert!(h.snapshot().session.mode_cycle.is_empty());
+    assert_eq!(h.snapshot().session.activity, None);
+    assert_eq!(top_level_replies(&h), vec!["hi".to_owned()]);
 }

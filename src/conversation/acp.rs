@@ -172,6 +172,9 @@ pub struct AcpDriver {
     goal_state: Option<super::GoalState>,
     goal_confirmation: Option<(GoalCommand, String)>,
     opencode_goal_plugin: bool,
+    /// The agent said it is OpenCode: its own `_meta` (child sessions,
+    /// retries) and error names are read, and Shift+Tab cycles its agents.
+    opencode: bool,
     verified_resume_cwd: Option<String>,
     can_delete: bool,
     initialized: bool,
@@ -253,6 +256,7 @@ impl AcpDriver {
             goal_state: None,
             goal_confirmation: None,
             opencode_goal_plugin: false,
+            opencode: false,
             verified_resume_cwd: None,
             can_delete: false,
             initialized: false,
@@ -761,8 +765,9 @@ impl AcpDriver {
                         ..Default::default()
                     }));
                 }
-                if !self.replaying
-                    && update["_meta"]["opencode/child-session"].is_null()
+                if self.opencode
+                    && !self.replaying
+                    && update["_meta"][CHILD_SESSION_META].is_null()
                     && let Some(retry) = update["_meta"].get(RETRY_META)
                 {
                     // Retrying shows the agent took the prompt.
@@ -777,7 +782,11 @@ impl AcpDriver {
             }
             _ => {}
         }
-        let child = &update["_meta"][CHILD_SESSION_META];
+        let child = if self.opencode {
+            &update["_meta"][CHILD_SESSION_META]
+        } else {
+            &Value::Null
+        };
         if self.replaying {
             // A subagent's frames are not the chat's own history.
             if self.replay.is_some() && !child.is_object() {
@@ -1290,6 +1299,14 @@ impl AcpDriver {
                         .collect();
                     update.modes = Some(self.modes.clone());
                     update.current_mode = current;
+                    // OpenCode's Shift+Tab (`agent.cycle`) steps to the next
+                    // primary agent, wrapping, in the order this option lists
+                    // them: both come from its agent list without subagents
+                    // or hidden agents.
+                    if self.opencode {
+                        update.mode_cycle =
+                            Some(self.modes.iter().map(|mode| mode.id.clone()).collect());
+                    }
                 }
                 Setting::Effort => {
                     saw_effort = true;
@@ -1764,6 +1781,7 @@ impl AcpDriver {
                 }
                 self.claude_goal_storage = info["name"] == "@agentclientprotocol/claude-agent-acp"
                     && !self.goal_actions.is_empty();
+                self.opencode = info["name"] == "OpenCode";
                 self.opencode_goal_plugin = info["name"] == "OpenCode"
                     && info["version"]
                         .as_str()
@@ -2025,7 +2043,11 @@ impl AcpDriver {
                 let interrupted = self.turns.interrupting;
                 // -32000 is the protocol's "authentication required"; OpenCode
                 // also says so when the model's provider is not signed in.
-                let error_name = str_at(&frame["error"]["data"], "errorName");
+                let error_name = if self.opencode {
+                    str_at(&frame["error"]["data"], "errorName")
+                } else {
+                    ""
+                };
                 let failure = error.as_ref().map(|message| {
                     if frame["error"]["code"].as_i64() == Some(-32000)
                         || message.starts_with("Authentication required")
@@ -2467,7 +2489,9 @@ impl Driver for AcpDriver {
                 "error": {"code": -32601, "message": "not supported by this client"},
             }))),
             (Some("session/update"), None) => self.update(&frame["params"], &mut out),
-            (Some(CHILD_UPDATE), None) => self.child_notification(&frame["params"], &mut out),
+            (Some(CHILD_UPDATE), None) if self.opencode => {
+                self.child_notification(&frame["params"], &mut out)
+            }
             (Some(_), None) => {}
             (None, Some(_)) => self.response(frame, &mut out),
             (None, None) => {}
