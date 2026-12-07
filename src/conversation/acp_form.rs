@@ -35,6 +35,20 @@ fn is_text(schema: &Value) -> bool {
         && schema.get("enum").is_none()
 }
 
+/// A property whose answer is picked from its listed choices (`oneOf`,
+/// `anyOf` or `enum`, on itself or on an array's items), as OpenCode's
+/// questions are.
+fn is_choice(schema: &Value) -> bool {
+    let choices = if schema["type"] == "array" {
+        &schema["items"]
+    } else {
+        schema
+    };
+    ["oneOf", "anyOf", "enum"]
+        .iter()
+        .any(|key| choices[*key].is_array())
+}
+
 struct Number {
     integer: bool,
     minimum: Option<f64>,
@@ -75,10 +89,11 @@ impl Form {
             .filter_map(Value::as_str)
             .collect();
         // A text property named after a choice property is that choice's
-        // own answer, not a question of its own.
+        // own answer, not a question of its own. Any other `_custom` field,
+        // such as one beside a number, is a question of its own.
         let companion = |id: &str| {
             id.strip_suffix(CUSTOM_SUFFIX)
-                .filter(|base| properties.get(*base).is_some_and(|b| !is_text(b)))
+                .filter(|base| properties.get(*base).is_some_and(is_choice))
                 .is_some_and(|_| is_text(&properties[id]) && !required.contains(id))
         };
         let fields = properties
@@ -335,5 +350,36 @@ mod tests {
             assert!(form().answer(&decision(count, "1")).is_err(), "{count:?}");
         }
         assert!(form().answer(&decision("2", "NaN")).is_err());
+    }
+
+    #[test]
+    fn given_a_custom_named_text_field_beside_a_number_should_ask_both_questions() {
+        // given: an ordinary form, not OpenCode's choice-and-custom pair
+        let form = Form::parse(&json!({"mode": "form", "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "title": "How many"},
+                "count_custom": {"type": "string", "title": "Label"},
+            },
+            "required": ["count"],
+        }}))
+        .expect("a number and a text field");
+
+        // when
+        let ids: Vec<_> = form.questions().into_iter().map(|q| q.id).collect();
+        let answer = form.answer(&Decision {
+            answers: BTreeMap::from([
+                ("count".to_owned(), vec!["3".to_owned()]),
+                ("count_custom".to_owned(), vec!["apples".to_owned()]),
+            ]),
+            ..Default::default()
+        });
+
+        // then
+        assert_eq!(ids, ["count", "count_custom"]);
+        assert_eq!(
+            answer.unwrap(),
+            json!({"action": "accept", "content": {"count": 3, "count_custom": "apples"}})
+        );
     }
 }
