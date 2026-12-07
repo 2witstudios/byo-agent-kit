@@ -6,7 +6,7 @@
 //! sessions,fork,errors,background,hooks,mcp}.ndjson`, and the findings are in
 //! PurePoint's `docs/research/cli-parity-audits/claude-captures.md`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -17,9 +17,10 @@ use crate::conversation::{
     ActionReply, ActionResult, ActionToken, Activity, ActivityKind, BackgroundTask,
     BackgroundTaskKind, BackgroundTaskStatus, ContextCategory, ConversationAction, Decision,
     Driver, DriverError, Effect, EffortOption, Event, HookOutcome, Item, ItemBody, ItemStatus,
-    NoticeLevel, OptionKind, PermissionMode, RateLimitStatus, RateLimitWindow, RequestKind,
-    RequestOption, RequestStatus, RewindOption, RuntimeRequest, SessionInfoUpdate, SessionOrigin,
-    SessionSetting, SettingApplies, SettingChoice, SettingKind, SubagentProgress,
+    MAX_TRANSCRIPT_ITEMS, NoticeLevel, OptionKind, PermissionMode, RateLimitStatus,
+    RateLimitWindow, RequestKind, RequestOption, RequestStatus, RewindOption, RuntimeRequest,
+    SessionInfoUpdate, SessionOrigin, SessionSetting, SettingApplies, SettingChoice, SettingKind,
+    SubagentProgress,
 };
 
 /// Rewind choices (SES-C, SES-F). File restore needs file checkpointing,
@@ -152,8 +153,14 @@ struct Sent {
     /// The `uuid` of Claude's last assistant record before it: where a fork
     /// "before this message" resumes (`--resume-session-at`).
     before: Option<String>,
-    /// Still in Claude's conversation (not cut by a conversation rewind).
-    live: bool,
+}
+
+/// A hook Claude started: its event, its name and what it last said.
+#[derive(Clone)]
+struct Hook {
+    event: String,
+    name: String,
+    said: Option<String>,
 }
 
 #[derive(Default)]
@@ -180,20 +187,30 @@ pub(super) struct Parity {
     task_facts: HashMap<String, (Option<i64>, Option<String>)>,
     pub asks: HashMap<String, Ask>,
     seq: u64,
+    /// Messages handed to Claude that rewind and fork can go back to. One
+    /// rewound away or older than the transcript keeps is dropped.
     sent: HashMap<String, Sent>,
-    order: Vec<String>,
-    /// The `uuid` of the latest assistant record, by its message or tool ID.
+    /// Sent messages not yet offered rewind, in the order sent.
+    order: VecDeque<String>,
+    /// The `uuid` of the latest assistant record, by its message or tool ID,
+    /// and those IDs oldest first so the map stays as long as a transcript.
     native_uuid: HashMap<String, String>,
+    native_order: VecDeque<String>,
     last_assistant_uuid: Option<String>,
-    /// Tool calls already shown as denied.
+    /// Tool calls already shown as denied this turn.
     denied: HashSet<String>,
-    hooks: HashMap<String, (String, String)>,
+    hooks: HashMap<String, Hook>,
     title_asked: bool,
     /// Turns in the order they started, and every item shown with its turn:
-    /// what a conversation rewind takes away.
-    turn_order: Vec<String>,
-    shown: Vec<(String, Option<String>)>,
+    /// what a conversation rewind takes away. Each keeps as many as a
+    /// transcript does; the counts dropped from the front keep a rewind's
+    /// positions true while it waits on Claude.
+    turn_order: VecDeque<String>,
+    turn_ids: HashSet<String>,
+    turns_dropped: usize,
+    shown: VecDeque<(String, Option<String>)>,
     shown_ids: HashSet<String>,
+    shown_dropped: usize,
     pub elicitations: HashMap<String, Elicitation>,
 }
 
@@ -655,11 +672,15 @@ impl ClaudeDriver {
             }
             Ask::Settings | Ask::Title | Ask::McpStatus => {}
             Ask::Action(token, action) => {
-                let result = if ok {
+                let files_restored = files_restored(&action);
+                let mut result = if ok {
                     self.action_reply(token, action, reply, out)
                 } else {
                     Err(error())
                 };
+                if let (Some(item_id), Err(error)) = (files_restored, &mut result) {
+                    *error = self.rewind_half_done(&item_id, error, out);
+                }
                 if let Some(result) = result.transpose() {
                     out.push(Effect::ActionResult { token, result });
                 }
@@ -707,18 +728,13 @@ impl ClaudeDriver {
                             out,
                         );
                     }
-                    out.push(notice_effect(
-                        self.id(&format!("rewind:{item_id}:files")),
-                        None,
-                        "Restored the files Claude edited to how they were before this message."
-                            .into(),
-                    ));
+                    self.files_restored(&item_id, out);
                     return done;
                 }
                 if reply["rewound"].as_bool() != Some(true) {
                     let reason = str_at(reply, "reason");
                     return Err(format!(
-                        "Claude Code did not rewind the conversation{}",
+                        "{CONVERSATION_NOT_REWOUND}{}",
                         if reason.is_empty() {
                             ".".to_owned()
                         } else {
@@ -784,16 +800,38 @@ impl ClaudeDriver {
         Ok(None)
     }
 
+    fn files_restored(&mut self, item_id: &str, out: &mut Vec<Effect>) {
+        out.push(notice_effect(
+            self.id(&format!("rewind:{item_id}:files")),
+            None,
+            "Restored the files Claude edited to how they were before this message.".into(),
+        ));
+    }
+
+    /// The files of a both-rewind came back but the conversation did not:
+    /// say so, as the files are not put back.
+    fn rewind_half_done(&mut self, item_id: &str, error: &str, out: &mut Vec<Effect>) -> String {
+        self.files_restored(item_id, out);
+        let detail = error
+            .strip_prefix(CONVERSATION_NOT_REWOUND)
+            .map_or_else(|| format!(": {error}"), str::to_owned);
+        format!("Restored the files Claude edited, but {CONVERSATION_NOT_REWOUND}{detail}")
+    }
+
     /// Claude exited: answer every action still waiting on it, so the host
     /// is not left to time out, and drop its other questions.
     pub(super) fn abandon_asks(&mut self, reason: &str, out: &mut Vec<Effect>) {
         let mut asks: Vec<_> = self.parity.asks.drain().collect();
         asks.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, ask) in asks {
-            if let Ask::Action(token, _) = ask {
+            if let Ask::Action(token, action) = ask {
+                let mut error = format!("{reason} before it answered.");
+                if let Some(item_id) = files_restored(&action) {
+                    error = self.rewind_half_done(&item_id, &error, out);
+                }
                 out.push(Effect::ActionResult {
                     token,
-                    result: Err(format!("{reason} before it answered.")),
+                    result: Err(error),
                 });
             }
         }
@@ -824,36 +862,39 @@ impl ClaudeDriver {
         };
         // The message, its turn and every turn after it: Claude no longer
         // has them (`claude-rewind:169`).
+        // A fork after this point resumes from what Claude still has.
+        self.parity.last_assistant_uuid = sent.before.clone();
+        let parity = &self.parity;
         let from = sent
             .item
             .turn_id
             .as_ref()
-            .and_then(|turn| self.parity.turn_order.iter().position(|t| t == turn));
-        let turns_before = turns_before.min(self.parity.turn_order.len());
+            .filter(|turn| parity.turn_ids.contains(*turn))
+            .and_then(|turn| parity.turn_order.iter().position(|t| t == turn));
+        let turns_before = turns_before
+            .saturating_sub(parity.turns_dropped)
+            .min(parity.turn_order.len());
         let cut_turns: HashSet<&String> = from
             .filter(|at| *at < turns_before)
-            .map(|at| self.parity.turn_order[at..turns_before].iter().collect())
+            .map(|at| parity.turn_order.range(at..turns_before).collect())
             .unwrap_or_default();
-        let shown_before = shown_before.min(self.parity.shown.len());
-        let item_ids: Vec<String> = self.parity.shown[..shown_before]
-            .iter()
+        let shown_before = shown_before
+            .saturating_sub(parity.shown_dropped)
+            .min(parity.shown.len());
+        let item_ids: Vec<String> = parity
+            .shown
+            .range(..shown_before)
             .filter(|(id, turn)| {
                 id == item_id || turn.as_ref().is_some_and(|t| cut_turns.contains(t))
             })
             .map(|(id, _)| id.clone())
             .collect();
         let removed: HashSet<&String> = item_ids.iter().collect();
-        for id in &self.parity.order {
-            if removed.contains(id)
-                && let Some(sent) = self.parity.sent.get_mut(id)
-            {
-                sent.live = false;
-            }
+        // Claude no longer has them: nothing to rewind or fork to.
+        for id in &item_ids {
+            self.parity.sent.remove(id);
         }
-        if let Some(sent) = self.parity.sent.get(item_id) {
-            // A fork after this point resumes from what Claude still has.
-            self.parity.last_assistant_uuid = sent.before.clone();
-        }
+        self.parity.order.retain(|id| !removed.contains(id));
         self.parity.shown.retain(|(id, _)| !removed.contains(id));
         self.parity.shown_ids.retain(|id| !removed.contains(id));
         out.push(Effect::event(Event::ItemsRemoved { item_ids }));
@@ -880,13 +921,32 @@ impl ClaudeDriver {
                 continue;
             };
             match event.as_ref() {
-                Event::TurnStarted { turn_id, .. } if !self.parity.turn_order.contains(turn_id) => {
-                    self.parity.turn_order.push(turn_id.clone());
+                Event::TurnStarted { turn_id, .. }
+                    if self.parity.turn_ids.insert(turn_id.clone()) =>
+                {
+                    self.parity.turn_order.push_back(turn_id.clone());
+                    if self.parity.turn_order.len() > MAX_TRANSCRIPT_ITEMS
+                        && let Some(old) = self.parity.turn_order.pop_front()
+                    {
+                        self.parity.turn_ids.remove(&old);
+                        self.parity.turns_dropped += 1;
+                    }
                 }
                 Event::Item { item } if self.parity.shown_ids.insert(item.id.clone()) => {
                     self.parity
                         .shown
-                        .push((item.id.clone(), item.turn_id.clone()));
+                        .push_back((item.id.clone(), item.turn_id.clone()));
+                    if self.parity.shown.len() > MAX_TRANSCRIPT_ITEMS
+                        && let Some((old, _)) = self.parity.shown.pop_front()
+                    {
+                        // Gone from the transcript too: nothing to rewind or
+                        // fork to.
+                        self.parity.shown_ids.remove(&old);
+                        self.parity.shown_dropped += 1;
+                        if self.parity.sent.remove(&old).is_some() {
+                            self.parity.order.retain(|id| *id != old);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -912,12 +972,9 @@ impl ClaudeDriver {
                 }]);
             }
             A::Rewind { item_id, option_id } => {
-                let sent = self.parity.sent.get(item_id).ok_or_else(|| {
-                    DriverError::InvalidDecision("Claude cannot rewind to this message.".into())
-                })?;
-                if !sent.live {
+                if !self.parity.sent.contains_key(item_id) {
                     return Err(DriverError::InvalidDecision(
-                        "This message was already rewound away.".into(),
+                        "Claude cannot rewind to this message.".into(),
                     ));
                 }
                 if self.busy() || self.rewinding() {
@@ -925,8 +982,8 @@ impl ClaudeDriver {
                         "Wait for Claude to finish before rewinding.".into(),
                     ));
                 }
-                let shown_before = self.parity.shown.len();
-                let turns_before = self.parity.turn_order.len();
+                let shown_before = self.parity.shown_dropped + self.parity.shown.len();
+                let turns_before = self.parity.turns_dropped + self.parity.turn_order.len();
                 match option_id.as_str() {
                     REWIND_FILES | REWIND_BOTH => self.ask(
                         "rewind_files",
@@ -1027,9 +1084,6 @@ impl ClaudeDriver {
             });
         };
         if let Some(sent) = self.parity.sent.get(at) {
-            if !sent.live {
-                return Err("This message was rewound away.".into());
-            }
             let before = sent
                 .before
                 .clone()
@@ -1064,17 +1118,27 @@ impl ClaudeDriver {
         }
         let message = &frame["message"];
         let id = str_at(message, "id");
-        if !id.is_empty() {
-            self.parity
+        let tools = message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|block| str_at(block, "id"));
+        for key in std::iter::once(id).chain(tools) {
+            if key.is_empty() {
+                continue;
+            }
+            let parity = &mut self.parity;
+            if parity
                 .native_uuid
-                .insert(id.to_owned(), uuid.to_owned());
-        }
-        for block in message["content"].as_array().into_iter().flatten() {
-            let tool = str_at(block, "id");
-            if !tool.is_empty() {
-                self.parity
-                    .native_uuid
-                    .insert(tool.to_owned(), uuid.to_owned());
+                .insert(key.to_owned(), uuid.to_owned())
+                .is_none()
+            {
+                parity.native_order.push_back(key.to_owned());
+                if parity.native_order.len() > MAX_TRANSCRIPT_ITEMS
+                    && let Some(old) = parity.native_order.pop_front()
+                {
+                    parity.native_uuid.remove(&old);
+                }
             }
         }
         self.parity.last_assistant_uuid = Some(uuid.to_owned());
@@ -1084,13 +1148,12 @@ impl ClaudeDriver {
     /// its turn is over.
     pub(super) fn note_sent(&mut self, item: &Item) {
         let before = self.parity.last_assistant_uuid.clone();
-        self.parity.order.push(item.id.clone());
+        self.parity.order.push_back(item.id.clone());
         self.parity.sent.insert(
             item.id.clone(),
             Sent {
                 item: item.clone(),
                 before,
-                live: true,
             },
         );
     }
@@ -1100,6 +1163,17 @@ impl ClaudeDriver {
     pub(super) fn forget_sent(&mut self, id: &str) {
         self.parity.sent.remove(id);
         self.parity.order.retain(|sent| sent != id);
+    }
+
+    /// How many messages, items and turns rewind keeps track of.
+    #[cfg(test)]
+    pub(super) fn bookkeeping(&self) -> (usize, usize, usize) {
+        let parity = &self.parity;
+        (
+            parity.sent.len().max(parity.order.len()),
+            parity.shown.len().max(parity.shown_ids.len()),
+            parity.turn_order.len().max(parity.turn_ids.len()),
+        )
     }
 
     /// A follow-up that joined a running turn belongs to that turn.
@@ -1126,9 +1200,6 @@ impl ClaudeDriver {
             let Some(sent) = self.parity.sent.get_mut(id) else {
                 continue;
             };
-            if !sent.live {
-                continue;
-            }
             if let ItemBody::UserMessage { rewind, .. } = &mut sent.item.body
                 && rewind.is_none()
             {
@@ -1138,6 +1209,11 @@ impl ClaudeDriver {
                 }));
             }
         }
+        // Only a message still in Claude's queue waits for a later turn.
+        let handed = &self.handed;
+        self.parity
+            .order
+            .retain(|id| handed.iter().any(|m| m.ids.message_id == *id));
         // Denials Claude did not report on their own (CL-E).
         for denial in frame["permission_denials"].as_array().into_iter().flatten() {
             let tool_use_id = str_at(denial, "tool_use_id");
@@ -1154,6 +1230,8 @@ impl ClaudeDriver {
                 summary,
             ));
         }
+        // A tool call is denied within its turn.
+        self.parity.denied.clear();
         if !self.parity.title_asked
             && self.session.title.is_none()
             && str_at(frame, "subtype") == "success"
@@ -1450,15 +1528,19 @@ impl ClaudeDriver {
         let event = str_at(frame, "hook_event").to_owned();
         let name = str_at(frame, "hook_name").to_owned();
         if str_at(frame, "subtype") == "hook_started" {
-            self.parity.hooks.insert(hook_id.to_owned(), (event, name));
+            let hook = Hook {
+                event,
+                name,
+                said: None,
+            };
+            self.parity.hooks.insert(hook_id.to_owned(), hook);
             return;
         }
-        let (event, name) = self
-            .parity
-            .hooks
-            .get(hook_id)
-            .cloned()
-            .unwrap_or((event, name));
+        let Hook { event, name, said } = self.parity.hooks.get(hook_id).cloned().unwrap_or(Hook {
+            event,
+            name,
+            said: None,
+        });
         let mut output = str_at(frame, "output").trim().to_owned();
         if output.is_empty() {
             output = [str_at(frame, "stdout"), str_at(frame, "stderr")]
@@ -1478,8 +1560,18 @@ impl ClaudeDriver {
         });
         let failed = outcome.is_some_and(|o| o != HookOutcome::Success)
             || exit_code.is_some_and(|code| code != 0);
+        // Shown running, it ends as what it last said.
+        if output.is_empty()
+            && let Some(said) = said
+        {
+            output = said;
+        }
         if done {
             self.parity.hooks.remove(hook_id);
+        } else if let Some(hook) = self.parity.hooks.get_mut(hook_id)
+            && !output.is_empty()
+        {
+            hook.said = Some(output.clone());
         }
         if output.is_empty() && !failed {
             return;
@@ -1620,6 +1712,22 @@ impl ClaudeDriver {
 
     pub(super) fn forget_elicitation(&mut self, request_id: &str) {
         self.parity.elicitations.remove(request_id);
+    }
+}
+
+const CONVERSATION_NOT_REWOUND: &str = "Claude Code did not rewind the conversation";
+
+/// The message a both-rewind's conversation step is for: its files are
+/// already restored.
+fn files_restored(action: &ActionAsk) -> Option<String> {
+    match action {
+        ActionAsk::Rewind {
+            item_id,
+            option,
+            then_conversation: false,
+            ..
+        } if option == REWIND_BOTH => Some(item_id.clone()),
+        _ => None,
     }
 }
 

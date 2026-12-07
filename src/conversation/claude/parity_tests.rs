@@ -1888,3 +1888,142 @@ fn given_a_retry_delay_too_large_to_add_should_leave_the_retry_time_out() {
     });
     assert_eq!(activity.unwrap().next_retry_at_ms, None);
 }
+
+fn hook_items(effects: &[Effect]) -> Vec<Item> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Event(event) => match event.as_ref() {
+                Event::Item { item } if matches!(item.body, ItemBody::Hook { .. }) => {
+                    Some(item.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn given_a_shown_hook_whose_response_is_empty_should_complete_it() {
+    // given: a hook shown running with its progress output
+    let mut driver = ClaudeDriver::new(options());
+    driver.handle(
+        &json!({"type": "system", "subtype": "hook_started", "hook_id": "h1",
+        "hook_name": "PreToolUse:Bash", "hook_event": "PreToolUse"}),
+    );
+    let running = driver.handle(
+        &json!({"type": "system", "subtype": "hook_progress", "hook_id": "h1",
+        "hook_name": "PreToolUse:Bash", "hook_event": "PreToolUse", "output": "checking"}),
+    );
+    assert_eq!(hook_items(&running)[0].status, ItemStatus::Running);
+
+    // when: it ends successfully with nothing more to say
+    let done = driver.handle(
+        &json!({"type": "system", "subtype": "hook_response", "hook_id": "h1",
+        "hook_name": "PreToolUse:Bash", "hook_event": "PreToolUse", "outcome": "success",
+        "exit_code": 0, "output": ""}),
+    );
+
+    // then
+    let items = hook_items(&done);
+    assert_eq!(items.len(), 1, "{done:?}");
+    assert_eq!(items[0].status, ItemStatus::Completed);
+    assert_eq!(items[0].id, hook_items(&running)[0].id);
+    assert!(
+        matches!(&items[0].body, ItemBody::Hook { output, .. } if output == "checking"),
+        "it keeps what it said: {:?}",
+        items[0].body
+    );
+}
+
+#[test]
+fn given_a_long_session_should_keep_its_rewind_bookkeeping_bounded() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    let cap = crate::conversation::MAX_TRANSCRIPT_ITEMS;
+
+    // when: more items and turns than the transcript keeps
+    for n in 0..cap + 500 {
+        let turn = format!("t{}", n / 10);
+        let mut effects = vec![Effect::event(Event::TurnStarted {
+            turn_id: turn.clone(),
+            started_at_ms: None,
+        })];
+        let item = Item::new(
+            format!("i{n}"),
+            Some(turn),
+            ItemStatus::Completed,
+            ItemBody::UserMessage {
+                text: "x".into(),
+                attachments: None,
+                mentions: None,
+                rewind: None,
+            },
+        );
+        driver.note_sent(&item);
+        effects.push(Effect::event(Event::Item { item }));
+        driver.note_shown(&effects);
+    }
+
+    // then
+    let (sent, shown, turns) = driver.bookkeeping();
+    assert!(shown <= cap, "{shown}");
+    assert!(sent <= cap, "{sent}");
+    assert!(turns <= cap, "{turns}");
+}
+
+#[test]
+fn given_a_compaction_while_idle_should_count_its_turn_for_rewind() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    driver.handle(&lines(fixture!("claude-controls"))[9]["frame"]);
+    let (_, _, before) = driver.bookkeeping();
+
+    // when
+    driver.compact().unwrap();
+
+    // then
+    let (_, _, after) = driver.bookkeeping();
+    assert_eq!(after, before + 1);
+}
+
+#[test]
+fn given_both_whose_conversation_step_fails_should_still_say_the_files_were_restored() {
+    // given: files restored
+    let (mut replay, reply) = rewind_ready();
+    replay.act(
+        "both",
+        ConversationAction::Rewind {
+            item_id: FIRST_MESSAGE.into(),
+            option_id: REWIND_BOTH.into(),
+        },
+    );
+    let files = replay.written("rewind_files")[0]["request_id"].clone();
+    let effects = replay.driver.handle(&reply(163, &files));
+    replay.absorb(effects);
+
+    // when: the conversation step fails
+    let conversation = replay.written("rewind_conversation")[0]["request_id"].clone();
+    let effects = replay
+        .driver
+        .handle(&json!({"type": "control_response", "response": {
+        "subtype": "error", "request_id": conversation, "error": "boom"}}));
+    replay.absorb(effects);
+
+    // then
+    let outcomes = replay.outcomes("both");
+    let [Outcome::Answered(Err(error))] = outcomes.as_slice() else {
+        panic!("{outcomes:?}");
+    };
+    assert!(error.contains("files"), "{error}");
+    assert!(
+        replay
+            .notices()
+            .iter()
+            .any(|(_, t)| t.starts_with("Restored the files Claude edited")),
+        "{:?}",
+        replay.notices()
+    );
+}

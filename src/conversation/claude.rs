@@ -445,6 +445,7 @@ impl ClaudeDriver {
         });
         let mut out = Vec::new();
         self.pump(&mut out);
+        self.note_shown(&out);
         Ok(out)
     }
 
