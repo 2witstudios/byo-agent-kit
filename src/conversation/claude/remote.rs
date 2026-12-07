@@ -42,13 +42,15 @@ impl ClaudeDriver {
                 },
             )
         } else {
-            let error = str_at(response, "error");
+            let why = remote_control_why(
+                str_at(response, "error"),
+                str_at(response, "error_code") == "remote_control_auth",
+            );
             (
                 NoticeLevel::Warning,
-                if error.is_empty() {
-                    "Remote Control didn't start.".to_owned()
-                } else {
-                    format!("Remote Control didn't start: {error}")
+                match why {
+                    Some(why) => format!("Remote Control didn't start: {why}"),
+                    None => "Remote Control didn't start.".to_owned(),
                 },
             )
         };
@@ -57,16 +59,23 @@ impl ClaudeDriver {
     }
 
     /// `system/bridge_state`: a bridge that fails is a warning; the states
-    /// of one that works are not news.
+    /// of one that works are not news. A failure while our request waits is
+    /// left to Claude's reply, which follows it and says the same.
     pub(super) fn bridge_state(&mut self, frame: &Value, out: &mut Vec<Effect>) {
-        if str_at(frame, "state") != "failed" {
+        let asking = self
+            .controls
+            .values()
+            .any(|request| request["subtype"] == "remote_control");
+        if str_at(frame, "state") != "failed" || asking {
             return;
         }
-        let detail = str_at(frame, "detail");
-        let text = if detail.is_empty() {
-            "Remote Control stopped.".to_owned()
-        } else {
-            format!("Remote Control stopped: {detail}")
+        let why = remote_control_why(
+            str_at(frame, "detail"),
+            str_at(frame, "failure_kind") == "auth",
+        );
+        let text = match why {
+            Some(why) => format!("Remote Control stopped: {why}"),
+            None => "Remote Control stopped.".to_owned(),
         };
         let uuid = str_at(frame, "uuid");
         let id = if uuid.is_empty() {
@@ -76,6 +85,16 @@ impl ClaudeDriver {
         };
         out.push(remote_notice(id, NoticeLevel::Warning, text));
     }
+}
+
+/// Why, in words. For a lost sign-in Claude says only "/login"
+/// (`remote_control_auth`, failure kind `auth`: "sign in again").
+fn remote_control_why(text: &str, sign_in: bool) -> Option<String> {
+    if sign_in {
+        return Some("sign in to Claude Code again (/login).".to_owned());
+    }
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn remote_notice(id: String, level: NoticeLevel, text: String) -> Effect {

@@ -2191,3 +2191,48 @@ fn given_remote_control_refused_or_dropped_should_warn_in_the_chat() {
     );
     assert!(notices(&fine).is_empty());
 }
+
+#[test]
+fn given_remote_control_refused_for_the_sign_in_should_warn_once_and_say_how_to_fix_it() {
+    // given: the order Claude used live, with a token login only: the
+    // bridge fails, then the request is refused
+    let (mut driver, started) = remote_control_driver(None);
+    let id = writes(&started)
+        .iter()
+        .find(|w| w["request"]["subtype"] == "remote_control")
+        .unwrap()["request_id"]
+        .clone();
+    let failed = effect_events(driver.handle(&json!({
+        "type": "system", "subtype": "bridge_state", "state": "failed", "detail": "/login",
+        "failure_kind": "auth", "declines_repeated_stop_or_mode": true,
+        "uuid": "b744f8bf-b134-414e-9555-826f44964b13", "session_id": "s-1"
+    })));
+    let refused = effect_events(driver.handle(&json!({
+        "type": "control_response",
+        "response": {"subtype": "error", "request_id": id, "error": "/login",
+            "error_code": "remote_control_auth"}
+    })));
+
+    // then: one warning, in words
+    assert!(notices(&failed).is_empty(), "the reply says it");
+    assert_eq!(
+        notices(&refused),
+        [(
+            NoticeLevel::Warning,
+            "Remote Control didn't start: sign in to Claude Code again (/login).".to_owned()
+        )]
+    );
+
+    // and: a bridge that loses the sign-in later says the same
+    let later = effect_events(driver.handle(&json!({
+        "type": "system", "subtype": "bridge_state", "state": "failed", "detail": "/login",
+        "failure_kind": "auth", "uuid": "u-later", "session_id": "s-1"
+    })));
+    assert_eq!(
+        notices(&later),
+        [(
+            NoticeLevel::Warning,
+            "Remote Control stopped: sign in to Claude Code again (/login).".to_owned()
+        )]
+    );
+}
