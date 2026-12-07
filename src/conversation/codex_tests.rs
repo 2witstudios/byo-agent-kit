@@ -15,6 +15,7 @@ const SESSIONS: &str = include_str!("../../tests/fixtures/conversation/live/code
 const IMAGE: &str = include_str!("../../tests/fixtures/conversation/live/codex-image.ndjson");
 const SETTINGS: &str = include_str!("../../tests/fixtures/conversation/live/codex-settings.ndjson");
 const SUMMARY: &str = include_str!("../../tests/fixtures/conversation/live/codex-summary.ndjson");
+const PLAN_CAPTURE: &str = include_str!("../../tests/fixtures/conversation/live/codex-plan.ndjson");
 const REVIEW: &str = include_str!("../../tests/fixtures/conversation/live/codex-review.ndjson");
 
 /// The frames Codex sent in a capture, for one method.
@@ -205,7 +206,24 @@ impl Replay {
     }
 
     fn play(&mut self, recording: &str) {
-        for (index, line) in frames(recording).enumerate() {
+        self.play_lines(recording, usize::MAX);
+        assert!(
+            self.writes.is_empty(),
+            "unmatched writes: {:?}",
+            self.writes
+        );
+        // The tools capture ends with the child complete and its parent still running.
+        assert_eq!(self.driver.busy(), recording == TOOLS);
+    }
+
+    /// Play the first `count` lines of a capture, with no checks at the end.
+    fn play_lines(&mut self, recording: &str, count: usize) {
+        self.play_lines_from(recording, 0, count);
+    }
+
+    /// Play lines `from + 1` to `to` (1-based) of a capture.
+    fn play_lines_from(&mut self, recording: &str, from: usize, to: usize) {
+        for (index, line) in frames(recording).enumerate().take(to).skip(from) {
             let number = index + 1;
             let mut frame = line["frame"].clone();
             match line["call"].as_str() {
@@ -315,13 +333,6 @@ impl Replay {
                 Some(call) => panic!("unexpected call {call} at line {number}"),
             }
         }
-        assert!(
-            self.writes.is_empty(),
-            "unmatched writes: {:?}",
-            self.writes
-        );
-        // The tools capture ends with the child complete and its parent still running.
-        assert_eq!(self.driver.busy(), recording == TOOLS);
     }
 }
 
@@ -358,7 +369,8 @@ fn given_recorded_startup_should_read_metadata_and_fold_usage_without_cost_or_em
             .iter()
             .map(|mode| mode.id.as_str())
             .collect::<Vec<_>>(),
-        ["ask", "accept_edits", "auto"]
+        // Plan is a collaboration mode any chat can switch to.
+        ["ask", "accept_edits", "auto", "plan"]
     );
     let models = &session.models;
     for entry in frames(STARTUP).nth(14).unwrap()["frame"]["result"]["data"]
@@ -903,8 +915,9 @@ fn given_codex_updates_should_report_names_notices_search_plans_and_model_capabi
     );
     assert!(snapshot.items.iter().any(|i| matches!(&i.body,
         ItemBody::WebSearch { query, results } if query == "protocol" && results[0].url == "https://example.com/")));
+    // A `plan` item is a `<proposed_plan>` block: a plan proposal.
     assert!(snapshot.items.iter().any(|i| matches!(&i.body,
-        ItemBody::AssistantMessage { text } if text == "Read the source.")));
+        ItemBody::PlanProposal { text } if text == "Read the source.")));
     for (expected, severity) in [
         ("Using fallback model", NoticeLevel::Warning),
         ("Retrying in 1 second", NoticeLevel::Warning),
@@ -1839,6 +1852,21 @@ fn given_a_reverted_thread_listed_twice_should_list_it_once_with_its_latest_stat
         .map(|session| &session.id[session.id.len() - 6..])
         .collect();
     assert_eq!(ids, ["9ee52b", "85e22e", "b41f4b"]);
+    // Codex reports seconds; the session carries milliseconds.
+    let first = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|thread| thread["id"] == sessions[0].id.as_str())
+        .unwrap();
+    assert_eq!(
+        sessions[0].updated_at_ms,
+        Some(first["updatedAt"].as_i64().unwrap() * 1000)
+    );
+    assert_eq!(
+        sessions[0].created_at_ms,
+        Some(first["createdAt"].as_i64().unwrap() * 1000)
+    );
 }
 
 #[test]
@@ -2384,4 +2412,554 @@ fn given_an_unknown_setting_or_value_should_refuse_it() {
             .set_setting("output_style", "default")
             .is_err()
     );
+}
+
+/// The recorded `plan` item (a `<proposed_plan>` block) of the second session.
+fn recorded_plan_item() -> Value {
+    incoming(PLAN_CAPTURE, "item/completed")
+        .filter(|frame| frame["params"]["item"]["type"] == "plan")
+        .last()
+        .unwrap()
+}
+
+fn finish_turn(replay: &mut Replay, native: &str) {
+    let thread = replay.snapshot().thread.native_session_id;
+    replay.feed(json!({"method": "turn/completed", "params": {
+        "threadId": thread, "turn": {"id": native, "status": "completed"}
+    }}));
+}
+
+#[test]
+fn given_any_chat_should_offer_plan_and_cycle_between_its_mode_and_plan() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let session = replay.snapshot().session;
+    let modes: Vec<&str> = session.modes.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(modes, ["ask", "accept_edits", "auto", "plan"]);
+    let current = session.current_mode.clone().unwrap();
+    // Shift+Tab in Codex toggles Default and Plan.
+    assert_eq!(session.mode_cycle, [current.clone(), "plan".to_owned()]);
+
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_mode.as_deref(),
+        Some("plan")
+    );
+    assert_eq!(
+        replay.snapshot().session.mode_cycle,
+        [current, "plan".to_owned()]
+    );
+    replay.text("Plan a test for add()");
+    let turn = replay.writes.pop_front().unwrap();
+    let recorded = recorded_turn(PLAN_CAPTURE, "set mode plan; send: plan a test for add()");
+    assert_eq!(
+        turn["params"]["collaborationMode"]["mode"],
+        recorded["collaborationMode"]["mode"]
+    );
+}
+
+#[test]
+fn given_a_running_turn_should_refuse_to_enter_or_leave_plan() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    replay.text("hi");
+    let turn = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-1"}}}));
+    assert!(replay.driver.set_mode("plan").is_err());
+    // Other mode changes still wait for the next turn.
+    assert!(replay.driver.set_mode("ask").is_ok());
+    finish_turn(&mut replay, "native-1");
+    assert!(replay.driver.set_mode("plan").is_ok());
+}
+
+#[test]
+fn given_a_proposed_plan_should_show_a_plan_proposal_and_implement_it_on_approval() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    assert!(replay.driver.capabilities().implement_plan);
+    let work_mode = replay.snapshot().session.current_mode.clone().unwrap();
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    replay.text("Plan a test for add()");
+    let turn = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-1"}}}));
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let mut plan = recorded_plan_item();
+    plan["params"]["threadId"] = json!(thread);
+    plan["params"]["turnId"] = json!("native-1");
+    replay.feed(plan.clone());
+    let proposal = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .find(|item| matches!(item.body, ItemBody::PlanProposal { .. }))
+        .expect("a plan proposal");
+    assert_eq!(
+        proposal.body,
+        ItemBody::PlanProposal {
+            text: plan["params"]["item"]["text"].as_str().unwrap().to_owned()
+        }
+    );
+    let implement = ConversationAction::ImplementPlan {
+        item_id: proposal.id.clone(),
+    };
+    // Not while the plan turn still runs.
+    assert!(replay.driver.action(ActionToken(1), &implement).is_err());
+    finish_turn(&mut replay, "native-1");
+    assert!(
+        replay
+            .driver
+            .action(
+                ActionToken(2),
+                &ConversationAction::ImplementPlan {
+                    item_id: "not-a-plan".into()
+                }
+            )
+            .is_err()
+    );
+
+    let effects = replay.driver.action(ActionToken(3), &implement).unwrap();
+    assert_eq!(
+        action_results(&effects),
+        [Ok(ActionReply::Result(ActionResult::Ok))]
+    );
+    replay.apply(effects);
+    let start = replay.writes.pop_front().unwrap();
+    let recorded = recorded_turn(
+        PLAN_CAPTURE,
+        "implement plan: collaborationMode default + 'Implement the plan.' (what the TUI's 'Yes, implement this plan' sends)",
+    );
+    assert_eq!(start["method"], "turn/start");
+    assert_eq!(start["params"]["input"], recorded["input"]);
+    assert_eq!(
+        start["params"]["collaborationMode"]["mode"],
+        recorded["collaborationMode"]["mode"]
+    );
+    // Back in the mode the chat worked in before planning.
+    assert_eq!(replay.snapshot().session.current_mode, Some(work_mode));
+    let shown = replay.snapshot().items;
+    assert!(shown.iter().any(|item| matches!(
+        &item.body, ItemBody::UserMessage { text, .. } if text == "Implement the plan."
+    )));
+}
+
+#[test]
+fn given_turn_diff_updates_should_keep_one_turn_diff_item_with_each_file() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    replay.text("Implement the plan.");
+    let turn = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-1"}}}));
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let updates: Vec<Value> = incoming(PLAN_CAPTURE, "turn/diff/updated").collect();
+    assert_eq!(updates.len(), 2);
+    for mut update in updates {
+        update["params"]["threadId"] = json!(thread);
+        update["params"]["turnId"] = json!("native-1");
+        replay.feed(update);
+    }
+    let diffs: Vec<Item> = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .filter(|item| matches!(item.body, ItemBody::TurnDiff { .. }))
+        .collect();
+    assert_eq!(diffs.len(), 1, "each update replaces the turn's diff");
+    let our_turn = diffs[0].turn_id.clone().unwrap();
+    assert_eq!(diffs[0].id, format!("turn-diff:{our_turn}"));
+    let ItemBody::TurnDiff { changes } = &diffs[0].body else {
+        unreachable!()
+    };
+    let files: Vec<(&str, FileChangeKind)> =
+        changes.iter().map(|c| (c.path.as_str(), c.kind)).collect();
+    assert_eq!(
+        files,
+        [
+            ("src/app.py", FileChangeKind::Modify),
+            ("tests/test_app.py", FileChangeKind::Add)
+        ]
+    );
+    let modified = &changes[0];
+    assert_eq!(
+        (
+            modified.hunks[0].old_start,
+            modified.hunks[0].old_lines,
+            modified.hunks[0].new_start,
+            modified.hunks[0].new_lines
+        ),
+        (1, 4, 1, 5)
+    );
+    assert!(
+        modified
+            .diff
+            .contains("+    \"\"\"Return the sum of a and b.\"\"\"")
+    );
+    // The next file's headers stay out of this file's hunk.
+    assert!(
+        modified.hunks[0]
+            .lines
+            .iter()
+            .all(|l| !l.starts_with("---") && !l.starts_with("+++"))
+    );
+    assert_eq!(changes[1].hunks[0].lines[0], "+from src.app import add");
+}
+
+#[test]
+fn given_the_recorded_patch_turn_should_show_its_diff_once_and_keep_a_late_update_on_that_turn() {
+    let mut replay = Replay::new(PermissionMode::Ask, None);
+    replay.play(PATCH);
+    let diffs = |replay: &Replay| -> Vec<Item> {
+        replay
+            .snapshot()
+            .items
+            .into_iter()
+            .filter(|item| matches!(item.body, ItemBody::TurnDiff { .. }))
+            .collect()
+    };
+    let shown = diffs(&replay);
+    assert_eq!(shown.len(), 1);
+    let ItemBody::TurnDiff { changes } = &shown[0].body else {
+        unreachable!()
+    };
+    assert_eq!(changes[0].path, "note.txt");
+    assert_eq!(changes[0].kind, FileChangeKind::Add);
+    assert_eq!(changes[0].diff, "+hello\n");
+
+    // The same update again after that turn ended still lands on it.
+    let late = incoming(PATCH, "turn/diff/updated").last().unwrap();
+    replay.feed(late);
+    let again = diffs(&replay);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].turn_id, shown[0].turn_id);
+}
+
+fn line_of(recording: &str, matches: impl Fn(&Value) -> bool) -> usize {
+    frames(recording).position(|line| matches(&line)).unwrap() + 1
+}
+
+#[test]
+fn given_both_codex_windows_should_show_each_and_warn_from_eighty_percent() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    let first = line_of(STATUS, |l| {
+        l["frame"]["method"] == "account/rateLimits/updated"
+    });
+    replay.play_lines(STATUS, first);
+    let session = replay.snapshot().session;
+    let recorded = &incoming(STATUS, "account/rateLimits/updated")
+        .next()
+        .unwrap()["params"]["rateLimits"];
+    let window = |id: &str, label: &str, status, used: f64, minutes: u64, key: &str| {
+        let mut window = RateLimitWindow::new(id, label, Some(status), Some(used));
+        window.window_minutes = Some(minutes);
+        window.resets_at_ms = recorded[key]["resetsAt"].as_i64().map(|s| s * 1000);
+        window
+    };
+    assert_eq!(
+        session.rate_limits,
+        [
+            window(
+                "primary",
+                "5-hour limit",
+                RateLimitStatus::Warning,
+                0.93,
+                300,
+                "primary"
+            ),
+            window(
+                "secondary",
+                "Weekly limit",
+                RateLimitStatus::Ok,
+                0.41,
+                10080,
+                "secondary"
+            ),
+        ]
+    );
+    // The single rate limit older clients read mirrors the fullest window.
+    assert_eq!(session.rate_limit.unwrap().status, RateLimitStatus::Warning);
+
+    // 80% is the line: a window at 85% warns, as Claude's do.
+    let mut eighty_five = incoming(STATUS, "account/rateLimits/updated")
+        .next()
+        .unwrap();
+    eighty_five["params"]["rateLimits"]["secondary"]["usedPercent"] = json!(85);
+    replay.feed(eighty_five);
+    assert_eq!(
+        replay.snapshot().session.rate_limits[1].status,
+        RateLimitStatus::Warning
+    );
+
+    // The 429 fills the five-hour window and marks it limited.
+    let limited = line_of(STATUS, |l| {
+        l["frame"]["params"]["rateLimits"]["rateLimitReachedType"] == "rate_limit_reached"
+    });
+    let mut rest = Replay::new(PermissionMode::AgentDefault, None);
+    rest.play_lines(STATUS, limited);
+    let windows = rest.snapshot().session.rate_limits;
+    assert_eq!(windows[0].status, RateLimitStatus::Limited);
+    assert_eq!(windows[0].utilization, Some(1.0));
+    assert_eq!(windows[1].status, RateLimitStatus::Ok);
+    assert_eq!(
+        rest.snapshot().session.rate_limit.unwrap().status,
+        RateLimitStatus::Limited
+    );
+}
+
+#[test]
+fn given_a_reconnect_should_show_a_retrying_activity_until_output_resumes() {
+    let retry = line_of(STATUS, |l| l["frame"]["params"]["willRetry"] == true);
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play_lines(STATUS, retry);
+    let activity = replay.snapshot().session.activity.expect("retrying");
+    assert_eq!(activity.kind, ActivityKind::Retrying);
+    assert_eq!(
+        (activity.attempt, activity.max_attempts),
+        (Some(1), Some(2))
+    );
+    assert!(
+        activity.message.contains("Reconnecting"),
+        "{}",
+        activity.message
+    );
+    let emitted = frames(STATUS).nth(retry - 1).unwrap()["frame"]["emittedAtMs"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(activity.since_ms, emitted);
+
+    // The next item from Codex means the retry worked.
+    let resumed = retry
+        + frames(STATUS)
+            .skip(retry)
+            .position(|l| l["frame"]["method"] == "item/started")
+            .unwrap()
+        + 1;
+    replay.play_lines_from(STATUS, retry, resumed);
+    assert_eq!(replay.snapshot().session.activity, None);
+}
+
+#[test]
+fn given_a_compaction_should_show_a_compacting_activity_while_it_runs() {
+    let started = line_of(STATUS, |l| {
+        l["frame"]["method"] == "item/started"
+            && l["frame"]["params"]["item"]["type"] == "contextCompaction"
+    });
+    let completed = line_of(STATUS, |l| {
+        l["frame"]["method"] == "item/completed"
+            && l["frame"]["params"]["item"]["type"] == "contextCompaction"
+    });
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play_lines(STATUS, started);
+    let activity = replay.snapshot().session.activity.expect("compacting");
+    assert_eq!(activity.kind, ActivityKind::Compacting);
+    replay.play_lines_from(STATUS, started, completed);
+    assert_eq!(replay.snapshot().session.activity, None);
+}
+
+#[test]
+fn given_review_actions_should_start_codexs_recorded_review_targets() {
+    let recorded: Vec<Value> = frames(REVIEW)
+        .filter(|line| line["dir"] == "out" && line["frame"]["method"] == "review/start")
+        .map(|line| line["frame"]["params"]["target"].clone())
+        .collect();
+    let sha = recorded[1]["sha"].as_str().unwrap().to_owned();
+    let title = recorded[1]["title"].as_str().map(str::to_owned);
+    for (target, expected) in [
+        (
+            ReviewTarget::Uncommitted,
+            json!({"type": "uncommittedChanges"}),
+        ),
+        (
+            ReviewTarget::BaseBranch {
+                branch: "main".into(),
+            },
+            recorded[0].clone(),
+        ),
+        (
+            ReviewTarget::Commit {
+                sha: sha.clone(),
+                title,
+            },
+            recorded[1].clone(),
+        ),
+        (
+            // Instructions that read like a preset stay instructions.
+            ReviewTarget::Custom {
+                instructions: "base the error handling".into(),
+            },
+            json!({"type": "custom", "instructions": "base the error handling"}),
+        ),
+    ] {
+        let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+        replay.play(STARTUP);
+        assert!(replay.driver.capabilities().review_targets);
+        let effects = replay
+            .driver
+            .action(ActionToken(1), &ConversationAction::Review { target })
+            .unwrap();
+        assert_eq!(
+            action_results(&effects),
+            [Ok(ActionReply::Result(ActionResult::Ok))]
+        );
+        replay.apply(effects);
+        let start = replay.writes.pop_front().unwrap();
+        assert_eq!(start["method"], "review/start");
+        assert_eq!(start["params"]["target"], expected);
+        assert_eq!(start["params"]["delivery"], "inline");
+        // The request shows as the person's message.
+        assert!(replay.snapshot().items.iter().any(|item| matches!(
+            &item.body, ItemBody::UserMessage { text, .. } if text.starts_with("Review")
+        )));
+    }
+}
+
+#[test]
+fn given_a_rename_should_set_codexs_thread_name_and_show_it_as_the_title() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    assert!(replay.driver.capabilities().rename);
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(4),
+            &ConversationAction::Rename {
+                title: "Scratch session".into(),
+            },
+        )
+        .unwrap();
+    assert!(
+        action_results(&effects).is_empty(),
+        "answered when Codex replies"
+    );
+    replay.apply(effects);
+    let recorded: Vec<Value> = frames(SESSIONS).collect();
+    let at = recorded
+        .iter()
+        .position(|line| line["frame"]["method"] == "thread/name/set")
+        .unwrap();
+    replay.assert_write(recorded[at]["frame"].clone());
+    let mut answered = Vec::new();
+    for line in &recorded[at + 1..] {
+        if line["call"].is_string() {
+            break;
+        }
+        let mut frame = line["frame"].clone();
+        if frame["method"].is_null()
+            && let Some(actual) = id_key(&frame["id"]).and_then(|id| replay.ids.get(&id))
+        {
+            frame["id"] = actual.clone();
+        }
+        let effects = replay.driver.handle(&frame);
+        answered.extend(action_results(&effects));
+        replay.apply(effects);
+    }
+    assert_eq!(answered, [Ok(ActionReply::Result(ActionResult::Ok))]);
+    assert_eq!(
+        replay.snapshot().session.title.as_deref(),
+        Some("Scratch session")
+    );
+    assert!(
+        replay
+            .driver
+            .action(
+                ActionToken(5),
+                &ConversationAction::Rename { title: "  ".into() }
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn given_a_fork_should_spawn_a_chat_that_opens_codexs_copy_cut_after_that_turn() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    assert!(replay.driver.capabilities().fork);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let whole = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Fork { at_item_id: None },
+        )
+        .unwrap();
+    assert_eq!(
+        action_results(&whole),
+        [Ok(ActionReply::Spawn(SessionOrigin::Fork {
+            session_id: thread.clone(),
+            native_at: None
+        }))]
+    );
+    // From the first reply: the copy keeps turn 1.
+    let reply = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .find(|item| matches!(item.body, ItemBody::AssistantMessage { .. }))
+        .unwrap();
+    let recorded: Vec<Value> = frames(SESSIONS).collect();
+    let fork_at = recorded
+        .iter()
+        .position(|line| line["frame"]["params"]["lastTurnId"].is_string())
+        .unwrap();
+    let request = recorded[fork_at]["frame"].clone();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(2),
+            &ConversationAction::Fork {
+                at_item_id: Some(reply.id),
+            },
+        )
+        .unwrap();
+    let origin = match action_results(&effects).pop() {
+        Some(Ok(ActionReply::Spawn(origin))) => origin,
+        other => panic!("a spawn: {other:?}"),
+    };
+    assert_eq!(
+        origin,
+        SessionOrigin::Fork {
+            session_id: thread.clone(),
+            native_at: request["params"]["lastTurnId"].as_str().map(str::to_owned),
+        }
+    );
+
+    // The new chat's driver opens Codex's copy as the capture did.
+    let mut copy = CodexDriver::new(OpenOptions {
+        cwd: "/work".into(),
+        resume: Some(thread.clone()),
+        fork: Some(origin),
+        ..Default::default()
+    });
+    let init = copy
+        .start()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) if frame["method"] == "initialize" => Some(frame),
+            _ => None,
+        })
+        .unwrap();
+    let writes: Vec<Value> = copy
+        .handle(&json!({"id": init["id"], "result": {}}))
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Write(frame) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    let fork = writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/fork")
+        .expect("thread/fork");
+    assert_eq!(fork["params"], request["params"]);
+    let mut result = recorded[fork_at + 1]["frame"].clone();
+    result["id"] = fork["id"].clone();
+    let effects = copy.handle(&result);
+    let copied = result["result"]["thread"]["id"].as_str().unwrap();
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::Event(event) if matches!(event.as_ref(),
+            Event::Thread { thread } if thread.native_session_id.as_deref() == Some(copied)))));
+    // Its history is read like a resumed chat's.
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::Write(frame) if frame["method"] == "thread/turns/list"
+            && frame["params"]["threadId"] == copied)));
 }

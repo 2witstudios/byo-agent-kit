@@ -50,8 +50,9 @@ use super::{
     Usage, UserMessage, WebResult,
 };
 use super::{
-    ActionReply, ActionResult, ActionToken, ConversationAction, RewindOption, SessionSetting,
-    SettingApplies, SettingChoice, SettingKind,
+    ActionReply, ActionResult, ActionToken, Activity, ActivityKind, ConversationAction,
+    RateLimitWindow, ReviewTarget, RewindOption, SessionOrigin, SessionSetting, SettingApplies,
+    SettingChoice, SettingKind,
 };
 
 /// What the driver asks Codex about the session once its thread is open,
@@ -64,8 +65,6 @@ const SESSION_READS: [&str; 5] = [
     "mcpServerStatus/list",
 ];
 
-/// The share of a usage limit past which it is shown as close.
-const RATE_LIMIT_WARNING_PERCENT: f64 = 90.0;
 const MAX_NATIVE_HISTORY_TURNS: usize = 1000;
 // Leave one transcript slot for the notice when older history is omitted.
 const MAX_NATIVE_HISTORY_ITEMS: usize = super::MAX_TRANSCRIPT_ITEMS - 1;
@@ -96,6 +95,10 @@ enum Call {
     },
     Compact,
     Read(Read),
+    /// `thread/name/set` for a rename action.
+    Rename {
+        token: ActionToken,
+    },
     /// `thread/revert` for a rewind: the items it removes once Codex agrees.
     Revert {
         token: ActionToken,
@@ -209,7 +212,8 @@ enum Work {
         paths: Vec<String>,
     },
     Review {
-        instructions: Option<String>,
+        /// The `review/start` target.
+        target: Value,
         message: UserMessage,
     },
     Compact(UserMessage),
@@ -272,6 +276,14 @@ pub struct CodexDriver {
     limits_reported: bool,
     /// What a rewind can go back to and what it removes.
     ledger: Ledger,
+    /// What Codex is doing besides its work (retrying, compacting), if shown.
+    activity: Option<ActivityKind>,
+    /// When Codex sent the frame being handled (`emittedAtMs`).
+    frame_at_ms: Option<i64>,
+    /// The mode the chat works in outside Plan: where Plan returns to.
+    work_mode: Option<Mode>,
+    /// Plan proposals shown, which `implement_plan` can approve.
+    proposals: HashSet<String>,
     /// The thread's service tier and reasoning summary, as Codex last said.
     service_tier: Option<String>,
     summary: Option<String>,
@@ -348,6 +360,10 @@ impl CodexDriver {
             limits: Limits::default(),
             limits_reported: false,
             ledger: Ledger::default(),
+            work_mode: None,
+            activity: None,
+            frame_at_ms: None,
+            proposals: HashSet::new(),
             service_tier: None,
             summary: None,
             next_id: 0,
@@ -416,9 +432,21 @@ impl CodexDriver {
             .in_flight_settings()
             .and_then(|settings| settings.mode)
             .or(self.current_mode);
+        // Codex's TUI switches to and from Plan only between turns.
+        if (mode == Mode::Plan) != (self.selected_mode() == Some(Mode::Plan))
+            && self.turns.current().is_some()
+        {
+            return Err(DriverError::InvalidDecision(
+                "Wait for Codex to finish before switching Plan mode.".into(),
+            ));
+        }
         self.held.mode = (next_mode != Some(mode)).then_some(mode);
+        if mode != Mode::Plan {
+            self.work_mode = Some(mode);
+        }
         Ok(vec![self.session(SessionInfoUpdate {
             current_mode: Some(mode.id().to_owned()),
+            mode_cycle: Some(self.mode_cycle()),
             ..Default::default()
         })])
     }
@@ -677,7 +705,7 @@ impl CodexDriver {
             }
             Some("review") if msg.attachments.is_empty() && msg.mentions.is_empty() => {
                 Work::Review {
-                    instructions: (!rest.is_empty()).then(|| rest.to_owned()),
+                    target: review_target((!rest.is_empty()).then_some(rest)),
                     message: msg.clone(),
                 }
             }
@@ -850,6 +878,153 @@ impl CodexDriver {
             .or(self.current_model.as_deref())
     }
 
+    /// The mode the chat works in outside Plan: the one chosen last, else
+    /// Codex's own default approval (`on-request`).
+    fn work_mode(&self) -> Mode {
+        match self.selected_mode() {
+            Some(mode) if mode != Mode::Plan => mode,
+            _ => self
+                .work_mode
+                .or(self.current_mode.filter(|mode| *mode != Mode::Plan))
+                .unwrap_or(Mode::AcceptEdits),
+        }
+    }
+
+    /// Shift+Tab in Codex toggles Default and Plan.
+    fn mode_cycle(&self) -> Vec<String> {
+        vec![self.work_mode().id().to_owned(), Mode::Plan.id().to_owned()]
+    }
+
+    /// Start a review of `target` (`review/start`), shown as the person's
+    /// request. Answered once it is queued; the review is the next turn.
+    fn review(
+        &mut self,
+        token: ActionToken,
+        target: &ReviewTarget,
+    ) -> Result<Vec<Effect>, DriverError> {
+        let (native, text) = match target {
+            ReviewTarget::Uncommitted => (
+                json!({"type": "uncommittedChanges"}),
+                "Review the uncommitted changes".to_owned(),
+            ),
+            ReviewTarget::BaseBranch { branch } => (
+                json!({"type": "baseBranch", "branch": branch}),
+                format!("Review the changes against {branch}"),
+            ),
+            ReviewTarget::Commit { sha, title } => {
+                let mut native = json!({"type": "commit", "sha": sha});
+                if let Some(title) = title {
+                    native["title"] = title.clone().into();
+                }
+                (native, format!("Review commit {sha}"))
+            }
+            ReviewTarget::Custom { instructions } => (
+                json!({"type": "custom", "instructions": instructions}),
+                format!("Review: {instructions}"),
+            ),
+        };
+        self.own_sends += 1;
+        let n = self.own_sends;
+        let ids = SendIds {
+            message_id: scoped(&self.options.id_scope, &format!("user-{n}")),
+            turn_id: scoped(&self.options.id_scope, &format!("turn-{n}")),
+        };
+        self.waiting.push_back(Waiting {
+            ids,
+            work: Work::Review {
+                target: native,
+                message: UserMessage {
+                    text,
+                    ..Default::default()
+                },
+            },
+            tracked: false,
+        });
+        let mut out = Vec::new();
+        self.pump(&mut out);
+        self.track(&mut out);
+        out.push(Effect::ActionResult {
+            token,
+            result: Ok(ActionReply::Result(ActionResult::Ok)),
+        });
+        Ok(out)
+    }
+
+    /// Name the thread (`thread/name/set`); Codex's `thread/name/updated`
+    /// then shows it as the title.
+    fn rename(&mut self, token: ActionToken, title: &str) -> Result<Vec<Effect>, DriverError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(DriverError::InvalidDecision(
+                "A session needs a name.".into(),
+            ));
+        }
+        let thread_id = self
+            .thread_id
+            .clone()
+            .ok_or_else(|| DriverError::InvalidDecision("Codex has no thread yet.".into()))?;
+        Ok(vec![self.call(
+            Call::Rename { token },
+            "thread/name/set",
+            json!({"threadId": thread_id, "name": title}),
+        )])
+    }
+
+    /// Copy this thread into a new chat: whole, or kept through the turn of
+    /// `at_item_id` (`thread/fork` `lastTurnId`, opened by the new chat).
+    fn fork(
+        &mut self,
+        token: ActionToken,
+        at_item_id: Option<&str>,
+    ) -> Result<Vec<Effect>, DriverError> {
+        let session_id = self
+            .thread_id
+            .clone()
+            .ok_or_else(|| DriverError::InvalidDecision("Codex has no thread yet.".into()))?;
+        let native_at = match at_item_id {
+            None => None,
+            Some(item_id) => Some(self.ledger.native_turn_of_item(item_id).ok_or_else(|| {
+                DriverError::InvalidDecision("Codex cannot fork from this item.".into())
+            })?),
+        };
+        Ok(vec![Effect::ActionResult {
+            token,
+            result: Ok(ActionReply::Spawn(SessionOrigin::Fork {
+                session_id,
+                native_at,
+            })),
+        }])
+    }
+
+    /// Approve a plan proposal: back to the working mode, and the message
+    /// Codex's TUI sends for "Yes, implement this plan".
+    fn implement_plan(
+        &mut self,
+        token: ActionToken,
+        item_id: &str,
+    ) -> Result<Vec<Effect>, DriverError> {
+        if !self.proposals.contains(item_id) {
+            return Err(DriverError::InvalidDecision(
+                "There is no such plan to implement.".into(),
+            ));
+        }
+        if self.busy() {
+            return Err(DriverError::InvalidDecision(
+                "Wait for Codex to finish before implementing the plan.".into(),
+            ));
+        }
+        let mut out = self.set_mode(self.work_mode().id())?;
+        out.extend(self.send_message(&UserMessage {
+            text: IMPLEMENT_PLAN.into(),
+            ..Default::default()
+        })?);
+        out.push(Effect::ActionResult {
+            token,
+            result: Ok(ActionReply::Result(ActionResult::Ok)),
+        });
+        Ok(out)
+    }
+
     /// Stage a sandbox, service tier or reasoning summary for the next turn.
     fn change_setting(&mut self, id: &str, value: &str) -> Result<Vec<Effect>, DriverError> {
         let offered = self
@@ -914,6 +1089,9 @@ impl CodexDriver {
                 && let Event::Item { item } = event.as_ref()
             {
                 self.ledger.note(item);
+                if matches!(item.body, ItemBody::PlanProposal { .. }) {
+                    self.proposals.insert(item.id.clone());
+                }
             }
         }
         for item in self.ledger.offerable() {
@@ -1244,8 +1422,7 @@ impl CodexDriver {
                 }
                 out.push(self.call(Call::StartTurn(settings), "turn/start", params));
             }
-            Some(Work::Review { instructions, .. }) => {
-                let target = review_target(instructions.as_deref());
+            Some(Work::Review { target, .. }) => {
                 let params = json!({"threadId": thread_id, "target": target, "delivery": "inline"});
                 out.push(self.call(Call::StartTurn(Settings::default()), "review/start", params));
             }
@@ -1413,6 +1590,11 @@ impl CodexDriver {
                     self.open_failed("Codex returned no session id".into(), out);
                     return;
                 }
+                if self.options.fork.take().is_some() {
+                    // The copy is this chat's own thread now; show its history.
+                    self.options.resume = Some(id.clone());
+                    self.options.import_history = true;
+                }
                 self.opened(id, result, out);
             }
             Call::VerifyResumeScope => {
@@ -1457,6 +1639,13 @@ impl CodexDriver {
                                     .find(|label| !label.is_empty())
                                     .unwrap_or_default()
                                     .to_owned(),
+                                // Codex reports Unix seconds.
+                                updated_at_ms: thread["updatedAt"]
+                                    .as_i64()
+                                    .map(|at| at.saturating_mul(1000)),
+                                created_at_ms: thread["createdAt"]
+                                    .as_i64()
+                                    .map(|at| at.saturating_mul(1000)),
                             })
                         })
                         .collect())
@@ -1538,6 +1727,13 @@ impl CodexDriver {
                     out.push(Effect::ControlComplete { message_id, error });
                 }
                 self.pump(out);
+            }
+            Call::Rename { token } => {
+                let result = match error {
+                    Some(error) => Err(format!("Codex did not rename the session: {error}")),
+                    None => Ok(ActionReply::Result(ActionResult::Ok)),
+                };
+                out.push(Effect::ActionResult { token, result });
             }
             Call::Revert { token, from } => {
                 let result = match error {
@@ -1673,7 +1869,7 @@ impl CodexDriver {
             modes: Some(
                 Mode::ALL
                     .into_iter()
-                    .chain((self.options.permission == PermissionMode::Plan).then_some(Mode::Plan))
+                    .chain([Mode::Plan])
                     .map(|m| ModeOption {
                         id: m.id().to_owned(),
                         label: m.label().to_owned(),
@@ -1685,11 +1881,25 @@ impl CodexDriver {
             commands: Some(self.commands()),
             rewind_options: Some(rewind_options()),
             settings: Some(self.settings()),
+            mode_cycle: Some(self.mode_cycle()),
             ..Default::default()
         })
     }
 
     fn open_thread(&mut self) -> Effect {
+        // A chat made by a fork opens Codex's copy (codex-sessions:68).
+        if let Some(SessionOrigin::Fork {
+            session_id,
+            native_at,
+        }) = self.options.fork.clone()
+        {
+            let mut params = json!({"threadId": session_id});
+            if let Some(turn) = native_at {
+                params["lastTurnId"] = turn.into();
+            }
+            params["excludeTurns"] = true.into();
+            return self.call(Call::OpenThread, "thread/fork", params);
+        }
         let mut params = json!({"cwd": self.options.cwd});
         if let Some(note) = &self.options.workspace_instructions {
             params["developerInstructions"] = note.clone().into();
@@ -1930,6 +2140,9 @@ impl CodexDriver {
             && self.current_mode != Some(mode)
         {
             self.current_mode = Some(mode);
+            if mode != Mode::Plan {
+                self.work_mode = Some(mode);
+            }
             out.push(self.session(SessionInfoUpdate {
                 current_mode: self.selected_mode().map(|mode| mode.id().to_owned()),
                 ..Default::default()
@@ -2121,6 +2334,55 @@ impl CodexDriver {
     }
 
     /// Merge a usage-limit snapshot and report the limit when it changed.
+    /// Show or clear what Codex is doing between replies: a reconnect
+    /// (`error` with `willRetry`) until the next item, a compaction while
+    /// its `contextCompaction` item runs.
+    fn activity_from(&mut self, method: &str, params: &Value, out: &mut Vec<Effect>) {
+        let compaction = params["item"]["type"] == "contextCompaction";
+        let next = match method {
+            "error" if params["willRetry"] == true => {
+                let message = str_at(&params["error"], "message");
+                let (attempt, max_attempts) = retry_count(message);
+                Some(Activity {
+                    kind: ActivityKind::Retrying,
+                    message: if message.is_empty() {
+                        "Reconnecting to the model…".into()
+                    } else {
+                        message.to_owned()
+                    },
+                    attempt,
+                    max_attempts,
+                    next_retry_at_ms: None,
+                    since_ms: self.frame_at_ms.unwrap_or(0),
+                })
+            }
+            "item/started" if compaction => Some(Activity {
+                kind: ActivityKind::Compacting,
+                message: "Compacting the conversation…".into(),
+                attempt: None,
+                max_attempts: None,
+                next_retry_at_ms: None,
+                since_ms: self.frame_at_ms.unwrap_or(0),
+            }),
+            "item/completed" if compaction && self.activity == Some(ActivityKind::Compacting) => {
+                None
+            }
+            "item/started" | "item/agentMessage/delta"
+                if self.activity == Some(ActivityKind::Retrying) =>
+            {
+                None
+            }
+            "turn/completed" => {
+                // Every turn end clears it on the client too.
+                self.activity = None;
+                return;
+            }
+            _ => return,
+        };
+        self.activity = next.as_ref().map(|activity| activity.kind);
+        out.push(Effect::event(Event::Activity { activity: next }));
+    }
+
     fn merge_limits(&mut self, snapshot: &Value, out: &mut Vec<Effect>) {
         let before = self.limits.clone();
         if !self.limits.merge(snapshot) || (self.limits == before && self.limits_reported) {
@@ -2132,6 +2394,7 @@ impl CodexDriver {
         self.limits_reported = true;
         self.limit_reset_at_ms = limit.resets_at_ms;
         out.push(self.session(SessionInfoUpdate {
+            rate_limits: Some(self.limits.windows()),
             rate_limit: Some(limit),
             ..Default::default()
         }));
@@ -2284,6 +2547,9 @@ impl CodexDriver {
             Origin::Main => None,
             Origin::Child(item) => Some(item),
         };
+        if parent.is_none() {
+            self.activity_from(method, params, out);
+        }
         let scope = self.options.id_scope.clone();
         let scope = scope.as_str();
         let delta = |out: &mut Vec<Effect>| {
@@ -2328,6 +2594,21 @@ impl CodexDriver {
                     self.warnings += 1;
                     let id = scoped(scope, &format!("warning-{}", self.warnings));
                     out.push(self.notice(id, NoticeLevel::Warning, text, parent));
+                }
+            }
+            "turn/diff/updated" if parent.is_none() => {
+                // The turn's whole diff so far; it may arrive after the turn.
+                let native = str_at(params, "turnId");
+                if let Some(turn) = self.ledger.turn_of(native).or_else(|| self.turn()) {
+                    let item = Item::new(
+                        format!("turn-diff:{turn}"),
+                        Some(turn),
+                        ItemStatus::Completed,
+                        ItemBody::TurnDiff {
+                            changes: turn_diff(str_at(params, "diff")),
+                        },
+                    );
+                    out.push(Effect::event(Event::Item { item }));
                 }
             }
             "thread/settings/updated" if parent.is_none() => {
@@ -2888,6 +3169,10 @@ impl Driver for CodexDriver {
             cost: false,
             // thread/revert; Codex has no way back from it (no redo).
             rewind: true,
+            implement_plan: true,
+            review_targets: true,
+            rename: true,
+            fork: true,
             ..Default::default()
         }
     }
@@ -2941,6 +3226,7 @@ impl Driver for CodexDriver {
 
     fn handle(&mut self, frame: &Value) -> Vec<Effect> {
         let mut out = Vec::new();
+        self.frame_at_ms = frame["emittedAtMs"].as_i64();
         match (frame.get("method").and_then(Value::as_str), frame.get("id")) {
             (Some(method), Some(_)) => self.server_request(method, frame, &mut out),
             (Some(method), None) => self.notification(method, &frame["params"], &mut out),
@@ -3077,6 +3363,10 @@ impl Driver for CodexDriver {
             ConversationAction::Rewind { item_id, option_id } => {
                 self.rewind(token, item_id, option_id)
             }
+            ConversationAction::ImplementPlan { item_id } => self.implement_plan(token, item_id),
+            ConversationAction::Review { target } => self.review(token, target),
+            ConversationAction::Rename { title } => self.rename(token, title),
+            ConversationAction::Fork { at_item_id } => self.fork(token, at_item_id.as_deref()),
             _ => Err(DriverError::Unsupported("this action")),
         }
     }
@@ -3474,18 +3764,66 @@ impl Limits {
         if fullest.is_none() && !self.reached {
             return None;
         }
-        let used = fullest.map(|w| w.used_percent);
-        let status = match used {
-            _ if self.reached => RateLimitStatus::Limited,
-            Some(used) if used >= 100.0 => RateLimitStatus::Limited,
-            Some(used) if used >= RATE_LIMIT_WARNING_PERCENT => RateLimitStatus::Warning,
-            _ => RateLimitStatus::Ok,
-        };
+        let utilization = fullest.map(|w| (w.used_percent / 100.0).clamp(0.0, 1.0));
         Some(RateLimit {
-            status,
-            utilization: used.map(|u| (u / 100.0).clamp(0.0, 1.0)),
+            status: RateLimitStatus::derive(
+                self.reached.then_some(RateLimitStatus::Limited),
+                utilization,
+            ),
+            utilization,
             resets_at_ms: fullest.and_then(|w| w.resets_at_ms),
         })
+    }
+
+    /// Both windows, each with its own status. A reached limit marks the
+    /// fullest window limited.
+    fn windows(&self) -> Vec<RateLimitWindow> {
+        let fullest = [self.primary, self.secondary]
+            .into_iter()
+            .flatten()
+            .map(|w| w.used_percent)
+            .max_by(f64::total_cmp);
+        [("primary", self.primary), ("secondary", self.secondary)]
+            .into_iter()
+            .filter_map(|(id, window)| {
+                let window = window?;
+                let reported = (self.reached && Some(window.used_percent) == fullest)
+                    .then_some(RateLimitStatus::Limited);
+                let mut shown = RateLimitWindow::new(
+                    id,
+                    window_label(window.window_mins, id),
+                    reported,
+                    Some((window.used_percent / 100.0).clamp(0.0, 1.0)),
+                );
+                shown.resets_at_ms = window.resets_at_ms;
+                shown.window_minutes = window.window_mins.and_then(|m| u64::try_from(m).ok());
+                Some(shown)
+            })
+            .collect()
+    }
+}
+
+/// "5-hour limit", "Weekly limit", … from a window's length.
+fn window_label(minutes: Option<i64>, id: &str) -> String {
+    match minutes {
+        Some(10080) => "Weekly limit".into(),
+        Some(m) if m > 0 && m % 1440 == 0 => format!("{}-day limit", m / 1440),
+        Some(m) if m > 0 && m % 60 == 0 => format!("{}-hour limit", m / 60),
+        Some(m) if m > 0 => format!("{m}-minute limit"),
+        _ if id == "primary" => "Usage limit".into(),
+        _ => "Secondary usage limit".into(),
+    }
+}
+
+/// The attempt and the most attempts in Codex's "Reconnecting... 2/5".
+fn retry_count(message: &str) -> (Option<u32>, Option<u32>) {
+    let counts = message.split_whitespace().rev().find_map(|word| {
+        let (attempt, max) = word.split_once('/')?;
+        Some((attempt.parse().ok()?, max.parse().ok()?))
+    });
+    match counts {
+        Some((attempt, max)) => (Some(attempt), Some(max)),
+        None => (None, None),
     }
 }
 
@@ -3637,6 +3975,65 @@ fn whole_file(content: &str, mark: char) -> Vec<Hunk> {
     }]
 }
 
+/// Each file of a turn's git diff (`turn/diff/updated`), split at its
+/// `diff --git` header so one file's headers stay out of another's hunks.
+fn turn_diff(diff: &str) -> Vec<FileChange> {
+    let mut sections: Vec<Vec<&str>> = Vec::new();
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") || sections.is_empty() {
+            sections.push(Vec::new());
+        }
+        sections.last_mut().expect("pushed above").push(line);
+    }
+    sections
+        .into_iter()
+        .filter_map(|lines| {
+            let body_at = lines
+                .iter()
+                .position(|line| line.starts_with("@@ "))
+                .unwrap_or(lines.len());
+            let header = &lines[..body_at];
+            let path_after = |prefix: &str| {
+                header.iter().find_map(|line| {
+                    let path = line.strip_prefix(prefix)?;
+                    (path != "/dev/null").then(|| {
+                        path.strip_prefix("a/")
+                            .or_else(|| path.strip_prefix("b/"))
+                            .unwrap_or(path)
+                            .to_owned()
+                    })
+                })
+            };
+            let path = path_after("+++ ")
+                .or_else(|| path_after("--- "))
+                .or_else(|| {
+                    let names = header.first()?.strip_prefix("diff --git a/")?;
+                    Some(names.split_once(" b/")?.1.to_owned())
+                })?;
+            let kind = if header.iter().any(|l| l.starts_with("new file mode")) {
+                FileChangeKind::Add
+            } else if header.iter().any(|l| l.starts_with("deleted file mode")) {
+                FileChangeKind::Delete
+            } else {
+                FileChangeKind::Modify
+            };
+            let hunks = parse_hunks(&lines[body_at..].join("\n"));
+            let diff = hunks
+                .iter()
+                .flat_map(|h| h.lines.iter())
+                .map(|l| format!("{l}\n"))
+                .collect();
+            Some(FileChange {
+                path,
+                kind,
+                diff,
+                hunks,
+                diagnostics: Vec::new(),
+            })
+        })
+        .collect()
+}
+
 /// The hunks of a unified diff, from each `@@ -a,b +c,d @@` header.
 fn parse_hunks(diff: &str) -> Vec<Hunk> {
     let mut hunks: Vec<Hunk> = Vec::new();
@@ -3761,7 +4158,11 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
             return None;
         }
         // A plan Codex writes as prose is kept as its reply text.
-        "agentMessage" | "plan" => ItemBody::AssistantMessage {
+        "agentMessage" => ItemBody::AssistantMessage {
+            text: str_at(native, "text").to_owned(),
+        },
+        // A `<proposed_plan>` block from Plan mode, waiting to be approved.
+        "plan" => ItemBody::PlanProposal {
             text: str_at(native, "text").to_owned(),
         },
         "reasoning" => {
@@ -3900,6 +4301,9 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
     Some(item)
 }
 
+/// What Codex's TUI sends for "Yes, implement this plan" (codex-plan:58).
+const IMPLEMENT_PLAN: &str = "Implement the plan.";
+
 /// Codex's sentinel for the standard tier: no service tier on purpose.
 const SERVICE_TIER_DEFAULT: &str = "default";
 
@@ -3929,6 +4333,8 @@ fn rewind_options() -> Vec<RewindOption> {
 #[derive(Debug, Default)]
 struct Ledger {
     items: Vec<String>,
+    /// The driver's turn of each item shown.
+    item_turns: HashMap<String, String>,
     seen: HashSet<String>,
     /// Codex's turn ID for each of the driver's turns.
     native: HashMap<String, String>,
@@ -3940,6 +4346,9 @@ impl Ledger {
     fn note(&mut self, item: &Item) {
         if self.seen.insert(item.id.clone()) {
             self.items.push(item.id.clone());
+        }
+        if let Some(turn) = &item.turn_id {
+            self.item_turns.insert(item.id.clone(), turn.clone());
         }
         if let (ItemBody::UserMessage { .. }, Some(turn)) = (&item.body, &item.turn_id) {
             // A message steered into a running turn is not where it starts.
@@ -3987,6 +4396,19 @@ impl Ledger {
         }
     }
 
+    /// The Codex turn an item belongs to.
+    fn native_turn_of_item(&self, item_id: &str) -> Option<String> {
+        self.native.get(self.item_turns.get(item_id)?).cloned()
+    }
+
+    /// The driver's turn for a Codex turn ID.
+    fn turn_of(&self, native: &str) -> Option<String> {
+        (!native.is_empty())
+            .then(|| self.native.iter().find(|(_, id)| *id == native))
+            .flatten()
+            .map(|(turn, _)| turn.clone())
+    }
+
     /// Where `item_id` sits among the items shown, and the Codex turn it opened.
     fn rewind_point(&self, item_id: &str) -> Option<(usize, String)> {
         let (turn, _) = self
@@ -4003,6 +4425,7 @@ impl Ledger {
         let removed: Vec<String> = self.items.drain(from.min(self.items.len())..).collect();
         for id in &removed {
             self.seen.remove(id);
+            self.item_turns.remove(id);
         }
         self.openers
             .retain(|_, opener| !removed.contains(&opener.id));

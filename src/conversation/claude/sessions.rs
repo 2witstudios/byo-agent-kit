@@ -98,9 +98,13 @@ pub fn list_sessions(config_dir: &Path, cwd: &str) -> std::io::Result<Vec<Native
             Ok(file) => file,
             Err(_) => continue,
         };
-        if let Some(session) = read_session(id, &real, BufReader::new(file))
+        if let Some(mut session) = read_session(id, &real, BufReader::new(file))
             && (!shared || session.cwd == real || session.cwd == cwd)
         {
+            session.updated_at_ms = modified
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .and_then(|since| i64::try_from(since.as_millis()).ok());
             found.push((modified, session));
         }
     }
@@ -115,6 +119,7 @@ pub fn read_session(id: &str, cwd: &str, transcript: impl BufRead) -> Option<Nat
     let mut last_prompt = None;
     let mut first_prompt = None;
     let mut session_cwd = None;
+    let mut created = None;
     for line in transcript.lines() {
         let Ok(line) = line else { break };
         let Ok(record) = serde_json::from_str::<Value>(&line) else {
@@ -128,6 +133,12 @@ pub fn read_session(id: &str, cwd: &str, transcript: impl BufRead) -> Option<Nat
                 if session_cwd.is_none() {
                     session_cwd = text(&record["cwd"]);
                 }
+                if created.is_none() {
+                    created = record["timestamp"]
+                        .as_str()
+                        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                        .map(|at| at.timestamp_millis());
+                }
                 if first_prompt.is_none() && record["isMeta"].as_bool() != Some(true) {
                     first_prompt = prompt(&record["message"]["content"]);
                 }
@@ -140,6 +151,9 @@ pub fn read_session(id: &str, cwd: &str, transcript: impl BufRead) -> Option<Nat
         id: id.to_owned(),
         cwd: session_cwd.unwrap_or_else(|| cwd.to_owned()),
         label: one_line(&label),
+        // The listing fills this in from the transcript file.
+        updated_at_ms: None,
+        created_at_ms: created,
     })
 }
 
@@ -199,7 +213,9 @@ mod tests {
     fn given_titles_of_each_kind_should_prefer_the_custom_title() {
         // given: the records `claude-sessions` and `claude-rewind` left behind
         let text = transcript(&[
-            serde_json::json!({"type":"user","cwd":"/work","message":{"role":"user","content":[{"type":"text","text":"Create a file notes.txt"}]}}),
+            serde_json::json!({"type":"permission-mode","permissionMode":"default"}),
+            serde_json::json!({"type":"user","cwd":"/work","timestamp":"2026-12-07T04:46:21.159Z","message":{"role":"user","content":[{"type":"text","text":"Create a file notes.txt"}]}}),
+            serde_json::json!({"type":"user","cwd":"/work","timestamp":"2026-12-07T05:00:00.000Z","message":{"role":"user","content":"again"}}),
             serde_json::json!({"type":"last-prompt","lastPrompt":"Overwrite notes.txt"}),
             serde_json::json!({"type":"ai-title","aiTitle":"Notes file edits"}),
             serde_json::json!({"type":"custom-title","customTitle":"Demo session"}),
@@ -216,6 +232,8 @@ mod tests {
                 id: "s1".into(),
                 cwd: "/work".into(),
                 label: "Renamed by host".into(),
+                updated_at_ms: None,
+                created_at_ms: Some(1_796_618_781_159),
             }
         );
     }
@@ -279,6 +297,16 @@ mod tests {
         let labels: Vec<&str> = sessions.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(labels, ["Newer", "Older"]);
         assert_eq!(sessions[0].id, "new");
+        // The last update is the transcript's modification time.
+        let modified = fs::metadata(dir.join("new.jsonl"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert_eq!(sessions[0].updated_at_ms, Some(modified));
+        assert!(sessions[0].updated_at_ms > sessions[1].updated_at_ms);
     }
 
     #[test]

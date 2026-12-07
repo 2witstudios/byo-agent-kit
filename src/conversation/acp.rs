@@ -57,13 +57,28 @@ const STARTING_ERRORS: [&str; 2] = ["ServiceUnavailableError", "ServerUnavailabl
 /// Tries after the first, about 30 seconds of a service still starting.
 const OPEN_RETRIES: u8 = 6;
 
+/// Session-list lookups for OpenCode's generated title, one after each turn
+/// and as each message goes out. OpenCode titles a session seconds after its
+/// first turn; one never titled by then (title generation off or failing)
+/// is not looked up for ever.
+const TITLE_LOOKUPS: u64 = 6;
+
 enum Call {
     Initialize,
-    ListSessions(String),
+    /// The host's `session/list`. `also` is the folder as given, listed next
+    /// when it differs from the canonical one; `found` holds what the
+    /// listing so far returned.
+    ListSessions {
+        request_id: String,
+        also: Option<String>,
+        found: Vec<NativeSession>,
+    },
     /// `session/fork`, opening this chat on a copy of another session.
     Fork,
     VerifyResumeScope {
         remaining_pages: u8,
+        /// The folder listed: the canonical one, then the one as given.
+        cwd: String,
     },
     OpenSession {
         loading: bool,
@@ -191,6 +206,10 @@ pub struct AcpDriver {
     /// retries) and error names are read, and Shift+Tab cycles its agents.
     opencode: bool,
     verified_resume_cwd: Option<String>,
+    /// The folder as the host gave it, when it is not the canonical one.
+    /// OpenCode lists a session only under the folder it was made in, so a
+    /// session made through a symlink is listed under this path.
+    given_cwd: Option<String>,
     can_delete: bool,
     initialized: bool,
     /// Times opening the session was retried while the service started.
@@ -250,7 +269,9 @@ impl AcpDriver {
     }
 
     fn with_client(mut options: OpenOptions, client_info: ClientInfo) -> Self {
-        options.cwd = canonical_dir(&options.cwd);
+        let canonical = canonical_dir(&options.cwd);
+        let given_cwd = (canonical != options.cwd).then(|| std::mem::take(&mut options.cwd));
+        options.cwd = canonical;
         let thread = Thread {
             agent_version: options.agent_version.clone(),
             driver: DriverKind::Acp,
@@ -279,6 +300,7 @@ impl AcpDriver {
             opencode_goal_plugin: false,
             opencode: false,
             verified_resume_cwd: None,
+            given_cwd,
             can_delete: false,
             initialized: false,
             open_retries: 0,
@@ -457,11 +479,12 @@ impl AcpDriver {
     /// Ask OpenCode for its session list to learn the title it generated.
     /// A lookup has its own string id, outside the numbered calls, and runs
     /// until the generated title is seen: after a turn ends and as the next
-    /// message goes out, one at a time.
+    /// message goes out, one at a time, at most [`TITLE_LOOKUPS`] times.
     fn look_up_title(&mut self, out: &mut Vec<Effect>) {
         if !self.opencode
             || !self.can_list
             || self.titled
+            || self.title_lookups >= TITLE_LOOKUPS
             || self.title_lookup.is_some()
             || self.session_id.is_none()
         {
@@ -472,7 +495,7 @@ impl AcpDriver {
         self.title_lookup = Some(id.clone());
         out.push(Effect::Write(json!({
             "jsonrpc": "2.0", "id": id, "method": "session/list",
-            "params": {"cwd": self.options.cwd},
+            "params": {"cwd": self.list_cwd()},
         })));
     }
 
@@ -673,13 +696,17 @@ impl AcpDriver {
         self.chunk_under(update, reasoning, None, out);
     }
 
+    /// A text chunk of the chat's own session, or (`child`: the subagent
+    /// item, if bound) of a subagent's child session.
     fn chunk_under(
         &mut self,
         update: &Value,
         reasoning: bool,
-        parent: Option<String>,
+        child: Option<Option<String>>,
         out: &mut Vec<Effect>,
     ) {
+        let own_session = child.is_none();
+        let parent = child.flatten();
         let text = content_text(&update["content"]);
         if text.is_empty() {
             return;
@@ -710,7 +737,9 @@ impl AcpDriver {
                 format!("{prefix}:{native}")
             },
         );
-        if !native.is_empty() {
+        // A child session's message IDs are not this session's: no action on
+        // this session can name them.
+        if own_session && !native.is_empty() {
             self.native_ids.insert(id.clone(), native.to_owned());
             // A live turn carries no user message ID, only the reply's.
             if !self.replaying
@@ -797,7 +826,13 @@ impl AcpDriver {
             item: tool_item(&scoped(&self.options.id_scope, &id), tool),
         }));
         if matches!(tool.status.as_str(), "completed" | "failed") {
+            let child = tool.child.take();
             self.tools.remove(&id);
+            // A subagent's tool ends with its child session's work. Without
+            // child status updates nothing else closes the child's reply.
+            if let Some(child) = child {
+                self.end_child(&child, out);
+            }
         }
     }
 
@@ -1013,8 +1048,10 @@ impl AcpDriver {
         // frames are handled, so neither closes the other.
         let own = std::mem::replace(&mut self.message, child.message.take());
         match str_at(update, "sessionUpdate") {
-            "agent_message_chunk" => self.chunk_under(update, false, parent_item.clone(), out),
-            "agent_thought_chunk" => self.chunk_under(update, true, parent_item.clone(), out),
+            "agent_message_chunk" => {
+                self.chunk_under(update, false, Some(parent_item.clone()), out)
+            }
+            "agent_thought_chunk" => self.chunk_under(update, true, Some(parent_item.clone()), out),
             "tool_call" | "tool_call_update" => {
                 let tool_id = str_at(update, "toolCallId").to_owned();
                 self.tool_update_in(
@@ -1024,6 +1061,19 @@ impl AcpDriver {
                 );
                 self.child_progress(child_id, &tool_id, update, out);
             }
+            // The subagent's prompt is its tool's input. Its usage, retries,
+            // commands, settings, plan and compaction are its own session's,
+            // not the chat's.
+            "user_message_chunk"
+            | "usage_update"
+            | "session_info_update"
+            | "available_commands_update"
+            | "config_option_update"
+            | "current_mode_update"
+            | "plan"
+            | "compaction_update"
+            | "compaction_summary_chunk" => {}
+            // Unknown to this version, as in the chat's own session.
             _ => {}
         }
         let message = std::mem::replace(&mut self.message, own);
@@ -1060,6 +1110,22 @@ impl AcpDriver {
         out.push(Effect::event(Event::Item {
             item: tool_item(&scoped(&self.options.id_scope, &parent), tool),
         }));
+    }
+
+    /// Close a child session's open reply and forget its binding, so a
+    /// later subagent handing it more work binds it afresh.
+    fn end_child(&mut self, child_id: &str, out: &mut Vec<Effect>) {
+        self.close_child_message(child_id, out);
+        self.children.remove(child_id);
+    }
+
+    /// End every child session's part in the turn that is ending.
+    fn end_children(&mut self, out: &mut Vec<Effect>) {
+        let mut children: Vec<String> = self.children.keys().cloned().collect();
+        children.sort();
+        for child in children {
+            self.end_child(&child, out);
+        }
     }
 
     fn close_child_message(&mut self, child_id: &str, out: &mut Vec<Effect>) {
@@ -1228,7 +1294,12 @@ impl AcpDriver {
                 let summary = (end == "completed" && !summary.is_empty()).then_some(summary);
                 return out.push(self.compaction_item(&native, status, summary));
             }
-            _ => return,
+            // A status this version does not know: the compaction is still
+            // shown, as running, until a known end or the turn's end.
+            _ => {
+                self.compactions.entry(native.clone()).or_default();
+                ItemStatus::Running
+            }
         };
         let summary = self
             .compactions
@@ -1771,7 +1842,8 @@ impl AcpDriver {
                         self.open_failed("This adapter cannot verify the worktree of an explicitly selected session.".into(), out);
                         return;
                     }
-                    out.push(self.verify_resume_scope(None, 32));
+                    let cwd = self.options.cwd.clone();
+                    out.push(self.verify_resume_scope(None, 32, cwd));
                     return;
                 }
                 params["sessionId"] = session_id.into();
@@ -1807,16 +1879,47 @@ impl AcpDriver {
         }
     }
 
-    fn verify_resume_scope(&mut self, cursor: Option<&str>, remaining_pages: u8) -> Effect {
-        let mut params = json!({"cwd": self.options.cwd});
+    fn verify_resume_scope(
+        &mut self,
+        cursor: Option<&str>,
+        remaining_pages: u8,
+        cwd: String,
+    ) -> Effect {
+        let mut params = json!({"cwd": cwd});
         if let Some(cursor) = cursor {
             params["cursor"] = cursor.into();
         }
         self.call(
-            Call::VerifyResumeScope { remaining_pages },
+            Call::VerifyResumeScope {
+                remaining_pages,
+                cwd,
+            },
             "session/list",
             params,
         )
+    }
+
+    /// Open the session again when the agent failed only because its service
+    /// is still starting ([`STARTING_ERRORS`]), up to [`OPEN_RETRIES`] times.
+    fn retry_opening(&mut self, frame: &Value, out: &mut Vec<Effect>) -> bool {
+        if frame.get("error").is_none()
+            || self.open_retries >= OPEN_RETRIES
+            || !STARTING_ERRORS.contains(&str_at(&frame["error"]["data"], "errorName"))
+        {
+            return false;
+        }
+        self.open_retries += 1;
+        self.replay = None;
+        self.open_session(out);
+        true
+    }
+
+    /// The folder OpenCode lists this chat's session under: where a reopened
+    /// session was found, else the canonical folder it was made in.
+    fn list_cwd(&self) -> String {
+        self.verified_resume_cwd
+            .clone()
+            .unwrap_or_else(|| self.options.cwd.clone())
     }
 
     fn response(&mut self, frame: &Value, out: &mut Vec<Effect>) {
@@ -1912,7 +2015,11 @@ impl AcpDriver {
                     .unwrap_or_default();
                 self.open_session(out);
             }
-            Call::ListSessions(request_id) => {
+            Call::ListSessions {
+                request_id,
+                also,
+                mut found,
+            } => {
                 let result = match (error, result["sessions"].as_array()) {
                     (Some(error), _) => Err(error),
                     (None, None) => Err("The adapter returned an invalid session list.".into()),
@@ -1923,14 +2030,41 @@ impl AcpDriver {
                                 id: session["sessionId"].as_str()?.to_owned(),
                                 cwd: session["cwd"].as_str()?.to_owned(),
                                 label: str_at(session, "title").to_owned(),
+                                // ACP's `SessionInfo` has an ISO 8601 `updatedAt` only.
+                                updated_at_ms: session["updatedAt"]
+                                    .as_str()
+                                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                                    .map(|at| at.timestamp_millis()),
+                                created_at_ms: None,
                             })
                         })
-                        .collect()),
+                        .collect::<Vec<_>>()),
                 };
-                out.push(Effect::NativeSessions { request_id, result });
+                let result = result.map(|sessions| {
+                    for session in sessions {
+                        if !found.iter().any(|seen| seen.id == session.id) {
+                            found.push(session);
+                        }
+                    }
+                    found
+                });
+                match (result, also) {
+                    (Ok(found), Some(cwd)) => {
+                        let call = Call::ListSessions {
+                            request_id,
+                            also: None,
+                            found,
+                        };
+                        out.push(self.call(call, "session/list", json!({"cwd": cwd})));
+                    }
+                    (result, _) => out.push(Effect::NativeSessions { request_id, result }),
+                }
             }
             Call::Fork => {
                 let id = str_at(result, "sessionId");
+                if self.retry_opening(frame, out) {
+                    return;
+                }
                 if let Some(error) = error {
                     self.open_failed(
                         format!("The agent could not copy the session: {error}"),
@@ -1949,7 +2083,10 @@ impl AcpDriver {
                 self.verified_resume_cwd = Some(self.options.cwd.clone());
                 self.open_session(out);
             }
-            Call::VerifyResumeScope { remaining_pages } => {
+            Call::VerifyResumeScope {
+                remaining_pages,
+                cwd: listed,
+            } => {
                 let cwd = result["sessions"]
                     .as_array()
                     .into_iter()
@@ -1971,7 +2108,12 @@ impl AcpDriver {
                             .as_array()
                             .is_some_and(|sessions| !sessions.is_empty())
                 }) {
-                    out.push(self.verify_resume_scope(Some(cursor), remaining_pages - 1));
+                    out.push(self.verify_resume_scope(Some(cursor), remaining_pages - 1, listed));
+                } else if listed == self.options.cwd
+                    && let Some(given) = self.given_cwd.clone()
+                {
+                    // Made through a symlink: listed under the path as given.
+                    out.push(self.verify_resume_scope(None, 32, given));
                 } else {
                     self.open_failed(
                         "The adapter did not list this session in the current worktree.".into(),
@@ -1981,13 +2123,7 @@ impl AcpDriver {
             }
             Call::OpenSession { loading } => {
                 self.replaying = false;
-                if error.is_some()
-                    && self.open_retries < OPEN_RETRIES
-                    && STARTING_ERRORS.contains(&str_at(&frame["error"]["data"], "errorName"))
-                {
-                    self.open_retries += 1;
-                    self.replay = None;
-                    self.open_session(out);
+                if self.retry_opening(frame, out) {
                     return;
                 }
                 if let Some(error) = error {
@@ -2163,6 +2299,11 @@ impl AcpDriver {
             }
             Call::Prompt => {
                 self.close_message(out);
+                self.end_children(out);
+                if let Some(turn) = self.turn() {
+                    // A turn with no text of its own leaves its user unanchored.
+                    self.turn_users.remove(&turn);
+                }
                 let interrupted = self.turns.interrupting;
                 // -32000 is the protocol's "authentication required"; OpenCode
                 // also says so when the model's provider is not signed in.
@@ -2920,10 +3061,11 @@ impl Driver for AcpDriver {
     /// on the agent's session (OpenCode undo through its server API). A reply
     /// or reasoning item gives its own message ID. A user item gives its own
     /// when the session was replayed, and otherwise the first reply's of its
-    /// turn, because ACP sends no user message ID on a live turn. OpenCode's
-    /// IDs are time-ordered, so that turn's user message is the greatest user
-    /// ID below it. None when the turn sent no text, or for items from an
-    /// earlier process whose history was not replayed.
+    /// turn in this session (not a subagent's), because ACP sends no user
+    /// message ID on a live turn. OpenCode's IDs are time-ordered, so that
+    /// turn's user message is the greatest user ID below it. None for a
+    /// subagent's items, when the turn sent no text of its own, or for items
+    /// from an earlier process whose history was not replayed.
     fn native_id(&self, item_id: &str) -> Option<String> {
         self.native_ids.get(item_id).cloned()
     }
@@ -2962,11 +3104,12 @@ impl Driver for AcpDriver {
             return Err(DriverError::Unsupported("listing native sessions"));
         }
         let cwd = self.options.cwd.clone();
-        Ok(vec![self.call(
-            Call::ListSessions(request_id),
-            "session/list",
-            json!({"cwd": cwd}),
-        )])
+        let call = Call::ListSessions {
+            request_id,
+            also: self.given_cwd.clone(),
+            found: Vec::new(),
+        };
+        Ok(vec![self.call(call, "session/list", json!({"cwd": cwd}))])
     }
 
     fn goal_source(&self) -> Option<GoalSource> {

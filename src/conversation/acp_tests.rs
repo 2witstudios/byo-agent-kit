@@ -15,7 +15,7 @@ use crate::conversation::{
     OptionKind, PreparedAttachment, SendIds, SessionOrigin, Snapshot, Thread, TokenCounts,
     TurnStatus, UserMessage,
 };
-use crate::conversation::{Diagnostic, DiagnosticSeverity, FileChange};
+use crate::conversation::{Diagnostic, DiagnosticSeverity, FileChange, NativeSession};
 
 const STARTUP: &str =
     include_str!("../../tests/fixtures/conversation/live/opencode-startup.ndjson");
@@ -2034,6 +2034,58 @@ fn given_an_agent_that_lists_sessions_should_offer_the_list_sessions_action() {
 }
 
 #[test]
+fn given_a_session_list_should_report_each_sessions_title_and_last_update() {
+    // given: an agent that lists sessions
+    let mut h = Harness::new(options());
+    let initialize = h.last_write()["id"].clone();
+    h.feed(json!({"jsonrpc":"2.0","id":initialize,"result":{
+        "protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}
+    }}));
+    let effects = h.driver.list_sessions("list-1".into()).unwrap();
+    let request = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) if frame["method"] == "session/list" => Some(frame.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    // when: one session carries `updatedAt`, one does not
+    let effects = h.driver.handle(&json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":[
+        {"sessionId":"ses_1","cwd":"/work","title":"Fix the bug","updatedAt":"2026-12-07T04:46:21.159Z"},
+        {"sessionId":"ses_2","cwd":"/work","title":"Older"}
+    ]}}));
+
+    // then
+    let sessions = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::NativeSessions { result, .. } => Some(result.unwrap()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        sessions,
+        [
+            NativeSession {
+                id: "ses_1".into(),
+                cwd: "/work".into(),
+                label: "Fix the bug".into(),
+                updated_at_ms: Some(1_796_618_781_159),
+                created_at_ms: None,
+            },
+            NativeSession {
+                id: "ses_2".into(),
+                cwd: "/work".into(),
+                label: "Older".into(),
+                updated_at_ms: None,
+                created_at_ms: None,
+            },
+        ]
+    );
+}
+
+#[test]
 fn given_an_agent_without_session_listing_should_not_offer_the_list_sessions_action() {
     let mut h = Harness::new(options());
     let initialize = h.last_write()["id"].clone();
@@ -3039,4 +3091,326 @@ fn given_a_replayed_opencode_session_should_anchor_each_user_item_on_its_own_mes
         h.driver.native_id(&user.id).as_deref(),
         frame_at(FORK, 18)["params"]["update"]["messageId"].as_str()
     );
+}
+
+fn message_id_at(fixture: &str, line: usize) -> String {
+    frame_at(fixture, line)["params"]["update"]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn given_a_subagent_speaking_first_should_anchor_the_user_item_on_the_chats_own_reply() {
+    // given: in both captures the subagent's reply (child session) is the
+    // turn's first text; the chat's own reply comes after it.
+    for (fixture, own_reply) in [(SUBAGENT, 24), (SUBAGENT_NO_OPT_IN, 19)] {
+        // when
+        let h = fold(fixture);
+
+        // then: the anchor is a message of the chat's own session
+        assert_eq!(
+            h.driver.native_id("user-1"),
+            Some(message_id_at(fixture, own_reply))
+        );
+    }
+}
+
+#[test]
+fn given_a_subagent_without_status_updates_when_its_tool_completes_should_close_its_reply() {
+    // given: opencode-subagent-no-opt-in, the child's reply at 17 and its
+    // subagent tool completing at 18; no child status ever arrives.
+    let h = fold_to(SUBAGENT_NO_OPT_IN, 18);
+
+    // then
+    let child_reply = h
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| {
+            item.parent_item_id.as_deref() == Some("toolu_01EaB38DeRocG1N5cYsvXqNP")
+                && matches!(item.body, ItemBody::AssistantMessage { .. })
+        })
+        .expect("the subagent's reply");
+    assert_eq!(child_reply.status, ItemStatus::Completed);
+}
+
+#[test]
+fn given_a_child_session_heard_again_in_a_later_turn_should_go_under_that_turns_subagent() {
+    // given: a finished turn whose subagent ran child session `child`
+    let h = fold(SUBAGENT);
+    assert_child_rebinds_in_the_next_turn(h);
+}
+
+#[test]
+fn given_a_turn_cancelled_while_its_subagent_ran_should_rebind_the_child_in_the_next_turn() {
+    // given: the turn ends before the subagent tool reports it is done
+    let mut h = fold_to(SUBAGENT, 22);
+    h.feed(json!({"jsonrpc":"2.0","id":5,"result":{"stopReason":"cancelled"}}));
+    assert!(
+        h.snapshot()
+            .items
+            .iter()
+            .all(|item| item.status != ItemStatus::Running)
+    );
+    assert_child_rebinds_in_the_next_turn(h);
+}
+
+fn assert_child_rebinds_in_the_next_turn(mut h: Harness) {
+    let child = "ses_db15f6cb9ffeDfASjKDwI7IFxo";
+    let root = "ses_db15f9a70ffe11Rm1x6D6gDA2G";
+
+    // when: the next turn hands the same child session more work
+    h.send(UserMessage {
+        text: "Ask it again.".into(),
+        ..Default::default()
+    });
+    h.feed(json!({"jsonrpc":"2.0","method":"session/update","params":{
+        "sessionId":root,"update":{"sessionUpdate":"tool_call","toolCallId":"toolu_again",
+        "name":"subagent","title":"subagent","kind":"think","status":"pending",
+        "rawInput":{"agent":"general","description":"Read README first line","prompt":"Again."}}}}));
+    h.feed(
+        json!({"jsonrpc":"2.0","method":"opencode/session/child_update","params":{
+        "rootSessionId":root,"childSessionId":child,"parentSessionId":root,"depth":1,
+        "title":"Read README first line","type":"update","update":{
+            "sessionUpdate":"agent_message_chunk","messageId":"msg_again",
+            "content":{"type":"text","text":"# Demo"}}}}),
+    );
+
+    // then
+    let reply = h
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| item.id.ends_with("msg_again"))
+        .expect("the second reply");
+    assert_eq!(reply.parent_item_id.as_deref(), Some("toolu_again"));
+    assert_eq!(reply.turn_id.as_deref(), Some("turn-2"));
+}
+
+/// A folder reached through a symlink: (the link as given, the canonical
+/// folder). Kept alive by the returned guard.
+fn linked_folder() -> (tempfile::TempDir, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&real, &link).unwrap();
+    let canonical = std::fs::canonicalize(&real).unwrap();
+    (
+        dir,
+        link.to_string_lossy().into_owned(),
+        canonical.to_string_lossy().into_owned(),
+    )
+}
+
+fn answer(h: &mut Harness, request: &Value, result: Value) -> Vec<Effect> {
+    let effects = h
+        .driver
+        .handle(&json!({"jsonrpc": "2.0", "id": request["id"], "result": result}));
+    h.absorb(effects.clone());
+    effects
+}
+
+#[test]
+fn given_a_session_made_through_a_symlink_should_find_it_under_the_given_folder_and_reopen_it() {
+    // given: OpenCode 2.1.3 lists a session only under the folder it was
+    // made in; made in /tmp/x, it is not listed under /private/tmp/x
+    // (checked live, 2026-12-07).
+    let (_dir, link, canonical) = linked_folder();
+    let mut h = Harness::new(OpenOptions {
+        cwd: link.clone(),
+        resume: Some("target".into()),
+        import_history: true,
+        ..OpenOptions::default()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_2_1_3()}));
+    let first = h.last_write().clone();
+    assert_eq!(first["method"], "session/list");
+    assert_eq!(first["params"]["cwd"], json!(canonical));
+
+    // when: not under the canonical folder
+    answer(&mut h, &first, json!({"sessions": []}));
+
+    // then: looked up under the folder as given, and reopened from there
+    let second = h.last_write().clone();
+    assert_eq!(second["method"], "session/list");
+    assert_eq!(second["params"]["cwd"], json!(link));
+    answer(
+        &mut h,
+        &second,
+        json!({"sessions": [{"sessionId": "target", "cwd": link}]}),
+    );
+    let load = h.last_write().clone();
+    assert_eq!(load["method"], "session/load");
+    assert_eq!(load["params"]["sessionId"], "target");
+    assert!(!h.driver.broken());
+
+    // and its title is looked up where OpenCode lists it
+    answer(&mut h, &load, json!({}));
+    assert_eq!(h.lookups.last().unwrap()["params"]["cwd"], json!(link));
+}
+
+#[test]
+fn given_a_session_listed_under_neither_folder_should_refuse_to_reopen_it() {
+    let (_dir, link, _canonical) = linked_folder();
+    let mut h = Harness::new(OpenOptions {
+        cwd: link,
+        resume: Some("target".into()),
+        import_history: true,
+        ..OpenOptions::default()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_2_1_3()}));
+    for _ in 0..2 {
+        let list = h.last_write().clone();
+        answer(&mut h, &list, json!({"sessions": []}));
+    }
+    assert!(h.driver.broken());
+    assert_eq!(
+        h.writes
+            .iter()
+            .filter(|w| w["method"] == "session/list")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn given_a_folder_reached_through_a_symlink_should_list_sessions_made_under_either_path() {
+    // given
+    let (_dir, link, canonical) = linked_folder();
+    let mut h = Harness::open(
+        OpenOptions {
+            cwd: link.clone(),
+            ..OpenOptions::default()
+        },
+        opencode_2_1_3(),
+        json!({}),
+    );
+
+    // when
+    let effects = Driver::list_sessions(&mut h.driver, "r1".into()).unwrap();
+    h.absorb(effects);
+    let first = h.last_write().clone();
+    let none = answer(
+        &mut h,
+        &first,
+        json!({"sessions": [{"sessionId": "a", "cwd": canonical}]}),
+    );
+    let second = h.last_write().clone();
+    let listed = answer(
+        &mut h,
+        &second,
+        json!({"sessions": [
+            {"sessionId": "b", "cwd": link},
+            {"sessionId": "a", "cwd": canonical},
+        ]}),
+    );
+
+    // then
+    assert_eq!(first["params"]["cwd"], json!(canonical));
+    assert_eq!(second["params"]["cwd"], json!(link));
+    assert!(
+        none.iter()
+            .all(|e| !matches!(e, Effect::NativeSessions { .. }))
+    );
+    let ids: Vec<String> = listed
+        .iter()
+        .find_map(|e| match e {
+            Effect::NativeSessions { request_id, result } if request_id == "r1" => Some(
+                result
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.id.clone())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .expect("one answer");
+    assert_eq!(ids, ["a", "b"]);
+}
+
+#[test]
+fn given_a_cold_opencode_service_should_retry_copying_a_session_until_it_is_ready() {
+    // given: a fork's first call meets the service still starting, as
+    // session/new does in opencode-subagent 3–4
+    let origin = frame_at(FORK, 14)["params"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut h = Harness::new(OpenOptions {
+        resume: Some(origin.clone()),
+        fork: Some(SessionOrigin::Fork {
+            session_id: origin.clone(),
+            native_at: None,
+        }),
+        ..options()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": frame_at(FORK, 2)["result"]}));
+    let first = h.last_write().clone();
+    assert_eq!(first["method"], "session/fork");
+
+    // when
+    let mut cold = frame_at(SUBAGENT, 4);
+    cold["id"] = first["id"].clone();
+    h.feed(cold);
+
+    // then
+    let again = h.last_write().clone();
+    assert_eq!(again["method"], "session/fork");
+    assert_eq!(again["params"]["sessionId"], json!(origin));
+    assert_ne!(again["id"], first["id"]);
+    assert!(!h.driver.broken());
+}
+
+#[test]
+fn given_opencode_never_titles_the_session_should_stop_looking_after_a_few_lookups() {
+    // given: every lookup answers OpenCode's placeholder title
+    let mut h = opencode_after_a_turn();
+    for _ in 0..10 {
+        if !h.lookups.is_empty() {
+            answer_title_lookup(&mut h, vec![listed_session(19)]);
+        }
+        h.send(UserMessage {
+            text: "again".into(),
+            ..Default::default()
+        });
+        answer_title_lookup(&mut h, vec![listed_session(19)]);
+        let prompt = h
+            .writes
+            .iter()
+            .rev()
+            .find(|w| w["method"] == "session/prompt")
+            .unwrap()["id"]
+            .clone();
+        h.feed(json!({"jsonrpc": "2.0", "id": prompt, "result": {"stopReason": "end_turn"}}));
+    }
+
+    // then
+    assert_eq!(h.lookups.len(), 6);
+}
+
+#[test]
+fn given_a_compaction_status_this_version_does_not_know_should_still_show_the_compaction() {
+    // given
+    let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
+    h.send(UserMessage {
+        text: "/compact".into(),
+        ..Default::default()
+    });
+
+    // when
+    h.update(
+        json!({"sessionUpdate": "compaction_update", "compactionId": "c1",
+        "status": "queued"}),
+    );
+
+    // then
+    let (item, summary) = compaction_item(&h, "compaction:c1");
+    assert_eq!(item.status, ItemStatus::Running);
+    assert_eq!(summary, None);
 }
