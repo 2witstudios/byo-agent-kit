@@ -2434,3 +2434,60 @@ fn given_several_opencode_turns_should_add_their_tokens_up_to_the_session_total(
     let turn = h.snapshot().turn.as_ref().unwrap();
     assert_eq!(turn.usage.as_ref().unwrap().total, usage.total);
 }
+
+#[test]
+fn given_opencode_model_switches_should_keep_the_effort_list_and_choice_to_the_new_model() {
+    let efforts = |h: &Harness| {
+        let s = &h.snapshot().session;
+        (
+            s.efforts.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+            s.current_effort.clone(),
+            h.driver.capabilities().set_effort,
+        )
+    };
+    let all = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+
+    // glm-5.3-flash at high (opencode-sessions 13).
+    assert_eq!(
+        efforts(&fold_to(SESSIONS, 13)),
+        (
+            all(&["low", "high", "max", "default"]),
+            Some("high".into()),
+            true
+        )
+    );
+    // To haiku: its own list, back to `default` (34).
+    assert_eq!(
+        efforts(&fold_to(SESSIONS, 34)),
+        (
+            all(&["none", "low", "medium", "high", "xhigh", "max", "default"]),
+            Some("default".into()),
+            true
+        )
+    );
+    // To MiniMax-M4, which has no variants: no effort at all (37).
+    assert_eq!(efforts(&fold_to(SESSIONS, 37)), (Vec::new(), None, false));
+    // Back to glm and up to max, then to haiku: max is valid there too, but
+    // OpenCode resets it, and the chat shows what OpenCode chose (43, 46).
+    assert_eq!(efforts(&fold_to(SESSIONS, 43)).1, Some("max".into()));
+    assert_eq!(efforts(&fold_to(SESSIONS, 46)).1, Some("default".into()));
+}
+
+#[test]
+fn given_an_effort_the_model_does_not_offer_should_warn_and_keep_the_current_one() {
+    // given / when: opencode-sessions 47–49, `effort not found: bogus`.
+    let h = fold_to(SESSIONS, 49);
+
+    // then
+    assert_eq!(
+        h.snapshot().session.current_effort.as_deref(),
+        Some("default")
+    );
+    assert!(
+        h.notices()
+            .iter()
+            .any(|n| n.contains("effort not found: bogus")),
+        "{:?}",
+        h.notices()
+    );
+}
