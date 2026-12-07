@@ -67,6 +67,7 @@ impl Conversation {
                             text: queued.text.clone(),
                             attachments: None,
                             mentions: None,
+                            rewind: None,
                         },
                     );
                     item.sender.clone_from(&queued.sender);
@@ -272,6 +273,8 @@ impl Conversation {
                     turn.retry_at_ms = *retry_at_ms;
                     turn.usage.clone_from(usage);
                     turn.stop_reason.clone_from(stop_reason);
+                    // A pause belongs to the turn it paused.
+                    self.snapshot.session.activity = None;
                 }
                 ended
             }
@@ -285,6 +288,11 @@ impl Conversation {
                 self.upsert(item)
             }
             Event::SessionInfo { session } => self.snapshot.session.merge(session),
+            Event::Activity { activity } => {
+                let changed = self.snapshot.session.activity != *activity;
+                self.snapshot.session.activity.clone_from(activity);
+                changed
+            }
             Event::Queued { message } => {
                 match self.snapshot.queued.iter_mut().find(|m| m.id == message.id) {
                     Some(held) if held == message => false,
@@ -391,11 +399,17 @@ impl Conversation {
         };
         let target = match &mut self.snapshot.items[i].body {
             ItemBody::AssistantMessage { text }
-            | ItemBody::Reasoning { text }
+            | ItemBody::Reasoning { text, .. }
             | ItemBody::UserMessage { text, .. }
+            | ItemBody::PlanProposal { text }
             | ItemBody::Notice { text, .. } => text,
-            ItemBody::Command { output, .. } | ItemBody::Tool { output, .. } => output,
+            ItemBody::Command { output, .. }
+            | ItemBody::Tool { output, .. }
+            | ItemBody::Hook { output, .. } => output,
             ItemBody::FileChange { .. }
+            | ItemBody::PermissionDenied { .. }
+            | ItemBody::TurnDiff { .. }
+            | ItemBody::GeneratedImage { .. }
             | ItemBody::Plan { .. }
             | ItemBody::WebSearch { .. }
             | ItemBody::Compaction { .. }
@@ -457,6 +471,8 @@ mod tests {
                 options: vec![],
                 questions: vec![],
                 status,
+                server: None,
+                url: None,
             },
         }
     }
@@ -931,7 +947,10 @@ mod tests {
             "m1",
             None,
             ItemStatus::Completed,
-            ItemBody::Reasoning { text: "x".into() },
+            ItemBody::Reasoning {
+                text: "x".into(),
+                summary: false,
+            },
         );
         item.started_at_ms = Some(3);
         item.ended_at_ms = Some(7);
@@ -1052,6 +1071,8 @@ mod tests {
                 ItemBody::Subagent {
                     title: "t".into(),
                     agent: None,
+                    progress: None,
+                    duration_ms: None,
                 },
             ),
         ] {
@@ -1079,5 +1100,135 @@ mod tests {
 
         // then
         assert_eq!(changed, [false, false, false]);
+    }
+
+    fn running_turn(c: &mut Conversation) {
+        c.apply(
+            &Event::TurnStarted {
+                turn_id: "t1".into(),
+                started_at_ms: Some(1),
+            },
+            1,
+        );
+    }
+
+    fn retrying() -> crate::conversation::Activity {
+        crate::conversation::Activity {
+            kind: crate::conversation::ActivityKind::Retrying,
+            message: "Overloaded; retrying".into(),
+            attempt: Some(2),
+            max_attempts: Some(10),
+            next_retry_at_ms: Some(5_000),
+            since_ms: 2,
+        }
+    }
+
+    #[test]
+    fn given_an_activity_should_show_it_until_the_driver_clears_it() {
+        // given
+        let mut c = conversation();
+        running_turn(&mut c);
+
+        // when
+        let set = c.apply(
+            &Event::Activity {
+                activity: Some(retrying()),
+            },
+            2,
+        );
+        let shown = c.snapshot().session.activity.clone();
+        let cleared = c.apply(&Event::Activity { activity: None }, 3);
+        let again = c.apply(&Event::Activity { activity: None }, 4);
+
+        // then
+        assert!(set);
+        assert_eq!(shown, Some(retrying()));
+        assert!(cleared);
+        assert!(!again, "clearing nothing changes nothing");
+        assert_eq!(c.snapshot().session.activity, None);
+    }
+
+    #[test]
+    fn given_an_activity_when_the_turn_ends_should_clear_it() {
+        // given
+        let mut c = conversation();
+        running_turn(&mut c);
+        c.apply(
+            &Event::Activity {
+                activity: Some(retrying()),
+            },
+            2,
+        );
+
+        // when
+        c.apply(
+            &Event::TurnEnded {
+                stop_reason: None,
+                turn_id: "t1".into(),
+                status: TurnStatus::Failed,
+                ended_at_ms: Some(3),
+                error: Some("overloaded".into()),
+                failure: None,
+                retry_at_ms: None,
+                usage: None,
+            },
+            3,
+        );
+
+        // then
+        assert_eq!(c.snapshot().session.activity, None);
+    }
+
+    #[test]
+    fn given_the_new_item_bodies_should_take_streamed_text_where_they_hold_text() {
+        // given
+        let mut c = conversation();
+        for (id, body) in [
+            ("plan", ItemBody::PlanProposal { text: "1. ".into() }),
+            (
+                "hook",
+                ItemBody::Hook {
+                    event: "PreToolUse".into(),
+                    name: "lint".into(),
+                    output: String::new(),
+                    exit_code: None,
+                    outcome: None,
+                },
+            ),
+            (
+                "diff",
+                ItemBody::TurnDiff {
+                    changes: Vec::new(),
+                },
+            ),
+        ] {
+            c.apply(
+                &Event::Item {
+                    item: Item::new(id, None, ItemStatus::Running, body),
+                },
+                1,
+            );
+        }
+
+        // when
+        let changed: Vec<bool> = ["plan", "hook", "diff"]
+            .iter()
+            .map(|id| {
+                c.apply(
+                    &Event::TextDelta {
+                        item_id: (*id).into(),
+                        text: "step".into(),
+                    },
+                    2,
+                )
+            })
+            .collect();
+
+        // then
+        assert_eq!(changed, [true, true, false]);
+        assert!(matches!(&c.snapshot().items[0].body,
+            ItemBody::PlanProposal { text } if text == "1. step"));
+        assert!(matches!(&c.snapshot().items[1].body,
+            ItemBody::Hook { output, .. } if output == "step"));
     }
 }

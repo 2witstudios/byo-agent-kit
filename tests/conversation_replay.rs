@@ -71,7 +71,8 @@ impl Replay {
                 | Effect::ControlComplete { .. }
                 | Effect::NativeSessions { .. }
                 | Effect::NativeGoalRead { .. }
-                | Effect::NativeHistory { .. } => {}
+                | Effect::NativeHistory { .. }
+                | Effect::ActionResult { .. } => {}
                 Effect::Write(frame) => {
                     self.writes.push(frame.clone());
                     self.unmatched.push_back(frame);

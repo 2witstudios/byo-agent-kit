@@ -112,7 +112,8 @@ impl Live {
                 | Effect::ControlComplete { .. }
                 | Effect::NativeSessions { .. }
                 | Effect::NativeGoalRead { .. }
-                | Effect::NativeHistory { .. } => {}
+                | Effect::NativeHistory { .. }
+                | Effect::ActionResult { .. } => {}
                 Effect::Write(frame) => {
                     self.writes.push(frame.clone());
                     if let Some(at) = self.deferred.iter().position(|d| *d == frame) {
@@ -1439,6 +1440,8 @@ fn given_the_tools_capture_should_show_hunks_a_nested_subagent_and_the_agents_ow
         ItemBody::Subagent {
             title: "Count functions in src/app.py".into(),
             agent: Some("general-purpose".into()),
+            progress: None,
+            duration_ms: None,
         }
     );
     assert_eq!(agent.status, ItemStatus::Completed);
@@ -1481,7 +1484,7 @@ fn given_the_tools_capture_should_show_hunks_a_nested_subagent_and_the_agents_ow
     let thoughts = s
         .items
         .iter()
-        .filter(|i| matches!(&i.body, ItemBody::Reasoning { text } if text.is_empty()))
+        .filter(|i| matches!(&i.body, ItemBody::Reasoning { text, .. } if text.is_empty()))
         .count();
     assert!(
         thoughts > 0,
@@ -1587,6 +1590,7 @@ fn given_a_web_search_should_show_the_query_and_the_pages_found() {
             results: vec![WebResult {
                 title: "Rust Blog".into(),
                 url: "https://blog.rust-lang.org/".into(),
+                snippet: None,
             }],
         }
     );

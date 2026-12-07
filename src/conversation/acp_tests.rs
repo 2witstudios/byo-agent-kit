@@ -377,7 +377,8 @@ impl Harness {
                 | Effect::ControlComplete { .. }
                 | Effect::NativeSessions { .. }
                 | Effect::NativeGoalRead { .. }
-                | Effect::NativeHistory { .. } => {}
+                | Effect::NativeHistory { .. }
+                | Effect::ActionResult { .. } => {}
                 Effect::Write(mut frame) => {
                     if let Some(version) = frame.pointer_mut("/params/clientInfo/version") {
                         *version = json!("0.0.0");
@@ -618,13 +619,27 @@ fn gemini_agent() -> Value {
     json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": false}})
 }
 
-fn config_session(model: &str, mode: &str) -> Value {
+fn config_session(model: &str, mode: &str, effort: &str) -> Value {
     json!({"configOptions": [
         {"id": "model", "name": "Model", "category": "model", "type": "select",
          "currentValue": model,
          "options": [{"value": "a/one", "name": "One"}, {"value": "b/two", "name": "Two"}]},
-        {"id": "effort", "category": "thought_level", "type": "select", "currentValue": "default",
-         "options": [{"value": "low", "name": "Low"}, {"value": "default", "name": "Default"}]},
+        {"id": "effort", "category": "thought_level", "type": "select", "currentValue": effort,
+         "options": [{"value": "low", "name": "Low"}, {"value": "default", "name": "Default"},
+                     {"value": "high", "name": "High"}]},
+        {"id": "mode", "name": "Session Mode", "category": "mode", "type": "select",
+         "currentValue": mode,
+         "options": [{"value": "build", "name": "Build", "description": "Default"},
+                     {"value": "plan", "name": "Plan"}]},
+    ]})
+}
+
+/// A session whose model has no variants: OpenCode sends no effort option.
+fn config_session_without_effort(model: &str, mode: &str) -> Value {
+    json!({"configOptions": [
+        {"id": "model", "name": "Model", "category": "model", "type": "select",
+         "currentValue": model,
+         "options": [{"value": "a/one", "name": "One"}, {"value": "b/two", "name": "Two"}]},
         {"id": "mode", "name": "Session Mode", "category": "mode", "type": "select",
          "currentValue": mode,
          "options": [{"value": "build", "name": "Build", "description": "Default"},
@@ -677,6 +692,13 @@ fn given_opencode_startup_should_report_commands_models_modes_usage_cost_and_tur
     let modes: Vec<&str> = session.modes.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(modes, ["build", "plan"], "the effort option is not a mode");
     assert_eq!(session.current_mode.as_deref(), Some("build"));
+    let efforts: Vec<&str> = session.efforts.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        efforts,
+        ["low", "medium", "high", "xhigh", "max", "default"],
+        "the agent's effort options are the session's efforts"
+    );
+    assert_eq!(session.current_effort.as_deref(), Some("default"));
     assert_eq!(
         session.modes[1].description.as_deref(),
         Some("Read-only agent for exploring the codebase and planning work before implementation.")
@@ -717,11 +739,14 @@ fn given_opencode_startup_should_report_commands_models_modes_usage_cost_and_tur
             resume: true,
             set_model: true,
             set_mode: true,
+            set_effort: true,
             attachments: true,
             steer: false,
             native_follow_up: false,
             compact: true,
             cost: true,
+            list_sessions: true,
+            ..Default::default()
         }
     );
     assert_eq!(
@@ -1056,7 +1081,7 @@ fn given_a_refused_model_change_should_warn_and_keep_the_current_model() {
     let mut h = Harness::open(
         options(),
         opencode_agent(),
-        config_session("a/one", "build"),
+        config_session("a/one", "build", "default"),
     );
     let effects = h.driver.set_model("b/two");
     h.absorb(effects);
@@ -1073,6 +1098,83 @@ fn given_a_refused_model_change_should_warn_and_keep_the_current_model() {
 }
 
 #[test]
+fn given_an_effort_change_should_send_the_config_option_and_show_the_confirmed_value() {
+    // given
+    let mut h = Harness::open(
+        options(),
+        opencode_agent(),
+        config_session("a/one", "build", "default"),
+    );
+    assert_eq!(
+        h.snapshot().session.current_effort.as_deref(),
+        Some("default")
+    );
+
+    // when
+    let effects = h.driver.set_effort("high");
+    h.absorb(effects);
+
+    // then: the agent's own control, and no confirmation until it answers
+    assert_eq!(h.last_write()["method"], "session/set_config_option");
+    assert_eq!(
+        h.last_write()["params"],
+        json!({"sessionId": SESSION, "configId": "effort", "value": "high"})
+    );
+    assert_eq!(
+        h.snapshot().session.current_effort.as_deref(),
+        Some("default")
+    );
+
+    h.answer(config_session("a/one", "build", "high"));
+    assert_eq!(h.snapshot().session.current_effort.as_deref(), Some("high"));
+    assert!(h.snapshot().capabilities.set_effort);
+}
+
+#[test]
+fn given_a_model_without_variants_should_drop_the_effort_list() {
+    // given
+    let mut h = Harness::open(
+        options(),
+        opencode_agent(),
+        config_session("a/one", "build", "high"),
+    );
+    assert!(!h.snapshot().session.efforts.is_empty());
+
+    // when: the agent switches to a model without variants, which reports
+    // no effort option at all
+    h.update(json!({
+        "sessionUpdate": "config_option_update",
+        "configOptions": config_session_without_effort("b/two", "build")["configOptions"],
+    }));
+
+    // then
+    let session = &h.snapshot().session;
+    assert!(session.efforts.is_empty(), "the effort list is gone");
+    assert!(!h.snapshot().capabilities.set_effort);
+}
+
+#[test]
+fn given_an_effort_change_before_the_session_opens_should_send_it_once_it_is_open() {
+    // given
+    let mut h = Harness::new(options());
+    let effects = h.driver.set_effort("high");
+    assert!(effects.is_empty());
+
+    // when
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
+    let mut session = config_session("a/one", "build", "default");
+    session["sessionId"] = json!(SESSION);
+    h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": session}));
+
+    // then
+    assert_eq!(h.last_write()["method"], "session/set_config_option");
+    assert_eq!(
+        h.last_write()["params"],
+        json!({"sessionId": SESSION, "configId": "effort", "value": "high"})
+    );
+}
+
+#[test]
 fn given_a_configured_model_should_set_it_after_session_new_and_before_the_first_prompt() {
     // given
     let mut h = Harness::new(OpenOptions {
@@ -1086,7 +1188,7 @@ fn given_a_configured_model_should_set_it_after_session_new_and_before_the_first
 
     // when
     h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
-    let mut session = config_session("a/one", "build");
+    let mut session = config_session("a/one", "build", "default");
     session["sessionId"] = json!(SESSION);
     h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": session}));
 
@@ -1099,7 +1201,7 @@ fn given_a_configured_model_should_set_it_after_session_new_and_before_the_first
     );
     assert_eq!(h.snapshot().session.current_model.as_deref(), Some("a/one"));
 
-    h.answer(config_session("b/two", "build"));
+    h.answer(config_session_without_effort("b/two", "build"));
     assert_eq!(h.snapshot().session.current_model.as_deref(), Some("b/two"));
     assert_eq!(h.last_write()["method"], "session/prompt");
 }
@@ -1113,7 +1215,7 @@ fn given_a_mode_change_before_the_session_opens_should_send_it_once_it_is_open()
 
     // when
     h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
-    let mut session = config_session("a/one", "build");
+    let mut session = config_session("a/one", "build", "default");
     session["sessionId"] = json!(SESSION);
     h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": session}));
 
@@ -1426,7 +1528,9 @@ fn given_session_facts_while_loading_should_keep_them_and_drop_the_replayed_hist
         "content": {"type": "text", "text": "old reply"}}));
     h.update(json!({"sessionUpdate": "available_commands_update",
         "availableCommands": [{"name": "compact", "description": "Compact"}]}));
-    h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": config_session("a/one", "plan")}));
+    h.feed(
+        json!({"jsonrpc": "2.0", "id": 2, "result": config_session("a/one", "plan", "default")}),
+    );
 
     // then
     let s = h.snapshot();
@@ -1610,4 +1714,30 @@ fn given_reused_point_guard_rpc_ids_should_reject_stale_approvals_in_the_same_pr
         harness.driver.respond(&first, &decision),
         Err(crate::conversation::DriverError::UnknownRequest(_))
     ));
+}
+
+#[test]
+fn given_an_agent_that_lists_sessions_should_offer_the_list_sessions_action() {
+    // given
+    let mut h = Harness::new(options());
+    assert!(!h.driver.capabilities().list_sessions);
+    let initialize = h.last_write()["id"].clone();
+
+    // when
+    h.feed(json!({"jsonrpc":"2.0","id":initialize,"result":{
+        "protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}
+    }}));
+
+    // then
+    assert!(h.driver.capabilities().list_sessions);
+}
+
+#[test]
+fn given_an_agent_without_session_listing_should_not_offer_the_list_sessions_action() {
+    let mut h = Harness::new(options());
+    let initialize = h.last_write()["id"].clone();
+    h.feed(json!({"jsonrpc":"2.0","id":initialize,"result":{
+        "protocolVersion":1,"agentCapabilities":{"loadSession":true}
+    }}));
+    assert!(!h.driver.capabilities().list_sessions);
 }

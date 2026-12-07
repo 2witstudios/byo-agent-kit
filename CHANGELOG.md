@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Show and change reasoning effort through `SessionInfo::efforts` and `current_effort`, `Capabilities::set_effort` and `Driver::set_effort`. When a model change drops the selected effort from the offered list, the selection is cleared.
+- Show every rate-limit window an agent reports in `SessionInfo::rate_limits`. A window without the agent's own status counts as a warning from 80% use, and the most constrained window is mirrored into `rate_limit`.
+- Report what the agent is doing between replies, such as retrying, compacting or being rate-limited, through `Event::Activity` and `SessionInfo::activity`. The activity is cleared at every turn end.
+- Change agent-specific options through `SessionInfo::settings` and `Driver::set_setting`. List the order Shift+Tab steps through modes with `SessionInfo::mode_cycle`.
+- Run conversation actions with `ConversationAction`, `Driver::action` and `Effect::ActionResult`. The actions cover listing, opening and forking sessions, rewind and redo, stopping background tasks, context breakdowns, MCP reconnect and sign-in, review targets, implementing a plan, sharing, renaming, stats and saved permissions. Each family is gated by its own `Capabilities` flag, and `Capabilities::allows` checks an action. Forks open through `OpenOptions::fork`.
+- `NativeSession` is now serializable, and a `list_sessions` action returns what `Driver::list_sessions` reports. The ACP and Codex drivers report `Capabilities::list_sessions`.
+- Add transcript items for hooks, denied permissions, turn diffs, generated images and plan proposals. Subagent progress, reasoning summaries, per-message rewind choices, file diagnostics, web result snippets and the MCP server behind an elicitation are new fields.
+- Add `SessionInfo::rewind_options` and `background_tasks`.
+
 ## [0.1.0-alpha.2] · 2026-12-04
 
 ### Added

@@ -62,3 +62,31 @@ fn given_supported_agent_commands_should_open_the_protocol_through_the_same_api(
         );
     }
 }
+
+#[test]
+fn given_an_action_a_driver_does_not_implement_should_refuse_it_at_once() {
+    use byo_agent_kit::{ActionToken, ConversationAction, DriverError};
+    let mut driver = DriverKind::Claude.open(OpenOptions::default());
+
+    let refused = driver.action(ActionToken(1), &ConversationAction::Redo);
+
+    assert!(matches!(refused, Err(DriverError::Unsupported(_))));
+    assert!(!driver.capabilities().allows(&ConversationAction::Redo));
+}
+
+#[test]
+fn given_listed_native_sessions_should_answer_a_list_sessions_action_with_them() {
+    use byo_agent_kit::{ActionResult, NativeSession};
+    let result = ActionResult::Sessions {
+        sessions: vec![NativeSession {
+            id: "s1".into(),
+            cwd: "/work".into(),
+            label: "Fix the parser".into(),
+        }],
+    };
+
+    assert_eq!(
+        serde_json::to_value(&result).unwrap(),
+        json!({"type":"sessions","sessions":[{"id":"s1","cwd":"/work","label":"Fix the parser"}]})
+    );
+}

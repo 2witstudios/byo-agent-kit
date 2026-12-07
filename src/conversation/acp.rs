@@ -21,11 +21,11 @@ use super::driver::{
 /// protocol always accepts a cancelled outcome, so every request can be declined.
 const DECLINE: &str = "pu:decline";
 use super::{
-    Capabilities, CommandKind, Cost, Decision, Driver, DriverError, DriverKind, Effect, Event,
-    FailureKind, FileChange, FileChangeKind, Item, ItemBody, ItemStatus, ModeOption, ModelOption,
-    NoticeLevel, OpenOptions, OptionKind, PermissionMode, PlanEntry, PlanStatus, RequestKind,
-    RequestOption, RequestStatus, RuntimeRequest, SendIds, SessionCommand, SessionInfoUpdate,
-    Thread, TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage,
+    Capabilities, CommandKind, Cost, Decision, Driver, DriverError, DriverKind, Effect,
+    EffortOption, Event, FailureKind, FileChange, FileChangeKind, Item, ItemBody, ItemStatus,
+    ModeOption, ModelOption, NoticeLevel, OpenOptions, OptionKind, PermissionMode, PlanEntry,
+    PlanStatus, RequestKind, RequestOption, RequestStatus, RuntimeRequest, SendIds, SessionCommand,
+    SessionInfoUpdate, Thread, TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage,
 };
 
 /// The agent's own name for its compaction metadata (OpenCode).
@@ -59,6 +59,7 @@ enum Call {
 enum Setting {
     Model,
     Mode,
+    Effort,
 }
 
 impl Setting {
@@ -66,11 +67,12 @@ impl Setting {
         match self {
             Self::Model => "model",
             Self::Mode => "mode",
+            Self::Effort => "effort",
         }
     }
 }
 
-/// How the agent takes a model or mode change.
+/// How the agent takes a model, mode or effort change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Control {
     /// `session/set_config_option` with this config ID: the agent answers
@@ -148,8 +150,10 @@ pub struct AcpDriver {
     assistant_workspace_context: bool,
     model_control: Option<Control>,
     mode_control: Option<Control>,
+    effort_control: Option<Control>,
     models: Vec<ModelOption>,
     modes: Vec<ModeOption>,
+    efforts: Vec<EffortOption>,
     commands: Vec<SessionCommand>,
     usage: Usage,
     /// Model and mode changes asked for before the session was open.
@@ -213,8 +217,10 @@ impl AcpDriver {
             assistant_workspace_context: false,
             model_control: None,
             mode_control: None,
+            effort_control: None,
             models: Vec::new(),
             modes: Vec::new(),
+            efforts: Vec::new(),
             commands: Vec::new(),
             usage: Usage::default(),
             held_settings: Vec::new(),
@@ -520,6 +526,7 @@ impl AcpDriver {
         let body = if open.reasoning {
             ItemBody::Reasoning {
                 text: open.text.clone(),
+                summary: false,
             }
         } else {
             ItemBody::AssistantMessage {
@@ -779,6 +786,7 @@ impl AcpDriver {
                                 text,
                                 attachments: None,
                                 mentions: None,
+                                rewind: None,
                             },
                         ),
                     }));
@@ -895,15 +903,16 @@ impl AcpDriver {
     }
 
     /// The agent's `configOptions` (from `session/new`, `session/load`,
-    /// `session/set_config_option` or `config_option_update`). The `model`
-    /// and `mode` categories become the models and modes; other options,
-    /// such as the effort level, have no place in the session info.
+    /// `session/set_config_option` or `config_option_update`). The `model`,
+    /// `mode` and `thought_level` categories become the models, modes and
+    /// reasoning efforts (CONV-054).
     fn config_options(&mut self, options: &Value, out: &mut Vec<Effect>) {
         let Some(options) = options.as_array() else {
             return;
         };
         let mut update = SessionInfoUpdate::default();
         let mut current_model = None;
+        let mut saw_effort = false;
         for option in options {
             let category = match str_at(option, "category") {
                 "" => str_at(option, "id"),
@@ -912,6 +921,7 @@ impl AcpDriver {
             let setting = match category {
                 "model" => Setting::Model,
                 "mode" => Setting::Mode,
+                "thought_level" => Setting::Effort,
                 _ => continue,
             };
             let id = str_at(option, "id");
@@ -950,7 +960,28 @@ impl AcpDriver {
                     update.modes = Some(self.modes.clone());
                     update.current_mode = current;
                 }
+                Setting::Effort => {
+                    saw_effort = true;
+                    self.effort_control = Some(Control::Config(id.to_owned()));
+                    self.efforts = choices
+                        .into_iter()
+                        .map(|(id, label, description)| EffortOption {
+                            id,
+                            label,
+                            description,
+                        })
+                        .collect();
+                    update.efforts = Some(self.efforts.clone());
+                    update.current_effort = current;
+                }
             }
+        }
+        // A model option without an effort option: the new model has no
+        // variants, so the effort list is gone (CONV-054).
+        if update.models.is_some() && !saw_effort {
+            self.effort_control = None;
+            self.efforts.clear();
+            update.efforts = Some(Vec::new());
         }
         if update != SessionInfoUpdate::default() {
             out.push(session(update));
@@ -1026,6 +1057,12 @@ impl AcpDriver {
                     ..Default::default()
                 }));
             }
+            Setting::Effort => {
+                out.push(session(SessionInfoUpdate {
+                    current_effort: Some(value.to_owned()),
+                    ..Default::default()
+                }));
+            }
         }
     }
 
@@ -1072,6 +1109,7 @@ impl AcpDriver {
         let control = match setting {
             Setting::Model => self.model_control.clone(),
             Setting::Mode => self.mode_control.clone(),
+            Setting::Effort => self.effort_control.clone(),
         };
         if value.is_empty() {
             return Vec::new();
@@ -1088,6 +1126,10 @@ impl AcpDriver {
             return Vec::new();
         };
         let legacy_value = (control == Control::Legacy).then(|| value.to_owned());
+        if control == Control::Legacy && setting == Setting::Effort {
+            // The legacy RPCs have no effort form; nothing to send.
+            return Vec::new();
+        }
         let (method, params) = match (control, setting) {
             (Control::Config(config_id), _) => (
                 "session/set_config_option",
@@ -1101,6 +1143,7 @@ impl AcpDriver {
                 "session/set_mode",
                 json!({"sessionId": session_id, "modeId": value}),
             ),
+            (Control::Legacy, Setting::Effort) => unreachable!("handled above"),
         };
         let call = Call::Setting {
             setting,
@@ -1121,6 +1164,13 @@ impl AcpDriver {
     /// agent's own control. Shown once the agent confirms it.
     pub fn set_mode(&mut self, mode: &str) -> Vec<Effect> {
         self.setting(Setting::Mode, mode, false)
+    }
+
+    /// Change the reasoning effort through the agent's own control
+    /// (`session/set_config_option {configId: effort}`). Shown once the
+    /// agent confirms it.
+    pub fn set_effort(&mut self, effort: &str) -> Vec<Effect> {
+        self.setting(Setting::Effort, effort, false)
     }
 
     /// Run the agent's own `compact` command, when it lists one. It is
@@ -1855,6 +1905,8 @@ impl AcpDriver {
                 .unwrap_or_default(),
             questions: Vec::new(),
             status: RequestStatus::Pending,
+            server: None,
+            url: None,
         };
         let mut request = request;
         let cancel_option =
@@ -1931,6 +1983,8 @@ impl AcpDriver {
             options: Vec::new(),
             questions: form.questions(),
             status: RequestStatus::Pending,
+            server: None,
+            url: None,
         };
         out.push(Effect::event(Event::Request {
             request: request.clone(),
@@ -1960,14 +2014,17 @@ impl Driver for AcpDriver {
             approvals: true,
             questions: self.options.require_exact_resume,
             resume: self.can_load,
+            list_sessions: self.can_list,
             set_model: self.model_control.is_some(),
             set_mode: self.mode_control.is_some(),
+            set_effort: self.effort_control.is_some(),
             attachments: self.prompt_image,
             // A second prompt while one runs is refused: messages queue.
             steer: false,
             native_follow_up: self.native_follow_up,
             compact: self.commands.iter().any(|c| c.name == "compact"),
             cost: self.usage.cost.is_some(),
+            ..Default::default()
         }
     }
 
@@ -2155,6 +2212,7 @@ impl Driver for AcpDriver {
                 text: message.text.clone(),
                 attachments: (!message.attachments.is_empty()).then(|| message.attachments.clone()),
                 mentions: (!message.mentions.is_empty()).then(|| message.mentions.clone()),
+                rewind: None,
             },
         );
         item.sender.clone_from(&message.sender);
@@ -2180,6 +2238,10 @@ impl Driver for AcpDriver {
 
     fn set_mode(&mut self, mode: &str) -> Result<Vec<Effect>, DriverError> {
         Ok(AcpDriver::set_mode(self, mode))
+    }
+
+    fn set_effort(&mut self, effort: &str) -> Result<Vec<Effect>, DriverError> {
+        Ok(AcpDriver::set_effort(self, effort))
     }
 
     fn compact(&mut self) -> Result<Vec<Effect>, DriverError> {
@@ -2526,6 +2588,7 @@ fn tool_item(id: &str, tool: &Tool) -> Item {
                         },
                         diff: replace_diff(old.unwrap_or(""), new),
                         hunks: Vec::new(),
+                        diagnostics: Vec::new(),
                     }
                 })
                 .collect();
@@ -2546,6 +2609,7 @@ fn tool_item(id: &str, tool: &Tool) -> Item {
                     },
                     diff: replace_diff(old, new),
                     hunks: Vec::new(),
+                    diagnostics: Vec::new(),
                 });
             }
             ItemBody::FileChange { changes }
