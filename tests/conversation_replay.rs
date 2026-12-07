@@ -98,6 +98,12 @@ impl Replay {
                             continue;
                         }
                     }
+                    if self.driver.kind() == DriverKind::Codex && frame["method"] == "config/read" {
+                        // These captures predate the config read for Plan's
+                        // effort (`codex-config` records it); left unanswered.
+                        self.writes.push(frame);
+                        continue;
+                    }
                     self.writes.push(frame.clone());
                     self.unmatched.push_back(frame);
                 }

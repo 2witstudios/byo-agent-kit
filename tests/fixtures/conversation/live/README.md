@@ -13,6 +13,7 @@ Recorded 2026-12-06 with `codex-cli 0.173.0` by a scripted client sending `initi
 | `codex-status` | MOCK PROVIDER | both rate-limit windows, sparse null updates, stream-drop retry, a 429 usage limit, compaction, `configWarning` |
 | `codex-summary` | MOCK PROVIDER | `summary` detailed / none / auto / concise and the reasoning summary deltas |
 | `codex-sessions` | MOCK PROVIDER | `thread/name/set`, `thread/list`, `thread/fork`, `thread/revert` (files not restored), `deprecationNotice` |
+| `codex-config` | MOCK PROVIDER (no model turn) | `config/read {cwd}` with `plan_mode_reasoning_effort = "high"`, then (after `restart`) unset → `null` |
 | `codex-plan` | MOCK PROVIDER | Plan `collaborationMode`, `requestUserInput` round trip, the `plan` item; "Implement the plan." in Default; multi-file `turn/diff/updated` |
 | `codex-review` | MOCK PROVIDER | `review/start` baseBranch and commit, review-mode items, detached delivery rejected |
 | `codex-review-targets` | MOCK PROVIDER | `review/start` uncommittedChanges ("current changes") and custom instructions, each run inline to `turn/completed` |

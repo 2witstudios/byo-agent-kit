@@ -57,12 +57,13 @@ use super::{
 
 /// What the driver asks Codex about the session once its thread is open,
 /// in the order it asks.
-const SESSION_READS: [&str; 5] = [
+const SESSION_READS: [&str; 6] = [
     "model/list",
     "skills/list",
     "account/read",
     "account/rateLimits/read",
     "mcpServerStatus/list",
+    "config/read",
 ];
 
 const MAX_NATIVE_HISTORY_TURNS: usize = 1000;
@@ -117,6 +118,8 @@ enum Read {
     Account,
     RateLimits,
     Mcp,
+    /// The effective config, for Plan's effort (`plan_mode_reasoning_effort`).
+    Config,
 }
 
 /// Model and mode changes waiting for the next turn.
@@ -292,6 +295,8 @@ pub struct CodexDriver {
     /// An effort chosen while in Plan. Plan keeps its own effort, as
     /// Codex's TUI does, so the chat's returns on leaving Plan.
     plan_effort: Option<String>,
+    /// The user's `plan_mode_reasoning_effort`, as `config/read` reports it.
+    configured_plan_effort: Option<String>,
     /// Plan proposals shown, which `implement_plan` can approve.
     proposals: HashSet<String>,
     /// The thread's service tier and reasoning summary, as Codex last said.
@@ -372,6 +377,7 @@ impl CodexDriver {
             ledger: Ledger::default(),
             work_mode: None,
             plan_effort: None,
+            configured_plan_effort: None,
             activity: None,
             retry_turn: None,
             reviewing: false,
@@ -1539,12 +1545,16 @@ impl CodexDriver {
             .or_else(|| model.and_then(|model| self.effort_for(model)))
     }
 
-    /// The effort a Plan turn runs at: one chosen in Plan, else Codex's
-    /// Plan preset (`plan_mode_reasoning_effort`, medium unless configured;
-    /// the TUI prints "Model changed to … medium for Plan mode"), else the
-    /// model's default when the model does not take it.
+    /// The effort a Plan turn runs at: one chosen in Plan, else the user's
+    /// `plan_mode_reasoning_effort` from `config/read`, else Codex's Plan
+    /// preset, medium (the TUI prints "Model changed to … medium for Plan
+    /// mode"), or the model's default when the model does not take medium.
     fn plan_effort_for(&self, model: Option<&str>) -> Option<String> {
-        if let Some(effort) = &self.plan_effort {
+        if let Some(effort) = self
+            .plan_effort
+            .as_ref()
+            .or(self.configured_plan_effort.as_ref())
+        {
             return Some(effort.clone());
         }
         match model.and_then(|model| self.models.iter().find(|info| info.id == model)) {
@@ -2123,6 +2133,7 @@ impl CodexDriver {
         out.push(self.read(Read::Account, SESSION_READS[2], json!({})));
         out.push(self.read(Read::RateLimits, SESSION_READS[3], Value::Null));
         out.push(self.read(Read::Mcp, SESSION_READS[4], json!({})));
+        out.push(self.read(Read::Config, SESSION_READS[5], json!({"cwd": cwd})));
         if self
             .options
             .agent_version
@@ -2427,6 +2438,20 @@ impl CodexDriver {
                 };
                 self.limits = Limits::default();
                 self.merge_limits(snapshot, out);
+            }
+            Read::Config => {
+                // Codex 0.173 has no config-file profiles (`--profile` only),
+                // so the top-level key is what its TUI uses.
+                self.configured_plan_effort = result["config"]["plan_mode_reasoning_effort"]
+                    .as_str()
+                    .map(str::to_owned);
+                if self.configured_plan_effort.is_some() && self.selected_mode() == Some(Mode::Plan)
+                {
+                    out.push(self.session(SessionInfoUpdate {
+                        current_effort: self.plan_effort_for(self.next_model()),
+                        ..Default::default()
+                    }));
+                }
             }
             Read::Mcp => {
                 for server in result["data"].as_array().into_iter().flatten() {

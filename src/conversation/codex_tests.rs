@@ -16,6 +16,29 @@ const IMAGE: &str = include_str!("../../tests/fixtures/conversation/live/codex-i
 const SETTINGS: &str = include_str!("../../tests/fixtures/conversation/live/codex-settings.ndjson");
 const SUMMARY: &str = include_str!("../../tests/fixtures/conversation/live/codex-summary.ndjson");
 const PLAN_CAPTURE: &str = include_str!("../../tests/fixtures/conversation/live/codex-plan.ndjson");
+/// `config/read` with `plan_mode_reasoning_effort = "high"`, then unset
+/// (mock-provider homes, Codex 0.173, no model turn; `m14_config_plan_effort.py`).
+const CONFIG_CAPTURE: &str =
+    include_str!("../../tests/fixtures/conversation/live/codex-config.ndjson");
+
+/// The recorded `config/read` result for the run labelled `label`.
+fn recorded_config(label: &str) -> Value {
+    let lines: Vec<Value> = frames(CONFIG_CAPTURE).collect();
+    let at = lines
+        .iter()
+        .position(|line| {
+            line["note"]
+                .as_str()
+                .is_some_and(|note| note.ends_with(label))
+        })
+        .expect("a recorded config/read");
+    let id = lines[at + 1]["frame"]["id"].clone();
+    lines[at + 1..]
+        .iter()
+        .find(|line| line["dir"] == "in" && line["frame"]["id"] == id)
+        .expect("its result")["frame"]["result"]
+        .clone()
+}
 const REVIEW: &str = include_str!("../../tests/fixtures/conversation/live/codex-review.ndjson");
 const REVIEW_TARGETS: &str =
     include_str!("../../tests/fixtures/conversation/live/codex-review-targets.ndjson");
@@ -77,6 +100,11 @@ struct Replay {
     // The captures used integer IDs for metadata reads. Maintain the correlation
     // of each recorded request and result while comparing the full frame.
     ids: HashMap<String, Value>,
+    /// What `config/read` answers. The other captures predate the read, so
+    /// the harness answers it with a recorded config instead of queueing it.
+    config: Value,
+    /// The `config/read` params the driver sent.
+    config_reads: Vec<Value>,
 }
 
 impl Replay {
@@ -100,6 +128,8 @@ impl Replay {
             conversation,
             writes: VecDeque::new(),
             ids: HashMap::new(),
+            config: recorded_config("plan_mode_reasoning_effort unset"),
+            config_reads: Vec::new(),
         };
         replay.apply(effects);
         replay
@@ -115,6 +145,11 @@ impl Replay {
                 | Effect::NativeGoalRead { .. }
                 | Effect::NativeHistory { .. }
                 | Effect::ActionResult { .. } => {}
+                Effect::Write(frame) if frame["method"] == "config/read" => {
+                    self.config_reads.push(frame["params"].clone());
+                    let result = self.config.clone();
+                    self.feed(json!({"id": frame["id"], "result": result}));
+                }
                 Effect::Write(frame) => {
                     self.writes.push_back(frame);
                 }
@@ -2744,6 +2779,45 @@ fn given_plan_mode_should_run_at_codexs_plan_effort_and_restore_the_chats_on_lea
         "high"
     );
     assert_eq!(turn["params"]["effort"], "high");
+}
+
+#[test]
+fn given_a_configured_plan_mode_effort_should_run_plan_at_it_as_codexs_tui_does() {
+    // Codex reads `plan_mode_reasoning_effort` from the user's config; the
+    // driver asks `config/read` for it once the thread is open.
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.config = recorded_config("plan_mode_reasoning_effort = high");
+    let configured = replay.config["config"]["plan_mode_reasoning_effort"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    replay.play(STARTUP);
+
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some(configured.as_str())
+    );
+    replay.text("Plan a test for add()");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(
+        turn["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        configured
+    );
+}
+
+#[test]
+fn given_an_open_thread_should_read_codexs_config_for_plans_effort() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    // Once, with the chat's cwd so project layers count, as recorded.
+    let recorded = frames(CONFIG_CAPTURE)
+        .find(|line| line["dir"] == "out" && line["frame"]["method"] == "config/read")
+        .unwrap()["frame"]["params"]
+        .clone();
+    assert_eq!(recorded["cwd"], "/work");
+    assert_eq!(replay.config_reads, [recorded]);
 }
 
 #[test]
