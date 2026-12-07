@@ -793,7 +793,7 @@ fn given_codex_error_kinds_should_tell_a_usage_limit_from_a_sign_in_failure() {
 /// by a scripted client rather than the drivers: see `live/README.md`. They
 /// hold requests today's drivers do not send yet, so they are checked for
 /// shape and scrubbing and folded through the drivers, not replayed exactly.
-const LIVE: [(&str, DriverKind, &str); 40] = [
+const LIVE: [(&str, DriverKind, &str); 41] = [
     (
         "claude-startup",
         DriverKind::Claude,
@@ -993,6 +993,11 @@ const LIVE: [(&str, DriverKind, &str); 40] = [
         "opencode-fork",
         DriverKind::Acp,
         include_str!("fixtures/conversation/live/opencode-fork.ndjson"),
+    ),
+    (
+        "opencode-skills",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-skills.ndjson"),
     ),
 ];
 

@@ -2977,3 +2977,19 @@ fn given_no_lsp_diagnostics_after_an_opencode_edit_should_show_none() {
     // then
     assert!(changes[0].diagnostics.is_empty());
 }
+
+const SKILLS: &str = include_str!("../../tests/fixtures/conversation/live/opencode-skills.ndjson");
+
+#[test]
+fn given_opencode_2_1_3_with_a_project_skill_should_list_only_its_commands() {
+    // given / when: opencode-skills, a repo with `.opencode/skills/greet-friend`
+    // and `.opencode/command/tz.md`. 2.1.3 lists commands only; its skills
+    // never reach ACP (1.19.6 listed them as plain commands, unmarked).
+    let h = fold(SKILLS);
+
+    // then
+    let commands = &h.snapshot().session.commands;
+    assert!(commands.iter().any(|c| c.name == "tz"));
+    assert!(!commands.iter().any(|c| c.name == "greet-friend"));
+    assert!(commands.iter().all(|c| c.kind == CommandKind::Command));
+}
