@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 use serde_json::Value;
 
 use super::{
-    Attachment, Capabilities, Decision, DriverKind, Event, Item, ItemBody, ItemStatus, Mention,
-    UserMessage,
+    ActionReply, ActionToken, Attachment, Capabilities, ConversationAction, Decision, DriverKind,
+    Event, Item, ItemBody, ItemStatus, Mention, SessionOrigin, UserMessage,
 };
 
 #[derive(serde::Serialize)]
@@ -186,6 +186,11 @@ pub struct OpenOptions {
     pub agent_version: Option<String>,
     /// Host-provided workspace guidance. Drivers opt in through native channels.
     pub workspace_instructions: Option<String>,
+    /// Set when this chat was made by a `fork` action and has no session of
+    /// its own yet: open a copy of `resume` (cut where it says) instead of
+    /// `resume` itself. Only a driver reporting `Capabilities::fork` is
+    /// handed one.
+    pub fork: Option<SessionOrigin>,
 }
 
 /// IDs the engine assigns to a submitted message and the turn it starts.
@@ -195,7 +200,10 @@ pub struct SendIds {
     pub turn_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One of the agent's own sessions: what [`Driver::list_sessions`] reports
+/// and what a `list_sessions` action returns.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct NativeSession {
     pub id: String,
     pub cwd: String,
@@ -239,6 +247,13 @@ pub enum Effect {
         message_id: String,
         outcome: super::SteerOutcome,
         fallback: bool,
+    },
+    /// The answer to the action handed over with `token`
+    /// ([`Driver::action`]), now or once the agent replied. An `Err` is a
+    /// message for the person, such as the agent's own error.
+    ActionResult {
+        token: ActionToken,
+        result: Result<ActionReply, String>,
     },
 }
 
@@ -384,6 +399,10 @@ pub trait Driver: Send {
     fn set_mode(&mut self, _mode: &str) -> Result<Vec<Effect>, DriverError> {
         Err(DriverError::Unsupported("changing the mode"))
     }
+    /// Change the reasoning effort (`Capabilities::set_effort`).
+    fn set_effort(&mut self, _effort: &str) -> Result<Vec<Effect>, DriverError> {
+        Err(DriverError::Unsupported("changing the effort"))
+    }
     /// Hand a message the driver holds (its message ID) to the agent now,
     /// into or ahead of the running turn (`Capabilities::steer`).
     fn send_now(&mut self, _queued_id: &str) -> Result<Vec<Effect>, DriverError> {
@@ -428,6 +447,23 @@ pub trait Driver: Send {
     /// Compact the conversation (`Capabilities::compact`).
     fn compact(&mut self) -> Result<Vec<Effect>, DriverError> {
         Err(DriverError::Unsupported("compacting"))
+    }
+    /// Change one of `SessionInfo::settings`. The host has checked the
+    /// setting exists and takes `value`.
+    fn set_setting(&mut self, _id: &str, _value: &str) -> Result<Vec<Effect>, DriverError> {
+        Err(DriverError::Unsupported("changing this setting"))
+    }
+    /// Start an action (`Capabilities::allows`). Answer it with
+    /// [`Effect::ActionResult`] carrying `token`, in the returned effects or
+    /// later from [`handle`](Self::handle) when the agent replies. The host
+    /// gives up after a timeout, so an answer that never comes is reported,
+    /// not waited on forever. An `Err` here refuses it at once.
+    fn action(
+        &mut self,
+        _token: ActionToken,
+        _action: &ConversationAction,
+    ) -> Result<Vec<Effect>, DriverError> {
+        Err(DriverError::Unsupported("this action"))
     }
 }
 
@@ -493,6 +529,7 @@ impl Turns {
                 text: text.to_owned(),
                 attachments,
                 mentions,
+                rewind: None,
             },
             parent_item_id: None,
             sender: None,
@@ -754,6 +791,14 @@ mod tests {
             Err(DriverError::Unsupported(_))
         ));
         assert!(matches!(driver.compact(), Err(DriverError::Unsupported(_))));
+        assert!(matches!(
+            driver.set_setting("fast_mode", "true"),
+            Err(DriverError::Unsupported(_))
+        ));
+        assert!(matches!(
+            driver.action(ActionToken(1), &ConversationAction::ListSessions),
+            Err(DriverError::Unsupported(_))
+        ));
     }
 
     #[test]

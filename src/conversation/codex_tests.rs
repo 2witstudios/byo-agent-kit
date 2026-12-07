@@ -90,7 +90,8 @@ impl Replay {
                 | Effect::ControlComplete { .. }
                 | Effect::NativeSessions { .. }
                 | Effect::NativeGoalRead { .. }
-                | Effect::NativeHistory { .. } => {}
+                | Effect::NativeHistory { .. }
+                | Effect::ActionResult { .. } => {}
                 Effect::Write(frame) => {
                     self.writes.push_back(frame);
                 }
@@ -1115,6 +1116,77 @@ fn given_a_new_choice_during_turn_start_should_apply_it_to_the_following_turn() 
 }
 
 #[test]
+fn given_codex_effort_changes_should_stage_them_and_send_the_next_turn() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    // Codex's own model list: which models take which efforts.
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let effects = replay.driver.read(Read::Models, "model/list", json!({}));
+    let Effect::Write(request) = effects else {
+        panic!("model list request")
+    };
+    replay.feed(json!({"id": request["id"], "result": {"data": [
+        {"id": "reasoning", "supportedReasoningEfforts": [
+            {"reasoningEffort": "low"}, {"reasoningEffort": "high"}
+        ], "defaultReasoningEffort": "medium"},
+        {"id": "plain", "inputModalities": ["text"]},
+    ]}}));
+    // The current model has no effort list until one that does is chosen.
+    assert!(!replay.snapshot().capabilities.set_effort);
+
+    let effects = replay.driver.set_model("reasoning").unwrap();
+    replay.apply(effects);
+    assert!(replay.snapshot().capabilities.set_effort);
+    let efforts: Vec<String> = {
+        let snapshot = replay.snapshot();
+        snapshot
+            .session
+            .efforts
+            .iter()
+            .map(|e| e.id.clone())
+            .collect()
+    };
+    assert_eq!(efforts, ["low", "high"]);
+
+    // An effort the model did not list is refused without staging.
+    assert!(replay.driver.set_effort("max").is_err());
+    let effects = replay.driver.set_effort("high").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("high"),
+        "the staged selection shows at once"
+    );
+    assert!(replay.writes.is_empty());
+
+    replay.text("think hard");
+    let first = replay.writes.pop_front().unwrap();
+    assert_eq!(first["method"], "turn/start");
+    assert_eq!(first["params"]["effort"], "high");
+
+    // Applied once the turn starts; a switch to a model without efforts
+    // clears the list and resets the effort to what it runs with.
+    replay.feed(json!({"id": first["id"], "result": {"turn": {"id": "first"}}}));
+    replay.feed(json!({"method": "turn/completed", "params": {
+        "threadId": thread, "turn": {"id": "first", "status": "completed"}
+    }}));
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("high")
+    );
+
+    let effects = replay.driver.set_model("plain").unwrap();
+    replay.apply(effects);
+    let session = &replay.snapshot().session;
+    assert!(session.efforts.is_empty(), "no effort list for this model");
+    assert!(!replay.snapshot().capabilities.set_effort);
+    replay.text("no effort now");
+    let second = replay.writes.pop_front().unwrap();
+    assert_eq!(second["params"]["model"], "plain");
+    assert!(second["params"].get("effort").is_none());
+}
+
+#[test]
 fn given_configured_sandboxes_should_keep_the_outbound_policy_after_mode_changes() {
     use crate::conversation::driver::CodexSandbox;
 
@@ -1406,4 +1478,10 @@ fn given_a_compact_slash_submission_should_keep_its_assigned_turn_for_the_native
             .iter()
             .any(|item| item.id == "compact-message")
     );
+}
+
+#[test]
+fn given_codex_should_offer_the_list_sessions_action_its_thread_list_serves() {
+    let driver = CodexDriver::new(OpenOptions::default());
+    assert!(driver.capabilities().list_sessions);
 }

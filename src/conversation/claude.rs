@@ -297,6 +297,7 @@ impl ClaudeDriver {
                 text: text.clone(),
                 attachments: (!message.attachments.is_empty()).then(|| message.attachments.clone()),
                 mentions: (!message.mentions.is_empty()).then(|| message.mentions.clone()),
+                rewind: None,
             },
         );
         item.sender.clone_from(&message.sender);
@@ -562,10 +563,17 @@ impl ClaudeDriver {
             current_model: keep_some(update.current_model, &s.current_model),
             modes: keep(update.modes, &s.modes),
             current_mode: keep_some(update.current_mode, &s.current_mode),
+            efforts: keep(update.efforts, &s.efforts),
+            current_effort: keep_some(update.current_effort, &s.current_effort),
             usage: keep_some(update.usage, &s.usage),
             rate_limit: keep_some(update.rate_limit, &s.rate_limit),
             mcp_servers: keep(update.mcp_servers, &s.mcp_servers),
             account: keep_some(update.account, &s.account),
+            rate_limits: None,
+            settings: None,
+            mode_cycle: None,
+            rewind_options: None,
+            background_tasks: None,
         };
         if self.session.merge(&changed) {
             out.push(Effect::event(Event::SessionInfo {
@@ -1322,6 +1330,8 @@ impl ClaudeDriver {
                 item.body = ItemBody::Subagent {
                     title: str_at(frame, "description").to_owned(),
                     agent: (!agent.is_empty()).then(|| agent.to_owned()),
+                    progress: None,
+                    duration_ms: None,
                 };
                 item.started_at_ms = written_at(frame).or(item.started_at_ms);
                 self.subagents.insert(tool_use_id, item.clone());
@@ -1525,6 +1535,8 @@ impl ClaudeDriver {
             options,
             questions,
             status: RequestStatus::Pending,
+            server: None,
+            url: None,
         };
         out.push(Effect::event(Event::Request {
             request: request.clone(),
@@ -1677,11 +1689,15 @@ impl Driver for ClaudeDriver {
             resume: true,
             set_model: true,
             set_mode: true,
+            // Claude's initialize.models carries supportsEffort, but no
+            // capture has proven an effort change over stream-json (CONV-025).
+            set_effort: false,
             attachments: true,
             steer: self.steer,
             native_follow_up: self.native_follow_up,
             compact: true,
             cost: true,
+            ..Default::default()
         }
     }
 
@@ -2109,7 +2125,10 @@ fn not_queued(id: &str) -> DriverError {
 
 fn message_body(text: String, reasoning: bool) -> ItemBody {
     if reasoning {
-        ItemBody::Reasoning { text }
+        ItemBody::Reasoning {
+            text,
+            summary: false,
+        }
     } else {
         ItemBody::AssistantMessage { text }
     }
@@ -2126,6 +2145,7 @@ fn withdrawn(message: &Outgoing) -> Effect {
                 text: message.text.clone(),
                 attachments: None,
                 mentions: None,
+                rewind: None,
             },
         ),
     })
@@ -2368,6 +2388,7 @@ fn web_results(detail: &Value) -> Vec<WebResult> {
             found.push(WebResult {
                 title: str_at(v, "title").to_owned(),
                 url: url.to_owned(),
+                snippet: None,
             });
         }
     };
@@ -2401,6 +2422,7 @@ fn tool_item(id: &str, call: &ToolCall, status: ItemStatus, output: &str, detail
             kind,
             diff,
             hunks: hunks.clone(),
+            diagnostics: Vec::new(),
         }
     };
     let body = match call.name.as_str() {
@@ -2467,6 +2489,8 @@ fn tool_item(id: &str, call: &ToolCall, status: ItemStatus, output: &str, detail
             ItemBody::Subagent {
                 title: str_at(input, "description").to_owned(),
                 agent: (!agent.is_empty()).then(|| agent.to_owned()),
+                progress: None,
+                duration_ms: None,
             }
         }
         name => ItemBody::Tool {
