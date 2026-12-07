@@ -445,6 +445,7 @@ impl ClaudeDriver {
         });
         let mut out = Vec::new();
         self.pump(&mut out);
+        self.note_shown(&out);
         Ok(out)
     }
 
@@ -958,6 +959,7 @@ impl ClaudeDriver {
                 out.push(Effect::event(Event::Unqueued {
                     id: uuid.to_owned(),
                 }));
+                self.forget_sent(uuid);
                 out.push(withdrawn(&message));
                 self.pump(out);
             }
@@ -994,6 +996,7 @@ impl ClaudeDriver {
             },
             fallback: false,
         });
+        self.sent_joined(&message_id, &turn_id);
         if let Some(mut item) = message.steered_item.take() {
             item.turn_id = Some(turn_id);
             out.push(Effect::event(Event::Item { item }));
@@ -1689,6 +1692,7 @@ impl ClaudeDriver {
         let Some(turn_id) = self.turns.finish() else {
             return;
         };
+        let ended = turn_id.clone();
         let failed =
             frame["is_error"].as_bool().unwrap_or(false) || str_at(frame, "subtype") != "success";
         let limited = self.limit.is_some_and(|(refused, _)| refused);
@@ -1740,7 +1744,7 @@ impl ClaudeDriver {
             error,
             usage: turn_usage,
         }));
-        self.parity_turn_ended(frame, out);
+        self.parity_turn_ended(frame, &ended, out);
         if let Some(at) = self
             .handed
             .iter()
@@ -2215,12 +2219,15 @@ impl Driver for ClaudeDriver {
         // Messages still waiting were never given to the agent, or never
         // started: say so, rather than leave them looking as if they will run.
         let mut unsent: Vec<(String, Option<String>)> = Vec::new();
-        for message in self.handed.drain(..) {
+        let handed: Vec<_> = self.handed.drain(..).collect();
+        for message in handed {
+            self.forget_sent(&message.ids.message_id);
             if message.steered_item.is_some() {
                 continue;
             }
             unsent.push((message.ids.turn_id, Some(message.ids.message_id)));
         }
+        self.abandon_asks(&reason, &mut out);
         for message in self.held.drain(..) {
             unsent.push((
                 message.ids.turn_id,

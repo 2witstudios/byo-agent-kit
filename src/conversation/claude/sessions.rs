@@ -39,20 +39,25 @@ pub fn project_folder(cwd: &str) -> String {
         .collect()
 }
 
-/// The folder holding `cwd`'s sessions, if Claude Code made one.
-fn project_dir(config_dir: &Path, cwd: &str) -> Option<PathBuf> {
+/// The folders that may hold `cwd`'s sessions. A long name is cut and given
+/// a hash suffix, so several working directories can share its prefix:
+/// `shared` says their sessions must be checked against `cwd`.
+fn project_dirs(config_dir: &Path, cwd: &str) -> (Vec<PathBuf>, bool) {
     let projects = config_dir.join("projects");
     let name = project_folder(cwd);
     if name.len() <= LONGEST_NAME {
         let dir = projects.join(&name);
-        return dir.is_dir().then_some(dir);
+        return (dir.is_dir().then_some(dir).into_iter().collect(), false);
     }
     let prefix = format!("{}-", &name[..LONGEST_NAME]);
-    fs::read_dir(&projects)
-        .ok()?
+    let dirs = fs::read_dir(&projects)
+        .into_iter()
+        .flatten()
         .filter_map(Result::ok)
-        .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
         .map(|entry| entry.path())
+        .collect();
+    (dirs, true)
 }
 
 /// Claude Code's sessions for `cwd`, newest first. A folder Claude Code never
@@ -62,16 +67,28 @@ pub fn list_sessions(config_dir: &Path, cwd: &str) -> std::io::Result<Vec<Native
     let real = fs::canonicalize(cwd)
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| cwd.to_owned());
-    let Some(dir) = project_dir(config_dir, &real).or_else(|| project_dir(config_dir, cwd)) else {
-        return Ok(Vec::new());
-    };
+    let (mut dirs, mut shared) = project_dirs(config_dir, &real);
+    if dirs.is_empty() {
+        (dirs, shared) = project_dirs(config_dir, cwd);
+    }
     let mut found: Vec<(SystemTime, NativeSession)> = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in dirs
+        .iter()
+        .map(fs::read_dir)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+    {
         let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") || !path.is_file() {
             continue;
         }
-        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+        // The ID goes to `--resume`: never one that reads as a flag.
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|id| !id.is_empty() && !id.starts_with('-'))
+        else {
             continue;
         };
         let modified = fs::metadata(&path)
@@ -81,7 +98,9 @@ pub fn list_sessions(config_dir: &Path, cwd: &str) -> std::io::Result<Vec<Native
             Ok(file) => file,
             Err(_) => continue,
         };
-        if let Some(mut session) = read_session(id, &real, BufReader::new(file)) {
+        if let Some(mut session) = read_session(id, &real, BufReader::new(file))
+            && (!shared || session.cwd == real || session.cwd == cwd)
+        {
             session.updated_at_ms = modified
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .ok()
@@ -288,6 +307,66 @@ mod tests {
             .as_millis() as i64;
         assert_eq!(sessions[0].updated_at_ms, Some(modified));
         assert!(sessions[0].updated_at_ms > sessions[1].updated_at_ms);
+    }
+
+    #[test]
+    fn given_long_cwds_sharing_a_folder_prefix_should_list_only_this_ones_sessions() {
+        // given: two working directories whose folder names agree for the
+        // first 200 characters, each with a session.
+        let config = tempfile::tempdir().unwrap();
+        let base = format!("/w/{}", "a".repeat(220));
+        let (mine, theirs) = (format!("{base}/one"), format!("{base}/two"));
+        let prefix = &project_folder(&mine)[..LONGEST_NAME];
+        for (hash, cwd, title) in [("h1", &theirs, "Theirs"), ("h2", &mine, "Mine")] {
+            let dir = config
+                .path()
+                .join("projects")
+                .join(format!("{prefix}-{hash}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join(format!("{hash}.jsonl")),
+                format!(
+                    r#"{{"type":"user","cwd":"{cwd}","timestamp":"2026-12-07T04:46:21.159Z","message":{{"content":"{title}"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+
+        // when
+        let sessions = list_sessions(config.path(), &mine).unwrap();
+
+        // then
+        let labels: Vec<&str> = sessions.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["Mine"]);
+        // Its ages come with it: the first prompt and the transcript's mtime.
+        assert_eq!(sessions[0].created_at_ms, Some(1_796_618_781_159));
+        assert!(sessions[0].updated_at_ms.is_some_and(|at| at > 0));
+    }
+
+    #[test]
+    fn given_a_transcript_named_like_a_flag_should_not_list_it() {
+        // given
+        let config = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let cwd = cwd.to_string_lossy();
+        let dir = config.path().join("projects").join(project_folder(&cwd));
+        fs::create_dir_all(&dir).unwrap();
+        for id in ["--dangerously-skip-permissions", "ok"] {
+            fs::write(
+                dir.join(format!("{id}.jsonl")),
+                r#"{"type":"custom-title","customTitle":"T"}"#,
+            )
+            .unwrap();
+        }
+
+        // when
+        let sessions = list_sessions(config.path(), &cwd).unwrap();
+
+        // then
+        let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["ok"]);
+        assert!(sessions[0].updated_at_ms.is_some_and(|at| at > 0));
     }
 
     #[test]
