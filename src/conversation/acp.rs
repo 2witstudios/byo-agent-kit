@@ -1923,6 +1923,12 @@ impl AcpDriver {
                                 id: session["sessionId"].as_str()?.to_owned(),
                                 cwd: session["cwd"].as_str()?.to_owned(),
                                 label: str_at(session, "title").to_owned(),
+                                // ACP's `SessionInfo` has an ISO 8601 `updatedAt` only.
+                                updated_at_ms: session["updatedAt"]
+                                    .as_str()
+                                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                                    .map(|at| at.timestamp_millis()),
+                                created_at_ms: None,
                             })
                         })
                         .collect()),

@@ -82,12 +82,19 @@ fn given_listed_native_sessions_should_answer_a_list_sessions_action_with_them()
             id: "s1".into(),
             cwd: "/work".into(),
             label: "Fix the parser".into(),
+            updated_at_ms: Some(1_796_618_781_159),
+            created_at_ms: None,
         }],
     };
 
+    // An unknown time is left out.
+    let wire = json!({"type":"sessions","sessions":[
+        {"id":"s1","cwd":"/work","label":"Fix the parser","updated_at_ms":1_796_618_781_159_i64}
+    ]});
+    assert_eq!(serde_json::to_value(&result).unwrap(), wire);
     assert_eq!(
-        serde_json::to_value(&result).unwrap(),
-        json!({"type":"sessions","sessions":[{"id":"s1","cwd":"/work","label":"Fix the parser"}]})
+        serde_json::from_value::<ActionResult>(wire).unwrap(),
+        result
     );
 }
 

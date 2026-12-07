@@ -15,7 +15,7 @@ use crate::conversation::{
     OptionKind, PreparedAttachment, SendIds, SessionOrigin, Snapshot, Thread, TokenCounts,
     TurnStatus, UserMessage,
 };
-use crate::conversation::{Diagnostic, DiagnosticSeverity, FileChange};
+use crate::conversation::{Diagnostic, DiagnosticSeverity, FileChange, NativeSession};
 
 const STARTUP: &str =
     include_str!("../../tests/fixtures/conversation/live/opencode-startup.ndjson");
@@ -2031,6 +2031,58 @@ fn given_an_agent_that_lists_sessions_should_offer_the_list_sessions_action() {
 
     // then
     assert!(h.driver.capabilities().list_sessions);
+}
+
+#[test]
+fn given_a_session_list_should_report_each_sessions_title_and_last_update() {
+    // given: an agent that lists sessions
+    let mut h = Harness::new(options());
+    let initialize = h.last_write()["id"].clone();
+    h.feed(json!({"jsonrpc":"2.0","id":initialize,"result":{
+        "protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}
+    }}));
+    let effects = h.driver.list_sessions("list-1".into()).unwrap();
+    let request = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) if frame["method"] == "session/list" => Some(frame.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    // when: one session carries `updatedAt`, one does not
+    let effects = h.driver.handle(&json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":[
+        {"sessionId":"ses_1","cwd":"/work","title":"Fix the bug","updatedAt":"2026-12-07T04:46:21.159Z"},
+        {"sessionId":"ses_2","cwd":"/work","title":"Older"}
+    ]}}));
+
+    // then
+    let sessions = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::NativeSessions { result, .. } => Some(result.unwrap()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        sessions,
+        [
+            NativeSession {
+                id: "ses_1".into(),
+                cwd: "/work".into(),
+                label: "Fix the bug".into(),
+                updated_at_ms: Some(1_796_618_781_159),
+                created_at_ms: None,
+            },
+            NativeSession {
+                id: "ses_2".into(),
+                cwd: "/work".into(),
+                label: "Older".into(),
+                updated_at_ms: None,
+                created_at_ms: None,
+            },
+        ]
+    );
 }
 
 #[test]
