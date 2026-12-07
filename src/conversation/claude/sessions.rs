@@ -325,7 +325,9 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(
                 dir.join(format!("{hash}.jsonl")),
-                format!(r#"{{"type":"user","cwd":"{cwd}","message":{{"content":"{title}"}}}}"#),
+                format!(
+                    r#"{{"type":"user","cwd":"{cwd}","timestamp":"2026-12-07T04:46:21.159Z","message":{{"content":"{title}"}}}}"#
+                ),
             )
             .unwrap();
         }
@@ -336,6 +338,9 @@ mod tests {
         // then
         let labels: Vec<&str> = sessions.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(labels, ["Mine"]);
+        // Its ages come with it: the first prompt and the transcript's mtime.
+        assert_eq!(sessions[0].created_at_ms, Some(1_796_618_781_159));
+        assert!(sessions[0].updated_at_ms.is_some_and(|at| at > 0));
     }
 
     #[test]
@@ -361,6 +366,7 @@ mod tests {
         // then
         let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["ok"]);
+        assert!(sessions[0].updated_at_ms.is_some_and(|at| at > 0));
     }
 
     #[test]
