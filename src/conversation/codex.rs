@@ -479,21 +479,7 @@ impl CodexDriver {
     /// (CONV-029) and the agent's own effort list follows that model.
     pub fn set_effort(&mut self, effort: &str) -> Result<Vec<Effect>, DriverError> {
         let model = self.next_model().map(str::to_owned);
-        let info = model
-            .as_deref()
-            .and_then(|model| self.models.iter().find(|info| info.id == model));
-        if let Some(info) = info {
-            if info.efforts.is_empty() {
-                return Err(DriverError::InvalidDecision(format!(
-                    "the model {model:?} takes no reasoning effort"
-                )));
-            }
-            if !info.efforts.iter().any(|listed| listed == effort) {
-                return Err(DriverError::InvalidDecision(format!(
-                    "Codex does not offer the effort {effort}"
-                )));
-            }
-        }
+        self.check_effort(model.as_deref(), effort)?;
         if self.selected_mode() == Some(Mode::Plan) {
             // Chosen in Plan, it is Plan's: the chat's effort waits for Plan to end.
             self.plan_effort = Some(effort.to_owned());
@@ -511,6 +497,25 @@ impl CodexDriver {
             current_effort: Some(effort.to_owned()),
             ..Default::default()
         })])
+    }
+
+    /// Whether `model` (when the catalog lists it) takes `effort`.
+    fn check_effort(&self, model: Option<&str>, effort: &str) -> Result<(), DriverError> {
+        let Some(info) = model.and_then(|model| self.models.iter().find(|info| info.id == model))
+        else {
+            return Ok(());
+        };
+        if info.efforts.is_empty() {
+            return Err(DriverError::InvalidDecision(format!(
+                "the model {model:?} takes no reasoning effort"
+            )));
+        }
+        if !info.efforts.iter().any(|listed| listed == effort) {
+            return Err(DriverError::InvalidDecision(format!(
+                "Codex does not offer the effort {effort}"
+            )));
+        }
+        Ok(())
     }
 
     /// The effort options for the model that runs next, as the canonical
@@ -2800,6 +2805,15 @@ impl CodexDriver {
                 let model = words.next().unwrap_or_default();
                 let effort = words.next();
                 Some((|| {
+                    // Both checked first: a refused effort stages nothing.
+                    if let Some(effort) = effort {
+                        if !self.models.iter().any(|m| m.id == model && m.selectable) {
+                            return Err(DriverError::InvalidDecision(format!(
+                                "Codex does not offer the model {model}"
+                            )));
+                        }
+                        self.check_effort(Some(model), effort)?;
+                    }
                     let mut out = self.set_model(model)?;
                     if let Some(effort) = effort {
                         out.extend(self.set_effort(effort)?);

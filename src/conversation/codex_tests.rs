@@ -4909,3 +4909,35 @@ fn given_a_skill_named_like_a_codex_command_should_run_or_refuse_the_command() {
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["input"][0]["text"], "$diff");
 }
+
+#[test]
+fn given_a_model_command_with_an_effort_the_model_lacks_should_change_nothing() {
+    // given: the startup model, and another the catalog offers
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let before = replay.snapshot().session.current_model.clone().unwrap();
+    let other = replay
+        .snapshot()
+        .session
+        .models
+        .iter()
+        .map(|m| m.id.clone())
+        .find(|id| *id != before)
+        .unwrap();
+
+    // when: the effort is not one that model takes
+    let error = replay
+        .driver
+        .send_message(&UserMessage {
+            text: format!("/model {other} bogus"),
+            ..Default::default()
+        })
+        .unwrap_err();
+
+    // then: refused, and the next turn still runs the model it had
+    assert!(error.to_string().contains("bogus"), "{error}");
+    replay.text("hi");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert!(turn["params"].get("model").is_none(), "{turn}");
+}
