@@ -2287,8 +2287,8 @@ fn given_an_open_thread_should_offer_sandbox_service_tier_and_reasoning_summary(
 
     // The model's catalog tiers (model/list serviceTiers), after standard.
     let tier = setting(&replay, "service_tier");
-    // Codex takes flex for every model (supports_service_tier).
-    assert_eq!(choice_ids(&tier), ["default", "priority", "flex"]);
+    // Only what the catalog lists (round-2 decision 1): no unlisted flex.
+    assert_eq!(choice_ids(&tier), ["default", "priority"]);
     assert_eq!(tier.choices[1].label, "Fast");
     assert_eq!(tier.current.as_deref(), Some("default"));
 
@@ -2353,7 +2353,9 @@ fn given_codexs_thread_settings_updates_should_show_what_it_runs_with() {
     replay.play(STARTUP);
     let thread = replay.snapshot().thread.native_session_id.unwrap();
     for (note, tier, sandbox) in [
-        ("serviceTier flex", "flex", "workspace-write"),
+        ("serviceTier priority", "priority", "workspace-write"),
+        // A tier the catalog does not list shows as standard.
+        ("serviceTier flex", "bogus", "workspace-write"),
         ("serviceTier default", "default", "workspace-write"),
         (
             "send with sandboxPolicy readOnly: touch a file",
@@ -2375,7 +2377,7 @@ fn given_codexs_thread_settings_updates_should_show_what_it_runs_with() {
             "{note}"
         );
         // Codex echoes a tier it does not know and drops it from model
-        // requests: shown as standard.
+        // requests, and Speed offers only catalog tiers: shown as standard.
         let shown = if tier == "bogus" { "default" } else { tier };
         assert_eq!(
             setting(&replay, "service_tier").current.as_deref(),
@@ -3069,14 +3071,14 @@ fn given_the_native_slash_commands_should_offer_their_supported_equivalents() {
     let mut replay = Replay::new(PermissionMode::AgentDefault, None);
     replay.play(STARTUP);
     let names = command_names(&replay);
-    for name in [
-        "compact", "review", "plan", "rename", "model", "fast", "flex",
-    ] {
+    for name in ["compact", "review", "plan", "rename", "model", "fast"] {
         assert!(
             names.iter().any(|n| n == name),
             "/{name} missing: {names:?}"
         );
     }
+    // The catalog lists no flex tier, so there is no /flex.
+    assert!(!names.iter().any(|n| n == "flex"));
     // Codex's app-server passes slash text through to the model unchanged
     // (codex-slash: the mock provider saw "/fast" as the user's words), so
     // the driver must never send these as text.
@@ -3096,15 +3098,15 @@ fn given_the_native_slash_commands_should_offer_their_supported_equivalents() {
         setting(&replay, "service_tier").current.as_deref(),
         Some("default")
     );
-    replay.text("/flex");
+    replay.text("/fast");
     assert_eq!(
         setting(&replay, "service_tier").current.as_deref(),
-        Some("flex")
+        Some("priority")
     );
     assert!(
         notices(&replay)
             .iter()
-            .any(|(text, level)| text.contains("Flex") && *level == NoticeLevel::Info)
+            .any(|(text, level)| text.contains("Fast is on") && *level == NoticeLevel::Info)
     );
 
     // /plan alone switches mode; with text it also sends that as a Plan turn.
@@ -3118,7 +3120,7 @@ fn given_the_native_slash_commands_should_offer_their_supported_equivalents() {
     let turn = replay.writes.pop_front().unwrap();
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["input"][0]["text"], "sketch it");
-    assert_eq!(turn["params"]["serviceTier"], "flex");
+    assert_eq!(turn["params"]["serviceTier"], "priority");
     assert_eq!(
         turn["params"]["collaborationMode"]["mode"],
         recorded_turn(PLAN_CAPTURE, "set mode plan; send: plan a test for add()")["collaborationMode"]

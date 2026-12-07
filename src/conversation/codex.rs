@@ -829,8 +829,8 @@ impl CodexDriver {
             .map(|info| info.tiers.clone())
             .unwrap_or_default();
         if !tiers.is_empty() {
-            // Codex takes `flex` for any model (`supports_service_tier`).
-            let has_flex = tiers.iter().any(|t| t.id == "flex");
+            // Only the catalog's tiers (round-2 decision 1): Codex would take
+            // `flex` for any model, but Speed offers what the model lists.
             let current = self
                 .held
                 .service_tier
@@ -844,7 +844,7 @@ impl CodexDriver {
                         tier
                     }
                 })
-                .filter(|tier| tier == "flex" || tiers.iter().any(|t| t.id == *tier))
+                .filter(|tier| tiers.iter().any(|t| t.id == *tier))
                 .unwrap_or_else(|| SERVICE_TIER_DEFAULT.to_owned());
             settings.push(SessionSetting {
                 id: "service_tier".into(),
@@ -857,13 +857,6 @@ impl CodexDriver {
                     "The standard tier.",
                 ))
                 .chain(tiers)
-                .chain((!has_flex).then(|| {
-                    choice(
-                        "flex",
-                        "Flex",
-                        "Slower and cheaper, when the model allows it.",
-                    )
-                }))
                 .collect(),
                 current: Some(current),
                 applies: SettingApplies::NextTurn,
@@ -2619,7 +2612,7 @@ impl CodexDriver {
         ]
     }
 
-    /// The service tiers `/fast`, `/flex` … switch, by command name (Codex's
+    /// The catalog tiers `/fast` … switch, by command name (Codex's
     /// TUI names them after the tier, lowercased).
     fn tier_commands(&self) -> Vec<(String, SettingChoice)> {
         self.settings()
@@ -4503,7 +4496,7 @@ const IMPLEMENT_PLAN: &str = "Implement the plan.";
 /// Codex TUI commands (0.173, `tui/src/slash_command.rs`) the driver does
 /// not run, with what to use instead. Commands it runs itself: `/compact`,
 /// `/review`, `/goal`, `/plan`, `/rename`, `/model` and the tier commands
-/// (`/fast`, `/flex`); `/new` and `/resume` are the host's.
+/// (`/fast` and any other catalog tier); `/new` and `/resume` are the host's.
 const NATIVE_EQUIVALENTS: &[(&str, &str)] = &[
     ("fork", "Use Fork on the session or on a message."),
     (
