@@ -281,6 +281,8 @@ pub struct CodexDriver {
     ledger: Ledger,
     /// What Codex is doing besides its work (retrying, compacting), if shown.
     activity: Option<ActivityKind>,
+    /// The Codex turn a retry belongs to; only its output clears it.
+    retry_turn: Option<String>,
     /// When Codex sent the frame being handled (`emittedAtMs`).
     frame_at_ms: Option<i64>,
     /// The mode the chat works in outside Plan: where Plan returns to.
@@ -365,6 +367,7 @@ impl CodexDriver {
             ledger: Ledger::default(),
             work_mode: None,
             activity: None,
+            retry_turn: None,
             frame_at_ms: None,
             proposals: HashSet::new(),
             service_tier: None,
@@ -1099,7 +1102,7 @@ impl CodexDriver {
     /// opening message once Codex has named that turn.
     fn track(&mut self, out: &mut Vec<Effect>) {
         if let (Some(turn), Some(native)) = (self.turn(), self.native_turn.clone()) {
-            self.ledger.native.entry(turn).or_insert(native);
+            self.ledger.name_turn(&turn, &native);
         }
         for effect in out.iter() {
             if let Effect::Event(event) = effect
@@ -2401,6 +2404,7 @@ impl CodexDriver {
         let compaction = params["item"]["type"] == "contextCompaction";
         let next = match method {
             "error" if params["willRetry"] == true => {
+                self.retry_turn = Some(str_at(params, "turnId").to_owned());
                 let message = str_at(&params["error"], "message");
                 let (attempt, max_attempts) = retry_count(message);
                 Some(Activity {
@@ -2428,7 +2432,11 @@ impl CodexDriver {
                 None
             }
             "item/started" | "item/agentMessage/delta"
-                if self.activity == Some(ActivityKind::Retrying) =>
+                if self.activity == Some(ActivityKind::Retrying)
+                    && self
+                        .retry_turn
+                        .as_deref()
+                        .is_none_or(|turn| turn.is_empty() || turn == str_at(params, "turnId")) =>
             {
                 None
             }
@@ -2755,6 +2763,16 @@ impl CodexDriver {
                     out.push(Effect::event(Event::TextDelta {
                         item_id: scoped(scope, str_at(params, "itemId")),
                         text: "\n\n".into(),
+                    }));
+                }
+            }
+            // Interim output for a running MCP tool; its result replaces it.
+            "item/mcpToolCall/progress" => {
+                let message = str_at(params, "message");
+                if !message.is_empty() {
+                    out.push(Effect::event(Event::TextDelta {
+                        item_id: scoped(scope, str_at(params, "itemId")),
+                        text: format!("{message}\n"),
                     }));
                 }
             }
@@ -4215,6 +4233,51 @@ fn whole_file(content: &str, mark: char) -> Vec<Hunk> {
 
 /// Each file of a turn's git diff (`turn/diff/updated`), split at its
 /// `diff --git` header so one file's headers stay out of another's hunks.
+/// A path as git prints it: C-quoted (`"caf\303\251"`) when it holds
+/// unusual bytes, and followed by a tab when it holds a space.
+fn git_path(raw: &str) -> String {
+    let raw = raw.strip_suffix('\t').unwrap_or(raw);
+    let Some(quoted) = raw
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return raw.to_owned();
+    };
+    let mut bytes = Vec::with_capacity(quoted.len());
+    let mut chars = quoted.bytes().peekable();
+    while let Some(byte) = chars.next() {
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        match chars.next() {
+            Some(digit @ b'0'..=b'7') => {
+                let mut value = u32::from(digit - b'0');
+                for _ in 0..2 {
+                    match chars.peek() {
+                        Some(next @ b'0'..=b'7') => {
+                            value = value * 8 + u32::from(next - b'0');
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                bytes.push(value as u8);
+            }
+            Some(b'n') => bytes.push(b'\n'),
+            Some(b't') => bytes.push(b'\t'),
+            Some(b'r') => bytes.push(b'\r'),
+            Some(b'a') => bytes.push(0x07),
+            Some(b'b') => bytes.push(0x08),
+            Some(b'f') => bytes.push(0x0c),
+            Some(b'v') => bytes.push(0x0b),
+            Some(other) => bytes.push(other),
+            None => bytes.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn turn_diff(diff: &str) -> Vec<FileChange> {
     let mut sections: Vec<Vec<&str>> = Vec::new();
     for line in diff.lines() {
@@ -4231,22 +4294,27 @@ fn turn_diff(diff: &str) -> Vec<FileChange> {
                 .position(|line| line.starts_with("@@ "))
                 .unwrap_or(lines.len());
             let header = &lines[..body_at];
+            let side = |path: String| {
+                path.strip_prefix("a/")
+                    .or_else(|| path.strip_prefix("b/"))
+                    .map(str::to_owned)
+                    .unwrap_or(path)
+            };
             let path_after = |prefix: &str| {
                 header.iter().find_map(|line| {
-                    let path = line.strip_prefix(prefix)?;
-                    (path != "/dev/null").then(|| {
-                        path.strip_prefix("a/")
-                            .or_else(|| path.strip_prefix("b/"))
-                            .unwrap_or(path)
-                            .to_owned()
-                    })
+                    let path = git_path(line.strip_prefix(prefix)?);
+                    (path != "/dev/null").then(|| side(path))
                 })
             };
             let path = path_after("+++ ")
                 .or_else(|| path_after("--- "))
                 .or_else(|| {
-                    let names = header.first()?.strip_prefix("diff --git a/")?;
-                    Some(names.split_once(" b/")?.1.to_owned())
+                    let names = header.first()?.strip_prefix("diff --git ")?;
+                    let new = match names.rfind(" \"b/") {
+                        Some(at) if names.ends_with('"') => &names[at + 1..],
+                        _ => &names[names.rfind(" b/")? + 1..],
+                    };
+                    Some(side(git_path(new)))
                 })?;
             let kind = if header.iter().any(|l| l.starts_with("new file mode")) {
                 FileChangeKind::Add
@@ -4585,6 +4653,7 @@ const NATIVE_EQUIVALENTS: &[(&str, &str)] = &[
 /// so none is dropped unreviewed; `notification` falls through for the rest.
 #[cfg(test)]
 const HANDLED_NOTIFICATIONS: &[&str] = &[
+    "item/mcpToolCall/progress",
     "hook/completed",
     "hook/started",
     "item/reasoning/summaryPartAdded",
@@ -4676,10 +4745,6 @@ const IGNORED_NOTIFICATIONS: &[(&str, &str)] = &[
     (
         "item/fileChange/patchUpdated",
         "the file change shows whole from item/completed",
-    ),
-    (
-        "item/mcpToolCall/progress",
-        "the tool call shows from item/started and item/completed",
     ),
     (
         "mcpServer/event/stream/notification",
@@ -4832,6 +4897,9 @@ struct Ledger {
     native: HashMap<String, String>,
     /// The person's message that opened each turn, as last shown.
     openers: HashMap<String, Item>,
+    /// Turns whose opener or Codex turn changed since the last offer, so
+    /// `offerable` looks at those alone rather than every turn per frame.
+    dirty: HashSet<String>,
 }
 
 impl Ledger {
@@ -4845,10 +4913,14 @@ impl Ledger {
         if let (ItemBody::UserMessage { .. }, Some(turn)) = (&item.body, &item.turn_id) {
             // A message steered into a running turn is not where it starts.
             match self.openers.get_mut(turn) {
-                Some(opener) if opener.id == item.id => opener.clone_from(item),
+                Some(opener) if opener.id == item.id => {
+                    opener.clone_from(item);
+                    self.dirty.insert(turn.clone());
+                }
                 Some(_) => {}
                 None => {
                     self.openers.insert(turn.clone(), item.clone());
+                    self.dirty.insert(turn.clone());
                 }
             }
         }
@@ -4858,8 +4930,11 @@ impl Ledger {
     /// rewind yet, marked as offering it.
     fn offerable(&mut self) -> Vec<Item> {
         let mut out = Vec::new();
-        for (turn, opener) in &mut self.openers {
-            if opener.status == ItemStatus::Cancelled || !self.native.contains_key(turn) {
+        for turn in std::mem::take(&mut self.dirty) {
+            let Some(opener) = self.openers.get_mut(&turn) else {
+                continue;
+            };
+            if opener.status == ItemStatus::Cancelled || !self.native.contains_key(&turn) {
                 continue;
             }
             if let ItemBody::UserMessage { rewind, .. } = &mut opener.body
@@ -4871,6 +4946,14 @@ impl Ledger {
         }
         out.sort_by_key(|item| self.items.iter().position(|id| *id == item.id));
         out
+    }
+
+    /// Record Codex's ID for one of the driver's turns.
+    fn name_turn(&mut self, turn: &str, native: &str) {
+        if !self.native.contains_key(turn) {
+            self.native.insert(turn.to_owned(), native.to_owned());
+            self.dirty.insert(turn.to_owned());
+        }
     }
 
     /// Note resumed history, oldest first, offering a rewind on each turn's
@@ -4923,6 +5006,7 @@ impl Ledger {
             .retain(|_, opener| !removed.contains(&opener.id));
         let openers = &self.openers;
         self.native.retain(|turn, _| openers.contains_key(turn));
+        self.dirty.retain(|turn| openers.contains_key(turn));
         removed
     }
 }
