@@ -1357,8 +1357,15 @@ impl CodexDriver {
         };
         // Nothing starts on a thread Codex is reverting: the cut would take
         // the new prompt with it. Waiting work goes once the revert answers.
+        // A Plan turn waits for Codex's config, which holds Plan's effort.
+        let reading_config = self.selected_mode() == Some(Mode::Plan)
+            && self
+                .calls
+                .values()
+                .any(|call| matches!(call, Call::Read(Read::Config)));
         if self.steering()
             || self.in_flight_settings().is_some()
+            || reading_config
             || self
                 .calls
                 .values()
@@ -1977,7 +1984,7 @@ impl CodexDriver {
                 if error.is_none() {
                     self.read_result(read, result, out);
                 }
-                if matches!(read, Read::Models | Read::Skills) {
+                if matches!(read, Read::Models | Read::Skills | Read::Config) {
                     self.pump(out);
                 }
             }

@@ -5023,3 +5023,39 @@ fn given_a_model_without_service_tiers_should_drop_speed_fast_and_a_staged_tier(
     let turn = replay.writes.pop_front().unwrap();
     assert!(turn["params"].get("serviceTier").is_none(), "{turn}");
 }
+
+#[test]
+fn given_a_plan_message_queued_before_the_thread_opens_should_wait_for_plans_configured_effort() {
+    // given: Plan with a message waiting, and a configured Plan effort
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.config = recorded_config("plan_mode_reasoning_effort = high");
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    replay.text("Plan it");
+
+    // when: Codex starts the thread (config/read is answered by the harness)
+    let mut turn = None;
+    for _ in 0..20 {
+        let Some(frame) = replay.writes.pop_front() else {
+            break;
+        };
+        match frame["method"].as_str() {
+            Some("initialize") => replay.feed(json!({"id": frame["id"], "result": {}})),
+            Some("thread/start") => replay.feed(json!({"id": frame["id"], "result": {
+                "thread": {"id": "t1", "cwd": "/work"}, "model": "gpt-6.2-sol"
+            }})),
+            Some("turn/start") => {
+                turn = Some(frame);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // then: the first Plan turn carries the configured effort
+    let turn = turn.expect("the Plan turn starts");
+    assert_eq!(
+        turn["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "high"
+    );
+}
