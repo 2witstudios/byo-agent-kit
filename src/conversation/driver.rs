@@ -465,6 +465,15 @@ pub trait Driver: Send {
     ) -> Result<Vec<Effect>, DriverError> {
         Err(DriverError::Unsupported("this action"))
     }
+    /// The agent's own ID anchoring transcript item `item_id`, for a host
+    /// serving an action through the agent's own API (such as undoing to a
+    /// message). Its meaning is per agent and need not be the item's own
+    /// message: OpenCode over ACP never names a live user message, so its
+    /// driver anchors a user item on the first assistant message of the turn
+    /// it started. `None` when the driver keeps no such link.
+    fn native_id(&self, _item_id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Messages waiting for the agent, and the turn it is on. Every driver sends
