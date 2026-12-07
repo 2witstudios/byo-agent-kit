@@ -130,10 +130,9 @@ pub(super) enum ActionAsk {
         option: String,
         /// Still to do after the files: the conversation.
         then_conversation: bool,
-        /// How many shown items and started turns there were when the
-        /// rewind was asked for: a message sent while it runs stays.
-        shown_before: usize,
-        turns_before: usize,
+        /// Where the conversation is cut, as it stood when the rewind was
+        /// asked for.
+        cutoff: Box<Cutoff>,
     },
     StopTask,
     ContextBreakdown,
@@ -148,11 +147,29 @@ pub(super) struct Elicitation {
 }
 
 /// A message Claude has, which a rewind or a fork can go back to.
+#[derive(Clone)]
 struct Sent {
     item: Item,
     /// The `uuid` of Claude's last assistant record before it: where a fork
     /// "before this message" resumes (`--resume-session-at`).
     before: Option<String>,
+}
+
+/// Where a conversation rewind cuts, fixed when it is asked for, so it
+/// holds even if the transcript drops the message before Claude replies.
+/// Positions count from the session's start.
+pub(super) struct Cutoff {
+    /// The message rewound to.
+    sent: Sent,
+    /// Its position among the shown items: earlier items of its turn (a
+    /// follow-up's prompt and replies) stay.
+    item_at: usize,
+    /// Its turn's position among the started turns: later turns go.
+    turn_at: Option<usize>,
+    /// How many shown items and started turns there were: a message sent
+    /// while the rewind runs stays.
+    shown_before: usize,
+    turns_before: usize,
 }
 
 /// A hook Claude started: its event, its name and what it last said.
@@ -192,10 +209,16 @@ pub(super) struct Parity {
     sent: HashMap<String, Sent>,
     /// Sent messages not yet offered rewind, in the order sent.
     order: VecDeque<String>,
-    /// The `uuid` of the latest assistant record, by its message or tool ID,
-    /// and those IDs oldest first so the map stays as long as a transcript.
+    /// The `uuid` of each assistant record, by the rendered item it holds
+    /// (`<message>:<block>`), its tool call ID and (the latest) its message
+    /// ID; and those IDs oldest first so the map stays as long as a
+    /// transcript.
     native_uuid: HashMap<String, String>,
     native_order: VecDeque<String>,
+    /// The API message the last assistant record belonged to, and how many
+    /// of its content blocks Claude has recorded: Claude writes one record
+    /// per block, in order (`claude-background` 72, 83, 92).
+    blocks_recorded: Option<(String, usize)>,
     last_assistant_uuid: Option<String>,
     /// Tool calls already shown as denied this turn.
     denied: HashSet<String>,
@@ -705,8 +728,7 @@ impl ClaudeDriver {
                 item_id,
                 option,
                 then_conversation,
-                shown_before,
-                turns_before,
+                cutoff,
             } => {
                 if reply.get("canRewind").is_some() {
                     if reply["canRewind"].as_bool() != Some(true) {
@@ -724,8 +746,7 @@ impl ClaudeDriver {
                                 item_id,
                                 option,
                                 then_conversation: false,
-                                shown_before,
-                                turns_before,
+                                cutoff,
                             },
                             out,
                         );
@@ -744,7 +765,7 @@ impl ClaudeDriver {
                         }
                     ));
                 }
-                self.conversation_rewound(&item_id, &option, (shown_before, turns_before), out);
+                self.conversation_rewound(&item_id, &option, cutoff, out);
                 done
             }
             ActionAsk::StopTask => done,
@@ -852,44 +873,48 @@ impl ClaudeDriver {
         &mut self,
         item_id: &str,
         option: &str,
-        (shown_before, turns_before): (usize, usize),
+        cutoff: Box<Cutoff>,
         out: &mut Vec<Effect>,
     ) {
-        let Some(sent) = self.parity.sent.get(item_id) else {
-            return;
-        };
-        let text = match &sent.item.body {
+        let text = match &cutoff.sent.item.body {
             ItemBody::UserMessage { text, .. } => text.clone(),
             _ => String::new(),
         };
-        // The message, its turn and every turn after it: Claude no longer
-        // has them (`claude-rewind:169`).
+        // The message, what followed it in its turn and every turn after
+        // it: Claude no longer has them (`claude-rewind:169`).
         // A fork after this point resumes from what Claude still has.
-        self.parity.last_assistant_uuid = sent.before.clone();
+        self.parity.last_assistant_uuid = cutoff.sent.before.clone();
         let parity = &self.parity;
-        let from = sent
-            .item
-            .turn_id
-            .as_ref()
-            .filter(|turn| parity.turn_ids.contains(*turn))
-            .and_then(|turn| parity.turn_order.iter().position(|t| t == turn));
-        let turns_before = turns_before
+        let target_turn = cutoff.sent.item.turn_id.as_ref();
+        let turns_before = cutoff
+            .turns_before
             .saturating_sub(parity.turns_dropped)
             .min(parity.turn_order.len());
-        let cut_turns: HashSet<&String> = from
-            .filter(|at| *at < turns_before)
-            .map(|at| parity.turn_order.range(at..turns_before).collect())
+        let later_turns: HashSet<&String> = cutoff
+            .turn_at
+            .map(|at| {
+                let from = (at + 1)
+                    .saturating_sub(parity.turns_dropped)
+                    .min(turns_before);
+                parity.turn_order.range(from..turns_before).collect()
+            })
             .unwrap_or_default();
-        let shown_before = shown_before
+        let shown_before = cutoff
+            .shown_before
             .saturating_sub(parity.shown_dropped)
             .min(parity.shown.len());
         let item_ids: Vec<String> = parity
             .shown
             .range(..shown_before)
-            .filter(|(id, turn)| {
-                id == item_id || turn.as_ref().is_some_and(|t| cut_turns.contains(t))
+            .enumerate()
+            .filter(|(n, (id, turn))| {
+                let at = parity.shown_dropped + n;
+                id == item_id
+                    || turn.as_ref().is_some_and(|t| {
+                        later_turns.contains(t) || (Some(t) == target_turn && at >= cutoff.item_at)
+                    })
             })
-            .map(|(id, _)| id.clone())
+            .map(|(_, (id, _))| id.clone())
             .collect();
         let removed: HashSet<&String> = item_ids.iter().collect();
         // Claude no longer has them: nothing to rewind or fork to.
@@ -984,8 +1009,28 @@ impl ClaudeDriver {
                         "Wait for Claude to finish before rewinding.".into(),
                     ));
                 }
-                let shown_before = self.parity.shown_dropped + self.parity.shown.len();
-                let turns_before = self.parity.turns_dropped + self.parity.turn_order.len();
+                let parity = &self.parity;
+                let sent = parity.sent[item_id].clone();
+                let shown_before = parity.shown_dropped + parity.shown.len();
+                let turns_before = parity.turns_dropped + parity.turn_order.len();
+                let item_at = parity
+                    .shown
+                    .iter()
+                    .position(|(id, _)| id == item_id)
+                    .map_or(shown_before, |at| parity.shown_dropped + at);
+                let turn_at = sent
+                    .item
+                    .turn_id
+                    .as_ref()
+                    .and_then(|turn| parity.turn_order.iter().position(|t| t == turn))
+                    .map(|at| parity.turns_dropped + at);
+                let cutoff = Box::new(Cutoff {
+                    sent,
+                    item_at,
+                    turn_at,
+                    shown_before,
+                    turns_before,
+                });
                 match option_id.as_str() {
                     REWIND_FILES | REWIND_BOTH => self.ask(
                         "rewind_files",
@@ -994,8 +1039,7 @@ impl ClaudeDriver {
                             item_id: item_id.clone(),
                             option: option_id.clone(),
                             then_conversation: option_id == REWIND_BOTH,
-                            shown_before,
-                            turns_before,
+                            cutoff,
                         }),
                     ),
                     REWIND_CONVERSATION => self.ask(
@@ -1005,8 +1049,7 @@ impl ClaudeDriver {
                             item_id: item_id.clone(),
                             option: option_id.clone(),
                             then_conversation: false,
-                            shown_before,
-                            turns_before,
+                            cutoff,
                         }),
                     ),
                     other => {
@@ -1097,11 +1140,14 @@ impl ClaudeDriver {
         }
         let scope = format!("{}:", self.options.id_scope);
         let native = at.strip_prefix(&scope).unwrap_or(at);
-        let key = native.split(':').next().unwrap_or(native);
+        // The item's own record; an item not rendered from one block (such
+        // as a whole message) at its message's latest record.
+        let message = native.split(':').next().unwrap_or(native);
         let uuid = self
             .parity
             .native_uuid
-            .get(key)
+            .get(native)
+            .or_else(|| self.parity.native_uuid.get(message))
             .cloned()
             .ok_or("Claude cannot fork at this item.")?;
         Ok(SessionOrigin::Fork {
@@ -1120,12 +1166,25 @@ impl ClaudeDriver {
         }
         let message = &frame["message"];
         let id = str_at(message, "id");
-        let tools = message["content"]
+        let blocks: Vec<&Value> = message["content"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|block| str_at(block, "id"));
-        for key in std::iter::once(id).chain(tools) {
+            .collect();
+        // The rendered item of each block is `<message>:<block index>`.
+        let first = match &self.parity.blocks_recorded {
+            Some((message, count)) if message == id => *count,
+            _ => 0,
+        };
+        self.parity.blocks_recorded = Some((id.to_owned(), first + blocks.len()));
+        let rendered = (first..first + blocks.len()).map(|index| format!("{id}:{index}"));
+        let tools = blocks.iter().map(|block| str_at(block, "id").to_owned());
+        let keys: Vec<String> = std::iter::once(id.to_owned())
+            .chain(rendered.filter(|_| !id.is_empty()))
+            .chain(tools)
+            .collect();
+        for key in &keys {
+            let key = key.as_str();
             if key.is_empty() {
                 continue;
             }

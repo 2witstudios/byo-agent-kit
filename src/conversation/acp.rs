@@ -67,11 +67,13 @@ enum Call {
     Initialize,
     /// The host's `session/list`. `also` is the folder as given, listed next
     /// when it differs from the canonical one; `found` holds what the
-    /// listing so far returned.
+    /// listing so far returned. `as_given` is that second folder while it
+    /// is listed: its failure keeps what the first listing found.
     ListSessions {
         request_id: String,
         also: Option<String>,
         found: Vec<NativeSession>,
+        as_given: Option<String>,
     },
     /// `session/fork`, opening this chat on a copy of another session.
     Fork,
@@ -192,6 +194,11 @@ pub struct AcpDriver {
     /// whether the generated title has been seen.
     title_lookups: u64,
     title_lookup: Option<String>,
+    /// A lookup was due while one was out; it goes once that one answers.
+    title_recheck: bool,
+    /// An effort asked for before the session opened, held until the startup
+    /// model change is confirmed: the first model may offer no effort.
+    effort_after_model: Option<String>,
     titled: bool,
     /// The agent's own message ID behind each item ([`Self::native_id`]),
     /// and the user item of each turn not yet anchored to one.
@@ -241,9 +248,6 @@ pub struct AcpDriver {
     usage: Usage,
     /// Model and mode changes asked for before the session was open.
     held_settings: Vec<(Setting, String)>,
-    /// An effort asked for while opening, held until the model asked for
-    /// with it is confirmed: the model the session opened on had no effort.
-    effort_after_model: Option<String>,
     /// The capabilities last reported, so a change is reported once.
     reported: Option<Capabilities>,
     notices: u64,
@@ -293,6 +297,8 @@ impl AcpDriver {
             can_fork: false,
             title_lookups: 0,
             title_lookup: None,
+            title_recheck: false,
+            effort_after_model: None,
             titled: false,
             native_ids: HashMap::new(),
             turn_users: HashMap::new(),
@@ -326,7 +332,6 @@ impl AcpDriver {
             commands: Vec::new(),
             usage: Usage::default(),
             held_settings: Vec::new(),
-            effort_after_model: None,
             reported: None,
             notices: 0,
             next_id: 0,
@@ -484,14 +489,19 @@ impl AcpDriver {
     /// A lookup has its own string id, outside the numbered calls, and runs
     /// until the generated title is seen: after a turn ends and as the next
     /// message goes out, one at a time, at most [`TITLE_LOOKUPS`] times.
+    /// One due while another is out (a short turn ending before the lookup
+    /// sent with its message answers) goes when that one answers.
     fn look_up_title(&mut self, out: &mut Vec<Effect>) {
         if !self.opencode
             || !self.can_list
             || self.titled
             || self.title_lookups >= TITLE_LOOKUPS
-            || self.title_lookup.is_some()
             || self.session_id.is_none()
         {
+            return;
+        }
+        if self.title_lookup.is_some() {
+            self.title_recheck = true;
             return;
         }
         self.title_lookups += 1;
@@ -851,9 +861,18 @@ impl AcpDriver {
             return;
         }
         let update = &params["update"];
+        // OpenCode marks a subagent's frames on the chat's own session when
+        // the child updates were not opted into. Its usage, settings,
+        // commands and title are its own session's, never the chat's.
+        let child = if self.opencode {
+            &update["_meta"][CHILD_SESSION_META]
+        } else {
+            &Value::Null
+        };
         // Facts about the session, kept even while an earlier session's
         // history is replayed on load. None of them shows the prompt was taken.
         match str_at(update, "sessionUpdate") {
+            _ if child.is_object() => {}
             "available_commands_update" => return self.commands_update(update, out),
             "usage_update" => return self.usage_update(update, out),
             "config_option_update" => return self.config_options(&update["configOptions"], out),
@@ -878,7 +897,6 @@ impl AcpDriver {
                 }
                 if self.opencode
                     && !self.replaying
-                    && update["_meta"][CHILD_SESSION_META].is_null()
                     && let Some(retry) = update["_meta"].get(RETRY_META)
                 {
                     // Retrying shows the agent took the prompt.
@@ -893,11 +911,6 @@ impl AcpDriver {
             }
             _ => {}
         }
-        let child = if self.opencode {
-            &update["_meta"][CHILD_SESSION_META]
-        } else {
-            &Value::Null
-        };
         if self.replaying {
             // A subagent's frames are not the chat's own history.
             if self.replay.is_some() && !child.is_object() {
@@ -1931,6 +1944,9 @@ impl AcpDriver {
         if frame["id"].as_str().is_some() && frame["id"].as_str() == self.title_lookup.as_deref() {
             self.title_lookup = None;
             self.title_listed(&frame["result"], out);
+            if std::mem::take(&mut self.title_recheck) {
+                self.look_up_title(out);
+            }
             return;
         }
         let Some(call) = frame["id"].as_u64().and_then(|id| self.calls.remove(&id)) else {
@@ -2024,7 +2040,20 @@ impl AcpDriver {
                 request_id,
                 also,
                 mut found,
+                as_given,
             } => {
+                if let (Some(folder), Some(error)) = (&as_given, &error) {
+                    // The canonical folder's sessions stand; the failure is
+                    // said apart from them.
+                    let text =
+                        format!("Sessions saved under {folder} could not be listed: {error}");
+                    out.push(self.warn(text));
+                    out.push(Effect::NativeSessions {
+                        request_id,
+                        result: Ok(found),
+                    });
+                    return;
+                }
                 let result = match (error, result["sessions"].as_array()) {
                     (Some(error), _) => Err(error),
                     (None, None) => Err("The adapter returned an invalid session list.".into()),
@@ -2059,6 +2088,7 @@ impl AcpDriver {
                             request_id,
                             also: None,
                             found,
+                            as_given: Some(cwd.clone()),
                         };
                         out.push(self.call(call, "session/list", json!({"cwd": cwd})));
                     }
@@ -2246,10 +2276,12 @@ impl AcpDriver {
                     settings.retain(|(setting, _)| *setting != Setting::Mode);
                     out.extend(plan);
                 }
-                let changes_model = settings.iter().any(|(s, _)| *s == Setting::Model);
+                let model_change = self.model_control.is_some()
+                    && settings
+                        .iter()
+                        .any(|(setting, _)| *setting == Setting::Model);
                 for (setting, value) in settings {
-                    if setting == Setting::Effort && changes_model && self.effort_control.is_none()
-                    {
+                    if setting == Setting::Effort && model_change && self.effort_control.is_none() {
                         self.effort_after_model = Some(value);
                         continue;
                     }
@@ -2456,18 +2488,16 @@ impl AcpDriver {
                         return;
                     }
                 }
-                // The effort waiting on this model: sent before the prompt,
-                // or said to be impossible.
                 if setting == Setting::Model
                     && let Some(effort) = self.effort_after_model.take()
                 {
-                    let sent = self.setting(Setting::Effort, &effort, false);
-                    if sent.is_empty() {
-                        out.push(
-                            self.warn("The effort was not changed: the model offers none".into()),
-                        );
+                    if self.effort_control.is_some() {
+                        out.extend(self.setting(Setting::Effort, &effort, false));
+                    } else {
+                        let text =
+                            "The effort was not changed: the model does not offer effort levels.";
+                        out.push(self.warn(text.into()));
                     }
-                    out.extend(sent);
                 }
                 self.pump(out);
             }
@@ -2764,7 +2794,7 @@ impl Driver for AcpDriver {
             || self.calls.values().any(|call| {
                 matches!(
                     call,
-                    Call::OpenSession { .. } | Call::VerifyResumeScope { .. }
+                    Call::OpenSession { .. } | Call::VerifyResumeScope { .. } | Call::Fork
                 )
             })
     }
@@ -3023,7 +3053,6 @@ impl Driver for AcpDriver {
         self.pending.clear();
         self.tools.clear();
         self.held_settings.clear();
-        self.effort_after_model = None;
         let error = match exit_code {
             Some(code) => format!("The agent exited with code {code}"),
             None => "The agent exited".into(),
@@ -3133,6 +3162,7 @@ impl Driver for AcpDriver {
             request_id,
             also: self.given_cwd.clone(),
             found: Vec::new(),
+            as_given: None,
         };
         Ok(vec![self.call(call, "session/list", json!({"cwd": cwd}))])
     }

@@ -624,9 +624,25 @@ impl RuntimeRequest {
     }
 }
 
-/// Answered with the answers (or typed text); declined or cancelled by the
-/// option's kind; an empty decision declines, as an MCP form takes it.
+/// Declined or cancelled by the option's kind, whatever input came with it
+/// (the driver sends the refusal); otherwise answered with the answers (or
+/// typed text). An empty decision declines, as an MCP form takes it.
 fn question_outcome(request: &RuntimeRequest, decision: &Decision) -> (QuestionOutcome, String) {
+    let refusal = decision.option_id.as_deref().and_then(|option| {
+        let kind = request
+            .options
+            .iter()
+            .find(|o| o.id == option)
+            .map(|o| o.kind);
+        match (kind, option) {
+            (Some(OptionKind::Deny), _) | (None, "decline") => Some(QuestionOutcome::Declined),
+            (Some(OptionKind::Cancel), _) | (None, "cancel") => Some(QuestionOutcome::Cancelled),
+            _ => None,
+        }
+    });
+    if let Some(outcome) = refusal {
+        return (outcome, String::new());
+    }
     let answers: Vec<&str> = decision
         .answers
         .values()
@@ -645,20 +661,10 @@ fn question_outcome(request: &RuntimeRequest, decision: &Decision) -> (QuestionO
     {
         return (QuestionOutcome::Answered, text.to_owned());
     }
-    let Some(option) = decision.option_id.as_deref() else {
+    if decision.option_id.is_none() {
         return (QuestionOutcome::Declined, String::new());
-    };
-    let kind = request
-        .options
-        .iter()
-        .find(|o| o.id == option)
-        .map(|o| o.kind);
-    let outcome = match (kind, option) {
-        (Some(OptionKind::Deny), _) | (None, "decline") => QuestionOutcome::Declined,
-        (Some(OptionKind::Cancel), _) | (None, "cancel") => QuestionOutcome::Cancelled,
-        _ => QuestionOutcome::Answered,
-    };
-    (outcome, String::new())
+    }
+    (QuestionOutcome::Answered, String::new())
 }
 
 /// A person's answer to a [`RuntimeRequest`].
@@ -1521,7 +1527,7 @@ impl SessionInfo {
         set_some(&mut self.goal, &update.goal);
         set(&mut self.rate_limits, &update.rate_limits);
         if update.rate_limits.is_some() && update.rate_limit.is_none() {
-            self.rate_limit = most_constrained(&self.rate_limits).or(self.rate_limit.take());
+            self.rate_limit = most_constrained(&self.rate_limits);
         }
         set(&mut self.settings, &update.settings);
         set(&mut self.mode_cycle, &update.mode_cycle);
@@ -1941,6 +1947,31 @@ mod contract_tests {
     }
 
     #[test]
+    fn given_a_refusal_option_with_answers_or_text_should_record_the_refusal() {
+        // given: a decline or cancel chosen while the form still held input,
+        // which the driver sends as the refusal
+        let question = asked(RequestKind::Question, None);
+        let with = |option: &str| Decision {
+            option_id: Some(option.into()),
+            text: Some("not now".into()),
+            answers: [("a".to_owned(), vec!["staging".to_owned()])].into(),
+        };
+
+        // then: the refusal is what happened, and no answer is kept
+        let declined = (QuestionOutcome::Declined, String::new());
+        let cancelled = (QuestionOutcome::Cancelled, String::new());
+        assert_eq!(ended(&question, Some(with("no"))), declined);
+        assert_eq!(ended(&question, Some(with("decline"))), declined);
+        assert_eq!(ended(&question, Some(with("stop"))), cancelled);
+        assert_eq!(ended(&question, Some(with("cancel"))), cancelled);
+        // an accepting option keeps the answers
+        assert_eq!(
+            ended(&question, Some(with("go"))),
+            (QuestionOutcome::Answered, "staging".to_owned())
+        );
+    }
+
+    #[test]
     fn given_a_request_ending_should_leave_a_question_item_only_for_questions_and_pages() {
         // An approval (even an MCP tool's, which names its server) leaves none.
         let approval = asked(RequestKind::Tool, None);
@@ -2086,6 +2117,27 @@ mod contract_tests {
             })
         );
         assert_eq!(session.rate_limits.len(), 2);
+    }
+
+    #[test]
+    fn given_an_empty_window_list_should_clear_the_mirrored_limit() {
+        // given: a limit mirrored from the windows
+        let mut session = SessionInfo::default();
+        session.merge(&SessionInfoUpdate {
+            rate_limits: Some(vec![window("primary", RateLimitStatus::Limited, Some(1.0))]),
+            ..Default::default()
+        });
+        assert!(session.rate_limit.is_some());
+
+        // when: the windows are replaced by none
+        session.merge(&SessionInfoUpdate {
+            rate_limits: Some(Vec::new()),
+            ..Default::default()
+        });
+
+        // then
+        assert!(session.rate_limits.is_empty());
+        assert_eq!(session.rate_limit, None);
     }
 
     #[test]
