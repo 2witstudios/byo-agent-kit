@@ -1732,3 +1732,159 @@ fn given_the_default_effort_should_send_null_and_keep_default_selected() {
         Some("xhigh")
     );
 }
+
+// ----- Review fixes
+
+/// The rewind capture up to the point where both rewinds can run.
+fn rewind_ready() -> (Replay, impl Fn(usize, &Value) -> Value) {
+    let mut replay = Replay::new(REWIND, options());
+    for _ in 0..156 {
+        replay.step();
+    }
+    let lines = lines(REWIND);
+    let reply = move |n: usize, ours: &Value| {
+        let mut frame = lines[n - 1]["frame"].clone();
+        frame["response"]["request_id"] = ours.clone();
+        frame
+    };
+    (replay, reply)
+}
+
+const FIRST_MESSAGE: &str = "48b4c2d7-cb09-4700-85c5-e99404e47423";
+
+#[test]
+fn given_a_second_rewind_while_one_runs_should_refuse_it_and_answer_the_first() {
+    // given: a files-and-conversation rewind on its way.
+    let (mut replay, reply) = rewind_ready();
+    let both = ConversationAction::Rewind {
+        item_id: FIRST_MESSAGE.into(),
+        option_id: REWIND_BOTH.into(),
+    };
+    replay.act("first", both.clone());
+
+    // when: a double click.
+    replay.act("second", both);
+    let files = replay.written("rewind_files")[0]["request_id"].clone();
+    let effects = replay.driver.handle(&reply(163, &files));
+    replay.absorb(effects);
+    let conversation = replay.written("rewind_conversation")[0]["request_id"].clone();
+    let effects = replay.driver.handle(&reply(169, &conversation));
+    replay.absorb(effects);
+
+    // then: each token answered exactly once.
+    assert_eq!(replay.outcomes("first"), [ok()]);
+    assert!(matches!(
+        replay.outcomes("second").as_slice(),
+        [Outcome::Refused(_)]
+    ));
+    assert_eq!(replay.written("rewind_files").len(), 1);
+}
+
+#[test]
+fn given_a_message_sent_while_a_rewind_runs_should_keep_it() {
+    // given: a conversation rewind asked for, then a new message at once.
+    let (mut replay, reply) = rewind_ready();
+    replay.act(
+        "rewind",
+        ConversationAction::Rewind {
+            item_id: FIRST_MESSAGE.into(),
+            option_id: REWIND_CONVERSATION.into(),
+        },
+    );
+    let effects = replay
+        .driver
+        .send(
+            SendIds {
+                message_id: "edited".into(),
+                turn_id: "turn-edited".into(),
+            },
+            "edited text",
+        )
+        .unwrap();
+    replay.absorb(effects);
+
+    // when: Claude's answer to the rewind arrives.
+    let conversation = replay.written("rewind_conversation")[0]["request_id"].clone();
+    let effects = replay.driver.handle(&reply(169, &conversation));
+    replay.absorb(effects);
+
+    // then
+    let removed: Vec<_> = replay
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ItemsRemoved { item_ids } => Some(item_ids.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(removed.contains(&FIRST_MESSAGE.to_owned()));
+    assert!(!removed.contains(&"edited".to_owned()), "{removed:?}");
+}
+
+#[test]
+fn given_claude_exiting_with_an_action_pending_should_answer_it() {
+    // given
+    let (mut replay, _) = rewind_ready();
+    replay.act("breakdown", ConversationAction::ContextBreakdown);
+    assert_eq!(replay.outcomes("breakdown"), [Outcome::Waiting]);
+
+    // when
+    let effects = replay.driver.closed(Some(1));
+    replay.absorb(effects);
+
+    // then: the host gets an answer, not a 30 s timeout.
+    assert!(matches!(
+        replay.outcomes("breakdown").as_slice(),
+        [Outcome::Answered(Err(_))]
+    ));
+}
+
+#[test]
+fn given_a_denial_only_the_result_lists_should_put_it_in_the_turn() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    driver.handle(&json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": "pu-init", "response": {}}}));
+    driver.send(ids(), "go").unwrap();
+
+    // when
+    let effects = driver.handle(&json!({"type": "result", "subtype": "success",
+        "is_error": false, "permission_denials": [{"tool_name": "Write",
+        "tool_use_id": "toolu_1", "tool_input": {"file_path": "/work/a.txt"}}]}));
+
+    // then
+    let turn = effects.iter().find_map(|e| match e {
+        Effect::Event(event) => match event.as_ref() {
+            Event::Item { item } if matches!(item.body, ItemBody::PermissionDenied { .. }) => {
+                Some(item.turn_id.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    assert_eq!(turn, Some(Some("t1".to_owned())));
+}
+
+#[test]
+fn given_a_retry_delay_too_large_to_add_should_leave_the_retry_time_out() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+
+    // when: a delay that overflows the clock.
+    let effects = driver.handle(&json!({"type": "system", "subtype": "api_retry",
+        "attempt": 1, "max_retries": 2, "retry_delay_ms": i64::MAX, "error_status": 529,
+        "error": "overloaded", "written_at": "2026-12-07T04:02:01.470Z"}));
+
+    // then: no panic, and no retry time.
+    let activity = effects.iter().find_map(|e| match e {
+        Effect::Event(event) => match event.as_ref() {
+            Event::Activity { activity } => activity.clone(),
+            _ => None,
+        },
+        _ => None,
+    });
+    assert_eq!(activity.unwrap().next_retry_at_ms, None);
+}

@@ -1730,3 +1730,71 @@ fn given_a_first_tool_request_should_acknowledge_only_the_current_turn() {
         ));
     }
 }
+
+// ----- Review fixes
+
+fn user_items(events: &[Event], id: &str) -> Vec<Item> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item { item } if item.id == id => Some(item.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn given_a_cancelled_follow_up_should_not_come_back_as_sent_when_the_turn_ends() {
+    // given: a follow-up handed to Claude, then cancelled.
+    let mut driver = running();
+    driver.handle(&follow_up_init("2.1.335"));
+    let message = UserMessage {
+        text: "remove this".into(),
+        ..Default::default()
+    };
+    driver
+        .follow_up_prepared(ids("2"), &message, &[])
+        .unwrap()
+        .unwrap();
+    driver.handle(&follow_up_lifecycle("user-2", "queued"));
+    driver.cancel_queued("user-2").unwrap();
+    driver.handle(&follow_up_lifecycle("user-2", "cancelled"));
+
+    // when
+    let events = effect_events(
+        driver.handle(&json!({"type":"result", "subtype":"success", "stop_reason":"end_turn"})),
+    );
+
+    // then: no re-emitted item would undo its Cancelled status.
+    assert!(user_items(&events, "user-2").is_empty(), "{events:?}");
+}
+
+#[test]
+fn given_a_follow_up_that_joined_the_turn_should_keep_that_turn_when_it_ends() {
+    // given: a follow-up that Claude took into the running turn.
+    let mut driver = running();
+    driver.handle(&follow_up_init("2.1.335"));
+    let message = UserMessage {
+        text: "guide the work".into(),
+        ..Default::default()
+    };
+    driver
+        .follow_up_prepared(ids("2"), &message, &[])
+        .unwrap()
+        .unwrap();
+    driver.handle(&follow_up_lifecycle("user-2", "queued"));
+    driver.handle(&follow_up_lifecycle("user-2", "started"));
+
+    // when
+    let events = effect_events(
+        driver.handle(&json!({"type":"result", "subtype":"success", "stop_reason":"end_turn"})),
+    );
+
+    // then: offered for rewind, still in the turn it joined.
+    let items = user_items(&events, "user-2");
+    assert!(!items.is_empty());
+    assert!(
+        items.iter().all(|i| i.turn_id.as_deref() == Some("turn-1")),
+        "{items:?}"
+    );
+}

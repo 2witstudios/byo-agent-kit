@@ -129,6 +129,10 @@ pub(super) enum ActionAsk {
         option: String,
         /// Still to do after the files: the conversation.
         then_conversation: bool,
+        /// How many shown items and started turns there were when the
+        /// rewind was asked for: a message sent while it runs stays.
+        shown_before: usize,
+        turns_before: usize,
     },
     StopTask,
     ContextBreakdown,
@@ -190,8 +194,6 @@ pub(super) struct Parity {
     turn_order: Vec<String>,
     shown: Vec<(String, Option<String>)>,
     shown_ids: HashSet<String>,
-    /// The action a files-then-conversation rewind answers once both are done.
-    carry: Option<ActionToken>,
     pub elicitations: HashMap<String, Elicitation>,
 }
 
@@ -654,7 +656,7 @@ impl ClaudeDriver {
             Ask::Settings | Ask::Title | Ask::McpStatus => {}
             Ask::Action(token, action) => {
                 let result = if ok {
-                    self.action_reply(action, reply, out)
+                    self.action_reply(token, action, reply, out)
                 } else {
                     Err(error())
                 };
@@ -669,6 +671,7 @@ impl ClaudeDriver {
     /// `Ok(None)`: more to do before the answer.
     fn action_reply(
         &mut self,
+        token: ActionToken,
         action: ActionAsk,
         reply: &Value,
         out: &mut Vec<Effect>,
@@ -679,6 +682,8 @@ impl ClaudeDriver {
                 item_id,
                 option,
                 then_conversation,
+                shown_before,
+                turns_before,
             } => {
                 if reply.get("canRewind").is_some() {
                     if reply["canRewind"].as_bool() != Some(true) {
@@ -690,7 +695,17 @@ impl ClaudeDriver {
                         });
                     }
                     if then_conversation {
-                        return self.rewind_conversation_after_files(item_id, option, out);
+                        return self.rewind_conversation_after_files(
+                            token,
+                            ActionAsk::Rewind {
+                                item_id,
+                                option,
+                                then_conversation: false,
+                                shown_before,
+                                turns_before,
+                            },
+                            out,
+                        );
                     }
                     out.push(notice_effect(
                         self.id(&format!("rewind:{item_id}:files")),
@@ -711,7 +726,7 @@ impl ClaudeDriver {
                         }
                     ));
                 }
-                self.conversation_rewound(&item_id, &option, out);
+                self.conversation_rewound(&item_id, &option, (shown_before, turns_before), out);
                 done
             }
             ActionAsk::StopTask => done,
@@ -756,28 +771,50 @@ impl ClaudeDriver {
     /// Files restored; now the conversation, answered when Claude is done.
     fn rewind_conversation_after_files(
         &mut self,
-        item_id: String,
-        option: String,
+        token: ActionToken,
+        rewind: ActionAsk,
         out: &mut Vec<Effect>,
     ) -> Result<Option<ActionReply>, String> {
+        let ActionAsk::Rewind { item_id, .. } = &rewind else {
+            unreachable!("only a rewind continues");
+        };
+        let params = json!({"target_message_uuid": item_id});
         // The token travels on the follow-up request.
-        let token = self.parity.carry.take().ok_or("lost the rewind request")?;
-        out.push(self.ask(
-            "rewind_conversation",
-            json!({"target_message_uuid": item_id}),
-            Ask::Action(
-                token,
-                ActionAsk::Rewind {
-                    item_id,
-                    option,
-                    then_conversation: false,
-                },
-            ),
-        ));
+        out.push(self.ask("rewind_conversation", params, Ask::Action(token, rewind)));
         Ok(None)
     }
 
-    fn conversation_rewound(&mut self, item_id: &str, option: &str, out: &mut Vec<Effect>) {
+    /// Claude exited: answer every action still waiting on it, so the host
+    /// is not left to time out, and drop its other questions.
+    pub(super) fn abandon_asks(&mut self, reason: &str, out: &mut Vec<Effect>) {
+        let mut asks: Vec<_> = self.parity.asks.drain().collect();
+        asks.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, ask) in asks {
+            if let Ask::Action(token, _) = ask {
+                out.push(Effect::ActionResult {
+                    token,
+                    result: Err(format!("{reason} before it answered.")),
+                });
+            }
+        }
+        self.parity.elicitations.clear();
+    }
+
+    /// A rewind asked of Claude and not yet answered.
+    fn rewinding(&self) -> bool {
+        self.parity
+            .asks
+            .values()
+            .any(|ask| matches!(ask, Ask::Action(_, ActionAsk::Rewind { .. })))
+    }
+
+    fn conversation_rewound(
+        &mut self,
+        item_id: &str,
+        option: &str,
+        (shown_before, turns_before): (usize, usize),
+        out: &mut Vec<Effect>,
+    ) {
         let Some(sent) = self.parity.sent.get(item_id) else {
             return;
         };
@@ -792,12 +829,13 @@ impl ClaudeDriver {
             .turn_id
             .as_ref()
             .and_then(|turn| self.parity.turn_order.iter().position(|t| t == turn));
+        let turns_before = turns_before.min(self.parity.turn_order.len());
         let cut_turns: HashSet<&String> = from
-            .map(|at| self.parity.turn_order[at..].iter().collect())
+            .filter(|at| *at < turns_before)
+            .map(|at| self.parity.turn_order[at..turns_before].iter().collect())
             .unwrap_or_default();
-        let item_ids: Vec<String> = self
-            .parity
-            .shown
+        let shown_before = shown_before.min(self.parity.shown.len());
+        let item_ids: Vec<String> = self.parity.shown[..shown_before]
             .iter()
             .filter(|(id, turn)| {
                 id == item_id || turn.as_ref().is_some_and(|t| cut_turns.contains(t))
@@ -882,26 +920,25 @@ impl ClaudeDriver {
                         "This message was already rewound away.".into(),
                     ));
                 }
-                if self.busy() {
+                if self.busy() || self.rewinding() {
                     return Err(DriverError::InvalidDecision(
                         "Wait for Claude to finish before rewinding.".into(),
                     ));
                 }
+                let shown_before = self.parity.shown.len();
+                let turns_before = self.parity.turn_order.len();
                 match option_id.as_str() {
-                    REWIND_FILES | REWIND_BOTH => {
-                        if option_id == REWIND_BOTH {
-                            self.parity.carry = Some(token);
-                        }
-                        self.ask(
-                            "rewind_files",
-                            json!({"user_message_id": item_id}),
-                            ask(ActionAsk::Rewind {
-                                item_id: item_id.clone(),
-                                option: option_id.clone(),
-                                then_conversation: option_id == REWIND_BOTH,
-                            }),
-                        )
-                    }
+                    REWIND_FILES | REWIND_BOTH => self.ask(
+                        "rewind_files",
+                        json!({"user_message_id": item_id}),
+                        ask(ActionAsk::Rewind {
+                            item_id: item_id.clone(),
+                            option: option_id.clone(),
+                            then_conversation: option_id == REWIND_BOTH,
+                            shown_before,
+                            turns_before,
+                        }),
+                    ),
                     REWIND_CONVERSATION => self.ask(
                         "rewind_conversation",
                         json!({"target_message_uuid": item_id}),
@@ -909,6 +946,8 @@ impl ClaudeDriver {
                             item_id: item_id.clone(),
                             option: option_id.clone(),
                             then_conversation: false,
+                            shown_before,
+                            turns_before,
                         }),
                     ),
                     other => {
@@ -1056,9 +1095,28 @@ impl ClaudeDriver {
         );
     }
 
+    /// A handed-over message Claude never ran (cancelled, discarded, or
+    /// left when it exited): nothing to rewind or fork to.
+    pub(super) fn forget_sent(&mut self, id: &str) {
+        self.parity.sent.remove(id);
+        self.parity.order.retain(|sent| sent != id);
+    }
+
+    /// A follow-up that joined a running turn belongs to that turn.
+    pub(super) fn sent_joined(&mut self, id: &str, turn_id: &str) {
+        if let Some(sent) = self.parity.sent.get_mut(id) {
+            sent.item.turn_id = Some(turn_id.to_owned());
+        }
+    }
+
     /// The turn is over: its message can be rewound to, and a first turn
     /// earns the session an AI title.
-    pub(super) fn parity_turn_ended(&mut self, frame: &Value, out: &mut Vec<Effect>) {
+    pub(super) fn parity_turn_ended(
+        &mut self,
+        frame: &Value,
+        turn_id: &str,
+        out: &mut Vec<Effect>,
+    ) {
         let options: Vec<String> = rewind_options().into_iter().map(|o| o.id).collect();
         // In the order sent; a message still in Claude's queue has not run.
         for id in &self.parity.order {
@@ -1090,7 +1148,7 @@ impl ClaudeDriver {
             let summary = tool_title(tool, &denial["tool_input"]);
             out.push(denied_item(
                 self.id(&format!("denied:{tool_use_id}")),
-                self.turn(),
+                Some(turn_id.to_owned()),
                 tool,
                 None,
                 summary,
@@ -1226,7 +1284,7 @@ impl ClaudeDriver {
             next_retry_at_ms: frame["retry_delay_ms"]
                 .as_i64()
                 .filter(|_| since > 0)
-                .map(|delay| since + delay),
+                .and_then(|delay| since.checked_add(delay)),
             since_ms: since,
         };
         self.set_activity(Some(activity), out);
