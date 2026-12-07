@@ -216,6 +216,10 @@ enum Work {
     Message {
         message: UserMessage,
         paths: Vec<String>,
+        /// The mode the message was accepted in, when it names one: an
+        /// accepted `/plan <text>` stays a Plan turn whatever is picked
+        /// before it is sent.
+        mode: Option<Mode>,
     },
     Review {
         /// The `review/start` target.
@@ -433,14 +437,7 @@ impl CodexDriver {
             self.held.effort = None;
         }
         // So is a staged tier the new model does not list.
-        if let (Some(tier), Some(info)) = (
-            &self.held.service_tier,
-            self.models.iter().find(|info| info.id == model),
-        ) && tier != SERVICE_TIER_DEFAULT
-            && !info.tiers.iter().any(|offered| offered.id == *tier)
-        {
-            self.held.service_tier = None;
-        }
+        self.drop_unoffered_tier(model);
         let mut out = vec![self.session(SessionInfoUpdate {
             current_model: Some(model.to_owned()),
             // The effort list follows the selected model at once, and so
@@ -585,7 +582,7 @@ impl CodexDriver {
         (turn_id, thread_id, native): (String, String, String),
         host_fallback: bool,
     ) -> Effect {
-        let Work::Message { message, paths } = &waiting.work else {
+        let Work::Message { message, paths, .. } = &waiting.work else {
             unreachable!("checked before steering");
         };
         let params = json!({
@@ -622,7 +619,7 @@ impl CodexDriver {
         }
         let Some(target) = self
             .steer_target()
-            .filter(|_| matches!(self.waiting[at].work, Work::Message { .. }))
+            .filter(|_| matches!(self.waiting[at].work, Work::Message { mode: None, .. }))
         else {
             return Err(DriverError::InvalidDecision(
                 "the running turn cannot take a message now".into(),
@@ -735,12 +732,14 @@ impl CodexDriver {
             !self.is_codex_command(name) && self.skills.iter().any(|(skill, _)| skill == name)
         });
         let mut before = Vec::new();
+        let mut pinned = None;
         let planned;
         let mut msg = msg;
         if let Some(name) = command.filter(|_| !skill) {
             if name == "plan" && !rest.is_empty() {
                 // `/plan <text>`: Plan mode, then the text as a Plan turn.
                 before = self.set_mode(Mode::Plan.id())?;
+                pinned = Some(Mode::Plan);
                 planned = UserMessage {
                     text: rest.to_owned(),
                     ..msg.clone()
@@ -792,6 +791,7 @@ impl CodexDriver {
             _ => Work::Message {
                 message: msg.clone(),
                 paths,
+                mode: pinned,
             },
         };
         self.waiting.push_back(Waiting {
@@ -1124,8 +1124,13 @@ impl CodexDriver {
     fn thread_settings(&mut self, settings: &Value, out: &mut Vec<Effect>) {
         let before = self.settings();
         // A Plan turn runs read-only by our override; Codex echoing it is not
-        // the working policy, which leaving Plan restores.
-        let plan_echo = self.current_mode == Some(Mode::Plan)
+        // the working policy, which leaving Plan restores. Codex echoes it
+        // before it answers turn/start, while Plan is still in flight.
+        let running = self
+            .in_flight_settings()
+            .and_then(|settings| settings.mode)
+            .or(self.current_mode);
+        let plan_echo = running == Some(Mode::Plan)
             && str_at(&settings["sandboxPolicy"], "type") == CodexSandbox::ReadOnly.policy_type();
         if settings["sandboxPolicy"].is_object() && !plan_echo {
             self.thread_sandbox = Some(settings["sandboxPolicy"].clone());
@@ -1257,6 +1262,11 @@ impl CodexDriver {
         }
         let before = self.capabilities();
         self.current_model = Some(model.clone());
+        // A staged tier the model that runs next does not list is dropped,
+        // as choosing that model would.
+        if let Some(next) = self.selected_model().map(str::to_owned) {
+            self.drop_unoffered_tier(&next);
+        }
         // The new model's effort list replaces the old one; the current
         // effort is what the thread and the new model agree on.
         let efforts = self.effort_options();
@@ -1276,6 +1286,18 @@ impl CodexDriver {
             }));
         }
         self.capabilities_event(&before, out);
+    }
+
+    /// Drop a staged service tier `model` does not list.
+    fn drop_unoffered_tier(&mut self, model: &str) {
+        if let (Some(tier), Some(info)) = (
+            &self.held.service_tier,
+            self.models.iter().find(|info| info.id == model),
+        ) && tier != SERVICE_TIER_DEFAULT
+            && !info.tiers.iter().any(|offered| offered.id == *tier)
+        {
+            self.held.service_tier = None;
+        }
     }
 
     /// Codex's input items for a message: the text, each image as a
@@ -1357,12 +1379,23 @@ impl CodexDriver {
         };
         // Nothing starts on a thread Codex is reverting: the cut would take
         // the new prompt with it. Waiting work goes once the revert answers.
-        // A Plan turn waits for Codex's config, which holds Plan's effort.
-        let reading_config = self.selected_mode() == Some(Mode::Plan)
+        // A Plan turn waits for Codex's config, which holds Plan's effort,
+        // and for the model list that effort is checked against. A failed
+        // read ends the wait; the effort then falls back.
+        let next_pinned = self
+            .unsent
+            .as_ref()
+            .or_else(|| self.waiting.front().map(|waiting| &waiting.work))
+            .and_then(|work| match work {
+                Work::Message { mode, .. } => *mode,
+                _ => None,
+            });
+        let reading_config = (self.selected_mode() == Some(Mode::Plan)
+            || next_pinned == Some(Mode::Plan))
             && self
                 .calls
                 .values()
-                .any(|call| matches!(call, Call::Read(Read::Config)));
+                .any(|call| matches!(call, Call::Read(Read::Config | Read::Models)));
         if self.steering()
             || self.in_flight_settings().is_some()
             || reading_config
@@ -1424,6 +1457,7 @@ impl CodexDriver {
             Some(Work::Message {
                 message: msg,
                 paths,
+                mode: pinned,
             }) => {
                 let slash = slash_command(&msg.text)
                     .0
@@ -1434,6 +1468,7 @@ impl CodexDriver {
                     self.unsent = Some(Work::Message {
                         message: msg,
                         paths,
+                        mode: pinned,
                     });
                     return;
                 }
@@ -1456,7 +1491,13 @@ impl CodexDriver {
                     return;
                 }
                 let mut params = json!({"threadId": thread_id, "input": self.input(&msg, &paths)});
-                let settings = std::mem::take(&mut self.held);
+                let mut settings = std::mem::take(&mut self.held);
+                if let Some(pinned) = pinned {
+                    // The mode picked since stays held for the work after.
+                    let picked = settings.mode.or(self.current_mode);
+                    self.held.mode = picked.filter(|picked| *picked != pinned);
+                    settings.mode = (self.current_mode != Some(pinned)).then_some(pinned);
+                }
                 if let Some(model) = &settings.model {
                     params["model"] = model.clone().into();
                 }
@@ -2769,9 +2810,10 @@ impl CodexDriver {
 
     /// A Codex TUI command the driver runs or refuses (not a skill's name).
     fn is_codex_command(&self, name: &str) -> bool {
+        // `/fast` is Codex's whether or not the model offers Fast.
         matches!(
             name,
-            "plan" | "rename" | "model" | "goal" | "compact" | "review"
+            "plan" | "rename" | "model" | "goal" | "compact" | "review" | "fast"
         ) || NATIVE_EQUIVALENTS.iter().any(|(native, _)| *native == name)
             || NOT_IN_PUREPOINT.iter().any(|(native, _)| *native == name)
             || self.tier_commands().iter().any(|(tier, _)| tier == name)
@@ -2815,6 +2857,11 @@ impl CodexDriver {
             }));
         }
         match name {
+            // Offered, it toggled above; `$fast` still sends a skill.
+            "fast" => Some(Err(DriverError::InvalidDecision(format!(
+                "Fast is not available for {}.",
+                self.next_model().unwrap_or("this model")
+            )))),
             "plan" if rest.is_empty() && plain => {
                 Some(self.set_mode(Mode::Plan.id()).map(|mut out| {
                     out.extend(self.control_done(message_id, Ok("Plan mode is on.".into())));
@@ -3753,6 +3800,7 @@ impl Driver for CodexDriver {
             work: Work::Message {
                 message: message.clone(),
                 paths: private_paths(message, attachments)?,
+                mode: None,
             },
             tracked: true,
         };
@@ -5248,12 +5296,23 @@ struct Ledger {
     /// The person's messages among `items`, where a fork keeps only what
     /// came before.
     asked: HashSet<String>,
+    /// Where imported history ends in `items`: it came before any live
+    /// turn, even one sent before Codex returned it.
+    history_end: usize,
 }
 
 impl Ledger {
     fn note(&mut self, item: &Item) {
+        self.note_at(item, None);
+    }
+
+    /// Note an item, appended or, for history, placed at `at`.
+    fn note_at(&mut self, item: &Item, at: Option<usize>) {
         if self.seen.insert(item.id.clone()) {
-            self.items.push(item.id.clone());
+            match at {
+                Some(at) => self.items.insert(at, item.id.clone()),
+                None => self.items.push(item.id.clone()),
+            }
         }
         if let Some(turn) = &item.turn_id {
             self.item_turns.insert(item.id.clone(), turn.clone());
@@ -5321,7 +5380,11 @@ impl Ledger {
             {
                 *rewind = Some(vec![REWIND_CONVERSATION.to_owned()]);
             }
-            self.note(item);
+            let fresh = !self.seen.contains(&item.id);
+            self.note_at(item, Some(self.history_end));
+            if fresh {
+                self.history_end += 1;
+            }
         }
     }
 
@@ -5399,6 +5462,7 @@ impl Ledger {
             });
         self.items.truncate(from);
         self.items.extend(kept);
+        self.history_end = self.history_end.min(from);
         for id in &removed {
             self.seen.remove(id);
             self.item_turns.remove(id);
