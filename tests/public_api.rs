@@ -90,3 +90,9 @@ fn given_listed_native_sessions_should_answer_a_list_sessions_action_with_them()
         json!({"type":"sessions","sessions":[{"id":"s1","cwd":"/work","label":"Fix the parser"}]})
     );
 }
+
+#[test]
+fn given_a_driver_without_native_links_should_report_no_native_id() {
+    let driver = DriverKind::Codex.open(OpenOptions::default());
+    assert_eq!(driver.native_id("item-1"), None);
+}
