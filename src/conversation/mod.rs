@@ -524,7 +524,9 @@ pub struct Question {
     /// The answer is a secret (a password or key): a UI should mask the
     /// input. Only Codex marks questions this way (`isSecret`); Claude's
     /// `AskUserQuestion` and MCP/ACP form elicitations have no equivalent.
+    /// Older daemons do not send it, so TypeScript sees it as optional.
     #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub secret: bool,
 }
 
