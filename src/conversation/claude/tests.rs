@@ -1344,51 +1344,93 @@ fn given_a_steer_claude_hands_back_should_not_offer_rewind_to_it_when_the_turn_e
     );
 }
 
+/// Fork before `user-2`: the record Claude resumes at.
+fn fork_point(driver: &mut ClaudeDriver) -> Option<SessionOrigin> {
+    let forked = driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Fork {
+                at_item_id: Some("user-2".into()),
+            },
+        )
+        .unwrap();
+    forked.into_iter().find_map(|effect| match effect {
+        Effect::ActionResult {
+            result: Ok(ActionReply::Spawn(origin)),
+            ..
+        } => Some(origin),
+        _ => None,
+    })
+}
+
+/// A driver whose running turn recorded A (`claude-steer:25`), handed
+/// `user-2` as a follow-up or a steer, and heard Claude queue it (31).
+fn handed_after_a(follow_up: bool) -> ClaudeDriver {
+    let mut driver = running();
+    driver.handle(&follow_up_init("2.1.335"));
+    driver.handle(&frame(STEER, 25));
+    let message = UserMessage {
+        text: "and then this".into(),
+        ..Default::default()
+    };
+    let handed = if follow_up {
+        driver.follow_up_prepared(ids("2"), &message, &[])
+    } else {
+        driver.steer_prepared(ids("2"), &message, &[])
+    };
+    handed.unwrap().unwrap();
+    driver.handle(&follow_up_lifecycle("user-2", "queued"));
+    driver
+}
+
+const RECORD_A: &str = "f2b4a030-5eab-4610-b891-6a5048f8c558";
+
 #[test]
 fn given_claude_records_more_before_starting_a_handed_message_should_fork_before_it_there() {
-    // given: a message handed to Claude after record A (`claude-steer:25`),
-    // then Claude's record B (46) before it starts the message
-    let a = "f2b4a030-5eab-4610-b891-6a5048f8c558";
-    let b = "765858e6-6b6a-4a49-9764-bde4e1eb77d9";
+    // given: after the message was queued, the running turn (the previous
+    // prompt's) records B before Claude starts the message: a record like
+    // A (`claude-steer:25`), of a later API message, with no tie to it
+    let b = "0c6ad1a3-3f43-4d3e-9a4e-6f4f0f1d2b7e";
+    let mut record = frame(STEER, 25);
+    record["uuid"] = json!(b);
+    record["message"]["id"] = json!("msg_previous_prompt_next");
+    assert!(record.get("user_message_uuid").is_none());
     for follow_up in [true, false] {
-        let mut driver = running();
-        driver.handle(&follow_up_init("2.1.335"));
-        driver.handle(&frame(STEER, 25));
-        let message = UserMessage {
-            text: "and then this".into(),
-            ..Default::default()
-        };
-        let handed = if follow_up {
-            driver.follow_up_prepared(ids("2"), &message, &[])
-        } else {
-            driver.steer_prepared(ids("2"), &message, &[])
-        };
-        handed.unwrap().unwrap();
-        driver.handle(&follow_up_lifecycle("user-2", "queued"));
-        driver.handle(&frame(STEER, 46));
+        let mut driver = handed_after_a(follow_up);
+        driver.handle(&record);
 
         // when: Claude starts it
         driver.handle(&follow_up_lifecycle("user-2", "started"));
 
         // then: a fork before it keeps B
-        let forked = driver
-            .action(
-                ActionToken(1),
-                &ConversationAction::Fork {
-                    at_item_id: Some("user-2".into()),
-                },
-            )
-            .unwrap();
-        let origin = forked.iter().find_map(|effect| match effect {
-            Effect::ActionResult {
-                result: Ok(ActionReply::Spawn(origin)),
-                ..
-            } => Some(origin.clone()),
-            _ => None,
-        });
+        let origin = fork_point(&mut driver);
         assert!(
             matches!(&origin, Some(SessionOrigin::Fork { native_at: Some(at), .. }) if at == b),
-            "follow-up {follow_up}: {origin:?}, not {a}"
+            "follow-up {follow_up}: {origin:?}, not {RECORD_A}"
+        );
+    }
+}
+
+#[test]
+fn given_the_captured_order_should_leave_the_handed_messages_own_reply_out_of_a_fork_before_it() {
+    // given: Claude starts the message (`claude-steer:36`), then records
+    // its reply (46, `user_message_uuid` = the message's)
+    let reply = frame(STEER, 46);
+    assert_eq!(
+        reply["user_message_uuid"],
+        lines(STEER)[30]["frame"]["command_uuid"],
+        "46 answers the message 31 queued"
+    );
+    for follow_up in [true, false] {
+        let mut driver = handed_after_a(follow_up);
+        driver.handle(&follow_up_lifecycle("user-2", "started"));
+        driver.handle(&reply);
+
+        // then: a fork before the message resumes at A, without its reply
+        let origin = fork_point(&mut driver);
+        assert!(
+            matches!(&origin, Some(SessionOrigin::Fork { native_at: Some(at), .. }) if at == RECORD_A),
+            "follow-up {follow_up}: {origin:?}"
         );
     }
 }

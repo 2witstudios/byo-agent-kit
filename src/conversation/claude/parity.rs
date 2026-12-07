@@ -153,9 +153,9 @@ struct Sent {
     /// The `uuid` of Claude's last assistant record before it: where a fork
     /// "before this message" resumes (`--resume-session-at`).
     before: Option<String>,
-    /// Its turn left the started turns the driver keeps: every turn still
-    /// kept started after it.
-    turn_aged_out: bool,
+    /// Its turn's place among every turn the session started, once that
+    /// turn starts. Kept when the turn leaves the turns the driver keeps.
+    turn: Option<usize>,
 }
 
 /// Where a conversation rewind cuts, fixed when it is asked for, so it
@@ -167,7 +167,7 @@ pub(super) struct Cutoff {
     /// Its position among the shown items: earlier items of its turn (a
     /// follow-up's prompt and replies) stay.
     item_at: usize,
-    /// Its turn's position among the started turns: later turns go.
+    /// Its turn's place among the started turns: later turns go.
     turn_at: Option<usize>,
     /// How many shown items and started turns there were: a message sent
     /// while the rewind runs stays.
@@ -234,10 +234,22 @@ pub(super) struct Parity {
     turn_order: VecDeque<String>,
     turn_ids: HashSet<String>,
     turns_dropped: usize,
-    shown: VecDeque<(String, Option<String>)>,
+    /// Each item shown: its ID, its turn, and that turn's place among every
+    /// turn started, which holds after the turn leaves `turn_order`.
+    shown: VecDeque<(String, Option<String>, Option<usize>)>,
     shown_ids: HashSet<String>,
     shown_dropped: usize,
     pub elicitations: HashMap<String, Elicitation>,
+}
+
+impl Parity {
+    /// A kept turn's place among every turn the session started.
+    fn turn_place(&self, turn: &str) -> Option<usize> {
+        self.turn_order
+            .iter()
+            .rposition(|t| t == turn)
+            .map(|at| self.turns_dropped + at)
+    }
 }
 
 fn effort_label(id: &str) -> String {
@@ -896,35 +908,31 @@ impl ClaudeDriver {
         self.parity.last_assistant_uuid = preceding.unwrap_or_else(|| cutoff.sent.before.clone());
         let parity = &self.parity;
         let target_turn = cutoff.sent.item.turn_id.as_ref();
-        let turns_before = cutoff
-            .turns_before
-            .saturating_sub(parity.turns_dropped)
-            .min(parity.turn_order.len());
-        let later_turns: HashSet<&String> = cutoff
-            .turn_at
-            .map(|at| {
-                let from = (at + 1)
-                    .saturating_sub(parity.turns_dropped)
-                    .min(turns_before);
-                parity.turn_order.range(from..turns_before).collect()
-            })
-            .unwrap_or_default();
         let shown_before = cutoff
             .shown_before
             .saturating_sub(parity.shown_dropped)
             .min(parity.shown.len());
+        // By turn place, so turns that left `turn_order` still count: every
+        // turn after the target's that started before the rewind was asked
+        // for, and the target's own from the target on.
         let item_ids: Vec<String> = parity
             .shown
             .range(..shown_before)
             .enumerate()
-            .filter(|(n, (id, turn))| {
+            .filter(|(n, (id, turn, place))| {
                 let at = parity.shown_dropped + n;
-                id == item_id
-                    || turn.as_ref().is_some_and(|t| {
-                        later_turns.contains(t) || (Some(t) == target_turn && at >= cutoff.item_at)
-                    })
+                let place = place.or_else(|| turn.as_ref().and_then(|t| parity.turn_place(t)));
+                let later = match (cutoff.turn_at, place) {
+                    (Some(target), Some(place)) => place > target && place < cutoff.turns_before,
+                    _ => false,
+                };
+                let own = match (cutoff.turn_at, place) {
+                    (Some(target), Some(place)) => place == target,
+                    _ => turn.is_some() && turn.as_ref() == target_turn,
+                };
+                id == item_id || later || (own && at >= cutoff.item_at)
             })
-            .map(|(_, (id, _))| id.clone())
+            .map(|(_, (id, _, _))| id.clone())
             .collect();
         let removed: HashSet<&String> = item_ids.iter().collect();
         // Claude no longer has them: nothing to rewind or fork to.
@@ -932,7 +940,7 @@ impl ClaudeDriver {
             self.parity.sent.remove(id);
         }
         self.parity.order.retain(|id| !removed.contains(id));
-        self.parity.shown.retain(|(id, _)| !removed.contains(id));
+        self.parity.shown.retain(|(id, _, _)| !removed.contains(id));
         self.parity.shown_ids.retain(|id| !removed.contains(id));
         out.push(Effect::event(Event::ItemsRemoved { item_ids }));
         let files = if option == REWIND_BOTH {
@@ -961,25 +969,36 @@ impl ClaudeDriver {
                 Event::TurnStarted { turn_id, .. }
                     if self.parity.turn_ids.insert(turn_id.clone()) =>
                 {
+                    let place = self.parity.turns_dropped + self.parity.turn_order.len();
                     self.parity.turn_order.push_back(turn_id.clone());
+                    // What was noted before its turn started takes its place.
+                    for sent in self.parity.sent.values_mut() {
+                        if sent.turn.is_none() && sent.item.turn_id.as_ref() == Some(turn_id) {
+                            sent.turn = Some(place);
+                        }
+                    }
+                    for (_, turn, at) in self.parity.shown.iter_mut() {
+                        if at.is_none() && turn.as_ref() == Some(turn_id) {
+                            *at = Some(place);
+                        }
+                    }
                     if self.parity.turn_order.len() > MAX_TRANSCRIPT_ITEMS
                         && let Some(old) = self.parity.turn_order.pop_front()
                     {
                         self.parity.turn_ids.remove(&old);
                         self.parity.turns_dropped += 1;
-                        for sent in self.parity.sent.values_mut() {
-                            if sent.item.turn_id.as_ref() == Some(&old) {
-                                sent.turn_aged_out = true;
-                            }
-                        }
                     }
                 }
                 Event::Item { item } if self.parity.shown_ids.insert(item.id.clone()) => {
+                    let place = item
+                        .turn_id
+                        .as_ref()
+                        .and_then(|turn| self.parity.turn_place(turn));
                     self.parity
                         .shown
-                        .push_back((item.id.clone(), item.turn_id.clone()));
+                        .push_back((item.id.clone(), item.turn_id.clone(), place));
                     if self.parity.shown.len() > MAX_TRANSCRIPT_ITEMS
-                        && let Some((old, _)) = self.parity.shown.pop_front()
+                        && let Some((old, _, _)) = self.parity.shown.pop_front()
                     {
                         // Gone from the transcript too: nothing to rewind or
                         // fork to.
@@ -1031,19 +1050,15 @@ impl ClaudeDriver {
                 let item_at = parity
                     .shown
                     .iter()
-                    .position(|(id, _)| id == item_id)
+                    .position(|(id, _, _)| id == item_id)
                     .map_or(shown_before, |at| parity.shown_dropped + at);
-                // A turn that aged out came before every turn still kept;
-                // a message with no turn leaves the turns alone.
-                let turn_at = if sent.turn_aged_out {
-                    parity.turns_dropped.checked_sub(1)
-                } else {
+                // A message with no turn leaves the turns alone.
+                let turn_at = sent.turn.or_else(|| {
                     sent.item
                         .turn_id
                         .as_ref()
-                        .and_then(|turn| parity.turn_order.iter().position(|t| t == turn))
-                        .map(|at| parity.turns_dropped + at)
-                };
+                        .and_then(|turn| parity.turn_place(turn))
+                });
                 let cutoff = Box::new(Cutoff {
                     sent,
                     item_at,
@@ -1233,9 +1248,12 @@ impl ClaudeDriver {
         self.parity.sent.insert(
             item.id.clone(),
             Sent {
+                turn: item
+                    .turn_id
+                    .as_ref()
+                    .and_then(|turn| self.parity.turn_place(turn)),
                 item: item.clone(),
                 before,
-                turn_aged_out: false,
             },
         );
     }
