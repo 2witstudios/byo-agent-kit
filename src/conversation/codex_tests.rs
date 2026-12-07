@@ -5048,6 +5048,46 @@ fn given_a_skill_named_like_a_codex_command_should_run_or_refuse_the_command() {
 }
 
 #[test]
+fn given_a_skill_named_fast_on_a_model_without_fast_should_refuse_the_command() {
+    // given: a skill named `fast`, on a model that offers no tiers
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    replay
+        .driver
+        .skills
+        .push(("fast".to_owned(), "/skills/fast/SKILL.md".to_owned()));
+    let plain = "gpt-6-luna";
+    replay
+        .driver
+        .models
+        .iter_mut()
+        .find(|m| m.id == plain)
+        .unwrap()
+        .tiers
+        .clear();
+    let effects = replay.driver.set_model(plain).unwrap();
+    replay.apply(effects);
+
+    // when: the person types the Codex command
+    let error = replay
+        .driver
+        .send_message(&UserMessage {
+            text: "/fast".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+
+    // then: it is refused as unavailable, and no skill runs
+    assert!(error.to_string().contains("Fast"), "{error}");
+    assert!(replay.writes.is_empty(), "{:?}", replay.writes);
+    // while `$fast` still sends the skill
+    replay.text("$fast");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["input"][0]["text"], "$fast");
+}
+
+#[test]
 fn given_a_model_command_with_an_effort_the_model_lacks_should_change_nothing() {
     // given: the startup model, and another the catalog offers
     let mut replay = Replay::new(PermissionMode::AgentDefault, None);

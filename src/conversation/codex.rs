@@ -2810,9 +2810,10 @@ impl CodexDriver {
 
     /// A Codex TUI command the driver runs or refuses (not a skill's name).
     fn is_codex_command(&self, name: &str) -> bool {
+        // `/fast` is Codex's whether or not the model offers Fast.
         matches!(
             name,
-            "plan" | "rename" | "model" | "goal" | "compact" | "review"
+            "plan" | "rename" | "model" | "goal" | "compact" | "review" | "fast"
         ) || NATIVE_EQUIVALENTS.iter().any(|(native, _)| *native == name)
             || NOT_IN_PUREPOINT.iter().any(|(native, _)| *native == name)
             || self.tier_commands().iter().any(|(tier, _)| tier == name)
@@ -2856,6 +2857,11 @@ impl CodexDriver {
             }));
         }
         match name {
+            // Offered, it toggled above; `$fast` still sends a skill.
+            "fast" => Some(Err(DriverError::InvalidDecision(format!(
+                "Fast is not available for {}.",
+                self.next_model().unwrap_or("this model")
+            )))),
             "plan" if rest.is_empty() && plain => {
                 Some(self.set_mode(Mode::Plan.id()).map(|mut out| {
                     out.extend(self.control_done(message_id, Ok("Plan mode is on.".into())));
