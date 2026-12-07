@@ -268,6 +268,7 @@ impl ClaudeDriver {
         }
         self.held.push_back(outgoing);
         self.pump(&mut out);
+        self.note_shown(&out);
         Ok(out)
     }
 
@@ -1980,6 +1981,7 @@ impl Driver for ClaudeDriver {
             "result" => self.result(frame, &mut out),
             _ => {}
         }
+        self.note_shown(&out);
         out
     }
 
