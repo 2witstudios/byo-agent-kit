@@ -3374,16 +3374,26 @@ impl Waiting {
     }
 
     fn item(&self) -> Item {
+        let review = match &self.work {
+            Work::Review { target, .. } => review_of(target),
+            _ => None,
+        };
         user_item(
             &self.ids.message_id,
             Some(self.ids.turn_id.clone()),
             self.message(),
+            review,
         )
     }
 }
 
 /// The person's message as shown. An image sent alone shows its file name.
-fn user_item(id: &str, turn_id: Option<String>, msg: &UserMessage) -> Item {
+fn user_item(
+    id: &str,
+    turn_id: Option<String>,
+    msg: &UserMessage,
+    review: Option<ReviewTarget>,
+) -> Item {
     let text = if msg.text.trim().is_empty() {
         msg.attachments
             .iter()
@@ -3402,6 +3412,7 @@ fn user_item(id: &str, turn_id: Option<String>, msg: &UserMessage) -> Item {
             attachments: (!msg.attachments.is_empty()).then(|| msg.attachments.clone()),
             mentions: (!msg.mentions.is_empty()).then(|| msg.mentions.clone()),
             rewind: None,
+            review,
         },
     );
     item.sender.clone_from(&msg.sender);
@@ -3880,6 +3891,25 @@ fn diagnostic_advisory(text: &str) -> bool {
         return false;
     };
     matches!((bytes.parse::<usize>(), budget.parse::<usize>()), (Ok(bytes), Ok(budget)) if bytes > budget && budget > 0)
+}
+
+/// The contract's form of a `review/start` target.
+fn review_of(target: &Value) -> Option<ReviewTarget> {
+    let text = |key: &str| target[key].as_str().map(str::to_owned);
+    Some(match target["type"].as_str()? {
+        "uncommittedChanges" => ReviewTarget::Uncommitted,
+        "baseBranch" => ReviewTarget::BaseBranch {
+            branch: text("branch")?,
+        },
+        "commit" => ReviewTarget::Commit {
+            sha: text("sha")?,
+            title: text("title"),
+        },
+        "custom" => ReviewTarget::Custom {
+            instructions: text("instructions")?,
+        },
+        _ => return None,
+    })
 }
 
 /// The `review/start` target for `/review [arguments]`, as the TUI's review
@@ -4447,6 +4477,7 @@ fn history_items<'a>(scope: &str, turns: impl IntoIterator<Item = &'a Value>) ->
                         attachments: None,
                         mentions: None,
                         rewind: None,
+                        review: None,
                     },
                 ));
             } else if let Some(item) = item(scope, native, true, Some(turn_id.clone())) {
