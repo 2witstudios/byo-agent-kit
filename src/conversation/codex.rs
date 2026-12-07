@@ -272,6 +272,10 @@ pub struct CodexDriver {
     limits_reported: bool,
     /// What a rewind can go back to and what it removes.
     ledger: Ledger,
+    /// The mode the chat works in outside Plan: where Plan returns to.
+    work_mode: Option<Mode>,
+    /// Plan proposals shown, which `implement_plan` can approve.
+    proposals: HashSet<String>,
     /// The thread's service tier and reasoning summary, as Codex last said.
     service_tier: Option<String>,
     summary: Option<String>,
@@ -348,6 +352,8 @@ impl CodexDriver {
             limits: Limits::default(),
             limits_reported: false,
             ledger: Ledger::default(),
+            work_mode: None,
+            proposals: HashSet::new(),
             service_tier: None,
             summary: None,
             next_id: 0,
@@ -416,9 +422,21 @@ impl CodexDriver {
             .in_flight_settings()
             .and_then(|settings| settings.mode)
             .or(self.current_mode);
+        // Codex's TUI switches to and from Plan only between turns.
+        if (mode == Mode::Plan) != (self.selected_mode() == Some(Mode::Plan))
+            && self.turns.current().is_some()
+        {
+            return Err(DriverError::InvalidDecision(
+                "Wait for Codex to finish before switching Plan mode.".into(),
+            ));
+        }
         self.held.mode = (next_mode != Some(mode)).then_some(mode);
+        if mode != Mode::Plan {
+            self.work_mode = Some(mode);
+        }
         Ok(vec![self.session(SessionInfoUpdate {
             current_mode: Some(mode.id().to_owned()),
+            mode_cycle: Some(self.mode_cycle()),
             ..Default::default()
         })])
     }
@@ -850,6 +868,52 @@ impl CodexDriver {
             .or(self.current_model.as_deref())
     }
 
+    /// The mode the chat works in outside Plan: the one chosen last, else
+    /// Codex's own default approval (`on-request`).
+    fn work_mode(&self) -> Mode {
+        match self.selected_mode() {
+            Some(mode) if mode != Mode::Plan => mode,
+            _ => self
+                .work_mode
+                .or(self.current_mode.filter(|mode| *mode != Mode::Plan))
+                .unwrap_or(Mode::AcceptEdits),
+        }
+    }
+
+    /// Shift+Tab in Codex toggles Default and Plan.
+    fn mode_cycle(&self) -> Vec<String> {
+        vec![self.work_mode().id().to_owned(), Mode::Plan.id().to_owned()]
+    }
+
+    /// Approve a plan proposal: back to the working mode, and the message
+    /// Codex's TUI sends for "Yes, implement this plan".
+    fn implement_plan(
+        &mut self,
+        token: ActionToken,
+        item_id: &str,
+    ) -> Result<Vec<Effect>, DriverError> {
+        if !self.proposals.contains(item_id) {
+            return Err(DriverError::InvalidDecision(
+                "There is no such plan to implement.".into(),
+            ));
+        }
+        if self.busy() {
+            return Err(DriverError::InvalidDecision(
+                "Wait for Codex to finish before implementing the plan.".into(),
+            ));
+        }
+        let mut out = self.set_mode(self.work_mode().id())?;
+        out.extend(self.send_message(&UserMessage {
+            text: IMPLEMENT_PLAN.into(),
+            ..Default::default()
+        })?);
+        out.push(Effect::ActionResult {
+            token,
+            result: Ok(ActionReply::Result(ActionResult::Ok)),
+        });
+        Ok(out)
+    }
+
     /// Stage a sandbox, service tier or reasoning summary for the next turn.
     fn change_setting(&mut self, id: &str, value: &str) -> Result<Vec<Effect>, DriverError> {
         let offered = self
@@ -914,6 +978,9 @@ impl CodexDriver {
                 && let Event::Item { item } = event.as_ref()
             {
                 self.ledger.note(item);
+                if matches!(item.body, ItemBody::PlanProposal { .. }) {
+                    self.proposals.insert(item.id.clone());
+                }
             }
         }
         for item in self.ledger.offerable() {
@@ -1673,7 +1740,7 @@ impl CodexDriver {
             modes: Some(
                 Mode::ALL
                     .into_iter()
-                    .chain((self.options.permission == PermissionMode::Plan).then_some(Mode::Plan))
+                    .chain([Mode::Plan])
                     .map(|m| ModeOption {
                         id: m.id().to_owned(),
                         label: m.label().to_owned(),
@@ -1685,6 +1752,7 @@ impl CodexDriver {
             commands: Some(self.commands()),
             rewind_options: Some(rewind_options()),
             settings: Some(self.settings()),
+            mode_cycle: Some(self.mode_cycle()),
             ..Default::default()
         })
     }
@@ -1930,6 +1998,9 @@ impl CodexDriver {
             && self.current_mode != Some(mode)
         {
             self.current_mode = Some(mode);
+            if mode != Mode::Plan {
+                self.work_mode = Some(mode);
+            }
             out.push(self.session(SessionInfoUpdate {
                 current_mode: self.selected_mode().map(|mode| mode.id().to_owned()),
                 ..Default::default()
@@ -2888,6 +2959,7 @@ impl Driver for CodexDriver {
             cost: false,
             // thread/revert; Codex has no way back from it (no redo).
             rewind: true,
+            implement_plan: true,
             ..Default::default()
         }
     }
@@ -3077,6 +3149,7 @@ impl Driver for CodexDriver {
             ConversationAction::Rewind { item_id, option_id } => {
                 self.rewind(token, item_id, option_id)
             }
+            ConversationAction::ImplementPlan { item_id } => self.implement_plan(token, item_id),
             _ => Err(DriverError::Unsupported("this action")),
         }
     }
@@ -3761,7 +3834,11 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
             return None;
         }
         // A plan Codex writes as prose is kept as its reply text.
-        "agentMessage" | "plan" => ItemBody::AssistantMessage {
+        "agentMessage" => ItemBody::AssistantMessage {
+            text: str_at(native, "text").to_owned(),
+        },
+        // A `<proposed_plan>` block from Plan mode, waiting to be approved.
+        "plan" => ItemBody::PlanProposal {
             text: str_at(native, "text").to_owned(),
         },
         "reasoning" => {
@@ -3899,6 +3976,9 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
     }
     Some(item)
 }
+
+/// What Codex's TUI sends for "Yes, implement this plan" (codex-plan:58).
+const IMPLEMENT_PLAN: &str = "Implement the plan.";
 
 /// Codex's sentinel for the standard tier: no service tier on purpose.
 const SERVICE_TIER_DEFAULT: &str = "default";
