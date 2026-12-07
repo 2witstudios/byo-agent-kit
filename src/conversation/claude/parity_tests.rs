@@ -2456,6 +2456,65 @@ fn given_a_rewind_to_a_follow_up_should_keep_what_came_before_it_in_its_turn() {
 }
 
 #[test]
+fn given_a_target_whose_turn_aged_out_should_rewind_every_later_turn() {
+    // given: a message whose turn left the turn list (more turns started
+    // since than the transcript keeps, none of them showing an item), then
+    // a later prompt
+    let cap = crate::conversation::MAX_TRANSCRIPT_ITEMS;
+    let mut driver = ClaudeDriver::new(options());
+    seed(&mut driver, &[("target", "t-target", true)]);
+    let empty: Vec<Effect> = (0..cap)
+        .map(|n| {
+            Effect::event(Event::TurnStarted {
+                turn_id: format!("quiet-{n}"),
+                started_at_ms: None,
+            })
+        })
+        .collect();
+    driver.note_shown(&empty);
+    seed(
+        &mut driver,
+        &[
+            ("later", "t-later", true),
+            ("later-reply", "t-later", false),
+        ],
+    );
+
+    // when
+    let removed = rewind_to(&mut driver, "target", |_| {});
+
+    // then: Claude no longer has anything after the target
+    assert_eq!(removed, ["target", "later", "later-reply"]);
+}
+
+#[test]
+fn given_a_target_with_no_turn_should_rewind_only_it() {
+    // given: a message that never belonged to a turn, after an earlier one
+    let mut driver = ClaudeDriver::new(options());
+    seed(&mut driver, &[("earlier", "t-earlier", true)]);
+    let item = Item::new(
+        "loose",
+        None,
+        ItemStatus::Completed,
+        ItemBody::UserMessage {
+            text: "loose".into(),
+            attachments: None,
+            mentions: None,
+            rewind: None,
+            review: None,
+        },
+    );
+    driver.note_sent(&item);
+    driver.note_shown(&[Effect::event(Event::Item { item })]);
+
+    // when
+    let removed = rewind_to(&mut driver, "loose", |_| {});
+
+    // then: no turn says what came after it, so earlier turns stay
+    assert_eq!(removed, ["loose"]);
+}
+
+#[test]
 fn given_a_full_transcript_should_rewind_to_its_oldest_message_after_a_send_evicts_it() {
     // given: a transcript at its cap whose oldest item is the target
     let cap = crate::conversation::MAX_TRANSCRIPT_ITEMS;

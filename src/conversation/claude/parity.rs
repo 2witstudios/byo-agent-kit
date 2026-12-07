@@ -153,6 +153,9 @@ struct Sent {
     /// The `uuid` of Claude's last assistant record before it: where a fork
     /// "before this message" resumes (`--resume-session-at`).
     before: Option<String>,
+    /// Its turn left the started turns the driver keeps: every turn still
+    /// kept started after it.
+    turn_aged_out: bool,
 }
 
 /// Where a conversation rewind cuts, fixed when it is asked for, so it
@@ -964,6 +967,11 @@ impl ClaudeDriver {
                     {
                         self.parity.turn_ids.remove(&old);
                         self.parity.turns_dropped += 1;
+                        for sent in self.parity.sent.values_mut() {
+                            if sent.item.turn_id.as_ref() == Some(&old) {
+                                sent.turn_aged_out = true;
+                            }
+                        }
                     }
                 }
                 Event::Item { item } if self.parity.shown_ids.insert(item.id.clone()) => {
@@ -1025,12 +1033,17 @@ impl ClaudeDriver {
                     .iter()
                     .position(|(id, _)| id == item_id)
                     .map_or(shown_before, |at| parity.shown_dropped + at);
-                let turn_at = sent
-                    .item
-                    .turn_id
-                    .as_ref()
-                    .and_then(|turn| parity.turn_order.iter().position(|t| t == turn))
-                    .map(|at| parity.turns_dropped + at);
+                // A turn that aged out came before every turn still kept;
+                // a message with no turn leaves the turns alone.
+                let turn_at = if sent.turn_aged_out {
+                    parity.turns_dropped.checked_sub(1)
+                } else {
+                    sent.item
+                        .turn_id
+                        .as_ref()
+                        .and_then(|turn| parity.turn_order.iter().position(|t| t == turn))
+                        .map(|at| parity.turns_dropped + at)
+                };
                 let cutoff = Box::new(Cutoff {
                     sent,
                     item_at,
@@ -1222,6 +1235,7 @@ impl ClaudeDriver {
             Sent {
                 item: item.clone(),
                 before,
+                turn_aged_out: false,
             },
         );
     }
