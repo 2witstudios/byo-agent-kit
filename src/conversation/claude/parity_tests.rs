@@ -794,6 +794,87 @@ fn given_a_session_should_cycle_modes_as_claude_codes_own_tui_does() {
     );
 }
 
+/// One launch in `claude-tui-shift-tab`: its extra flags, then each
+/// (from, to) the footer showed per Shift+Tab.
+type TuiLaunch = (Vec<String>, Vec<(String, String)>);
+
+fn tui_presses() -> Vec<TuiLaunch> {
+    let mut launches: Vec<TuiLaunch> = Vec::new();
+    let mut shown: Option<String> = None;
+    for line in lines(fixture!("claude-tui-shift-tab")) {
+        match line["call"].as_str() {
+            Some("launch") => {
+                let flags = line["argv"].as_array().unwrap()[3..]
+                    .iter()
+                    .map(|f| f.as_str().unwrap().to_owned())
+                    .collect();
+                launches.push((flags, Vec::new()));
+                shown = None;
+            }
+            Some("screen") => {
+                let mode = line["mode"].as_str().unwrap().to_owned();
+                if let Some(from) = shown.replace(mode.clone()) {
+                    launches.last_mut().unwrap().1.push((from, mode));
+                }
+            }
+            _ => {}
+        }
+    }
+    launches
+}
+
+#[test]
+fn given_auto_mode_on_for_the_model_should_step_through_auto_as_claudes_tui_does_from_launch() {
+    // given: Claude's TUI launched plain, in default and with bypass allowed
+    let launches = tui_presses();
+    assert_eq!(launches.len(), 3);
+    for (flags, presses) in launches {
+        let bypass = flags
+            .iter()
+            .any(|f| f == "--allow-dangerously-skip-permissions");
+        // `claude-permissions` launches in default, never enters auto, and
+        // its models say `supportsAutoMode: true`
+        let replay = Replay::new(
+            fixture!("claude-permissions"),
+            OpenOptions {
+                permission: if bypass {
+                    PermissionMode::Auto
+                } else {
+                    PermissionMode::default()
+                },
+                ..options()
+            },
+        )
+        .finish();
+        let cycle = &replay.snapshot().session.mode_cycle;
+
+        // then: every press goes where the TUI's did
+        assert!(presses.len() >= 4, "{flags:?}");
+        for (from, to) in presses {
+            let at = cycle
+                .iter()
+                .position(|m| *m == from)
+                .unwrap_or_else(|| panic!("{flags:?}: {from} is not in {cycle:?}"));
+            assert_eq!(cycle[(at + 1) % cycle.len()], to, "{flags:?}: from {from}");
+        }
+    }
+}
+
+#[test]
+fn given_a_model_without_auto_mode_should_leave_auto_out_of_the_cycle() {
+    // given: a session whose models do not offer auto mode
+    let recording = fixture!("claude-permissions")
+        .replace("\"supportsAutoMode\":true", "\"supportsAutoMode\":false");
+    assert!(!recording.contains("\"supportsAutoMode\":true"));
+    let replay = Replay::new(&recording, options()).finish();
+
+    // then
+    assert_eq!(
+        replay.driver.mode_cycle(),
+        ["default", "acceptEdits", "plan"]
+    );
+}
+
 // ----- VIS-A: rate-limit windows
 
 #[test]

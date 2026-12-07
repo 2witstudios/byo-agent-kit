@@ -359,14 +359,16 @@ impl ClaudeDriver {
     }
 
     /// The order Shift+Tab steps through modes in Claude Code's own TUI
-    /// (KEY-A): default, acceptEdits, plan, then bypassPermissions only when
-    /// launched with it, then auto only where auto mode is on.
+    /// (KEY-A, `claude-tui-shift-tab`): default, acceptEdits, plan, then
+    /// bypassPermissions only when launched with it, then auto when the
+    /// model offers it (`models[].supportsAutoMode`) or Claude already
+    /// reported being in it.
     pub(super) fn mode_cycle(&self) -> Vec<String> {
         let mut cycle: Vec<String> = ["default", "acceptEdits", "plan"].map(String::from).into();
         if self.options.permission == PermissionMode::Auto {
             cycle.push("bypassPermissions".into());
         }
-        if self.parity.auto_seen {
+        if self.parity.auto_seen || self.model_flag("supportsAutoMode") {
             cycle.push("auto".into());
         }
         cycle
