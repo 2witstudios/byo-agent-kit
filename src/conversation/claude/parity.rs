@@ -209,10 +209,16 @@ pub(super) struct Parity {
     sent: HashMap<String, Sent>,
     /// Sent messages not yet offered rewind, in the order sent.
     order: VecDeque<String>,
-    /// The `uuid` of the latest assistant record, by its message or tool ID,
-    /// and those IDs oldest first so the map stays as long as a transcript.
+    /// The `uuid` of each assistant record, by the rendered item it holds
+    /// (`<message>:<block>`), its tool call ID and (the latest) its message
+    /// ID; and those IDs oldest first so the map stays as long as a
+    /// transcript.
     native_uuid: HashMap<String, String>,
     native_order: VecDeque<String>,
+    /// The API message the last assistant record belonged to, and how many
+    /// of its content blocks Claude has recorded: Claude writes one record
+    /// per block, in order (`claude-background` 72, 83, 92).
+    blocks_recorded: Option<(String, usize)>,
     last_assistant_uuid: Option<String>,
     /// Tool calls already shown as denied this turn.
     denied: HashSet<String>,
@@ -1134,11 +1140,14 @@ impl ClaudeDriver {
         }
         let scope = format!("{}:", self.options.id_scope);
         let native = at.strip_prefix(&scope).unwrap_or(at);
-        let key = native.split(':').next().unwrap_or(native);
+        // The item's own record; an item not rendered from one block (such
+        // as a whole message) at its message's latest record.
+        let message = native.split(':').next().unwrap_or(native);
         let uuid = self
             .parity
             .native_uuid
-            .get(key)
+            .get(native)
+            .or_else(|| self.parity.native_uuid.get(message))
             .cloned()
             .ok_or("Claude cannot fork at this item.")?;
         Ok(SessionOrigin::Fork {
@@ -1157,12 +1166,25 @@ impl ClaudeDriver {
         }
         let message = &frame["message"];
         let id = str_at(message, "id");
-        let tools = message["content"]
+        let blocks: Vec<&Value> = message["content"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|block| str_at(block, "id"));
-        for key in std::iter::once(id).chain(tools) {
+            .collect();
+        // The rendered item of each block is `<message>:<block index>`.
+        let first = match &self.parity.blocks_recorded {
+            Some((message, count)) if message == id => *count,
+            _ => 0,
+        };
+        self.parity.blocks_recorded = Some((id.to_owned(), first + blocks.len()));
+        let rendered = (first..first + blocks.len()).map(|index| format!("{id}:{index}"));
+        let tools = blocks.iter().map(|block| str_at(block, "id").to_owned());
+        let keys: Vec<String> = std::iter::once(id.to_owned())
+            .chain(rendered.filter(|_| !id.is_empty()))
+            .chain(tools)
+            .collect();
+        for key in &keys {
+            let key = key.as_str();
             if key.is_empty() {
                 continue;
             }
