@@ -12,6 +12,7 @@ const USAGE_LIMIT: &str =
 const WEB: &str = include_str!("../../tests/fixtures/conversation/live/codex-web.ndjson");
 const ELICIT: &str = include_str!("../../tests/fixtures/conversation/live/codex-elicit.ndjson");
 const SESSIONS: &str = include_str!("../../tests/fixtures/conversation/live/codex-sessions.ndjson");
+const IMAGE: &str = include_str!("../../tests/fixtures/conversation/live/codex-image.ndjson");
 const REVIEW: &str = include_str!("../../tests/fixtures/conversation/live/codex-review.ndjson");
 
 /// The frames Codex sent in a capture, for one method.
@@ -1878,4 +1879,68 @@ fn given_a_model_change_should_drop_a_staged_effort_the_new_model_does_not_take(
     let sent = turn["params"]["effort"].as_str().unwrap();
     assert_eq!(session.current_effort.as_deref(), Some(sent));
     assert_ne!(sent, "ultra");
+}
+
+/// Every `imageGeneration` item in a capture, wherever it is nested.
+fn image_items(recording: &str) -> Vec<Value> {
+    fn walk(value: &Value, out: &mut Vec<Value>) {
+        match value {
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("imageGeneration") {
+                    out.push(value.clone());
+                }
+                map.values().for_each(|v| walk(v, out));
+            }
+            Value::Array(list) => list.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    frames(recording).for_each(|line| walk(&line, &mut out));
+    out
+}
+
+#[test]
+fn given_a_saved_generated_image_should_show_the_file_and_the_revised_prompt() {
+    let recorded = image_items(IMAGE);
+    assert_eq!(recorded.len(), 2);
+    let item = item("s", &recorded[0], true, Some("t".into())).unwrap();
+    assert_eq!(item.status, ItemStatus::Completed);
+    assert_eq!(
+        item.body,
+        ItemBody::GeneratedImage {
+            path: Some(recorded[0]["savedPath"].as_str().unwrap().to_owned()),
+            prompt: None,
+            revised_prompt: Some(recorded[0]["revisedPrompt"].as_str().unwrap().to_owned()),
+            // The file holds the image; the inline copy is not repeated.
+            data_base64: None,
+        }
+    );
+}
+
+#[test]
+fn given_a_generated_image_codex_could_not_save_should_carry_the_inline_image() {
+    // Codex 0.173 completes the item with savedPath null when writing the
+    // file fails (ext/image-generation/src/tool.rs, save_image_generation_result).
+    let mut native = image_items(IMAGE).remove(0);
+    native["savedPath"] = Value::Null;
+    let result = native["result"].as_str().unwrap().to_owned();
+    let ItemBody::GeneratedImage {
+        path, data_base64, ..
+    } = item("s", &native, true, None).unwrap().body
+    else {
+        panic!("a generated image")
+    };
+    assert_eq!((path, data_base64), (None, Some(result)));
+
+    // An attachment-store image has neither: the item still shows.
+    native.as_object_mut().unwrap().remove("result");
+    native["fileId"] = json!("file-1");
+    let ItemBody::GeneratedImage {
+        path, data_base64, ..
+    } = item("s", &native, true, None).unwrap().body
+    else {
+        panic!("a generated image")
+    };
+    assert_eq!((path, data_base64), (None, None));
 }

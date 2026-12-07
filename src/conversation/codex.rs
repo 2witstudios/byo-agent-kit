@@ -3510,6 +3510,22 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
                 String::new(),
             )
         }
+        // The image is saved under $CODEX_HOME/generated_images; when that
+        // write fails Codex leaves savedPath null and the inline base64
+        // result is the only copy. An attachment-store `fileId` has neither.
+        "imageGeneration" => {
+            let non_empty = |key| Some(str_at(native, key)).filter(|v| !v.is_empty());
+            let path = non_empty("savedPath").map(str::to_owned);
+            ItemBody::GeneratedImage {
+                data_base64: path
+                    .is_none()
+                    .then(|| non_empty("result").map(|r| r.trim().to_owned()))
+                    .flatten(),
+                path,
+                prompt: None,
+                revised_prompt: non_empty("revisedPrompt").map(str::to_owned),
+            }
+        }
         "contextCompaction" => ItemBody::Compaction { summary: None },
         "enteredReviewMode" | "exitedReviewMode" => ItemBody::Notice {
             level: NoticeLevel::Info,
