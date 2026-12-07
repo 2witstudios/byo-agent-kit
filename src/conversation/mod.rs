@@ -5,6 +5,7 @@
 
 pub mod acp;
 mod acp_form;
+pub mod action;
 pub mod claude;
 pub mod codex;
 pub mod driver;
@@ -15,9 +16,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use action::{
+    ActionReply, ActionResult, ActionToken, ContextCategory, ConversationAction, ModelUsage,
+    PermissionAction, ReviewTarget, SavedPermission, SessionOrigin, SessionStats, ToolUsage,
+};
 pub use driver::{
-    CodexSandbox, Driver, DriverError, Effect, OpenOptions, PermissionMode, PreparedAttachment,
-    SendIds,
+    CodexSandbox, Driver, DriverError, Effect, NativeSession, OpenOptions, PermissionMode,
+    PreparedAttachment, SendIds,
 };
 pub use input::{Attachment, Mention, Sender, SenderSource, UserMessage};
 pub use reduce::Conversation;
@@ -121,6 +126,38 @@ pub struct FileChange {
     /// when it did not; `diff` is always there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hunks: Vec<Hunk>,
+    /// What the agent's language servers reported for the file after this
+    /// change (OpenCode's post-edit LSP diagnostics). Empty when none were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+/// One problem a language server found in a file. Lines and columns start at 1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Diagnostic {
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub column: Option<u32>,
+    /// The server or tool that reported it, such as `rust-analyzer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub source: Option<String>,
 }
 
 /// One contiguous part of a file change, as a unified diff's `@@ -old_start,old_lines
@@ -142,6 +179,44 @@ pub struct Hunk {
 pub struct WebResult {
     pub title: String,
     pub url: String,
+    /// A short excerpt of the page, when the agent gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub snippet: Option<String>,
+}
+
+/// Live progress of a subagent while it works (Claude `task_progress`,
+/// OpenCode child-session updates). Every field is what the agent last said.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SubagentProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub tool_uses: Option<u32>,
+    /// The tool it ran last, such as `Grep`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub last_tool: Option<String>,
+    /// A one-line summary of what it is doing or did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub summary: Option<String>,
+}
+
+/// How a hook ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum HookOutcome {
+    Success,
+    Error,
+    Cancelled,
+    /// Any outcome this build does not know.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,12 +257,22 @@ pub enum ItemBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         mentions: Option<Vec<Mention>>,
+        /// The `SessionInfo::rewind_options` IDs that can rewind to this
+        /// message. Absent or empty: it cannot be rewound to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        rewind: Option<Vec<String>>,
     },
     AssistantMessage {
         text: String,
     },
     Reasoning {
         text: String,
+        /// The agent's summary of its reasoning (Codex reasoning summaries),
+        /// not the raw reasoning text.
+        #[serde(default, skip_serializing_if = "is_false")]
+        #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+        summary: bool,
     },
     Command {
         command: String,
@@ -233,6 +318,66 @@ pub enum ItemBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         agent: Option<String>,
+        /// Live progress while it runs; the item status says whether it does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        progress: Option<SubagentProgress>,
+        /// How long it ran, when the agent said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+        duration_ms: Option<u64>,
+    },
+    /// A hook the agent ran around one of its own events (Claude
+    /// `hook_started` / `hook_response`). Running until it ends.
+    Hook {
+        /// The agent's event name, such as `PreToolUse`.
+        event: String,
+        /// The hook's name or command.
+        name: String,
+        #[serde(default)]
+        output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        outcome: Option<HookOutcome>,
+    },
+    /// A tool call the agent's permission rules refused without asking.
+    PermissionDenied {
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        reason: Option<String>,
+        /// What the call would have done, such as the command or path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        input_summary: Option<String>,
+    },
+    /// Every file the turn changed so far, as one diff (Codex
+    /// `turn/diff/updated`). One per turn, with the ID `turn-diff:{turn_id}`;
+    /// each update replaces it.
+    TurnDiff {
+        changes: Vec<FileChange>,
+    },
+    /// An image the agent generated. Its bytes are read with
+    /// `conversation_attachment_read` at index 0.
+    GeneratedImage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        prompt: Option<String>,
+        /// The prompt as the image model rewrote it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        revised_prompt: Option<String>,
+    },
+    /// A plan the agent proposes and waits to have approved (Codex plan mode).
+    /// Approving it is the `implement_plan` action with this item's ID.
+    PlanProposal {
+        text: String,
     },
     /// An item type added after this client was built (CONV-006): read so
     /// the rest of the conversation still decodes, and shown as nothing.
@@ -377,6 +522,15 @@ pub struct RuntimeRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<Question>,
     pub status: RequestStatus,
+    /// The MCP server asking, for an MCP elicitation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub server: Option<String>,
+    /// A page to open to answer (an MCP URL elicitation). Answered with the
+    /// request's options once the person has finished there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub url: Option<String>,
 }
 
 /// A person's answer to a [`RuntimeRequest`].
@@ -496,6 +650,10 @@ pub struct Capabilities {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub set_mode: bool,
+    /// The reasoning effort can be changed during the session.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub set_effort: bool,
     /// Images can be sent with a message.
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
@@ -516,6 +674,118 @@ pub struct Capabilities {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub cost: bool,
+    // Actions (`conversation_action`). Each gates its action family; all
+    // default off and are left out of the JSON when off.
+    /// `list_sessions` and `open_session`: [`Driver::list_sessions`] works.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub list_sessions: bool,
+    /// `fork`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub fork: bool,
+    /// `rewind`, with the choices in `SessionInfo::rewind_options`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub rewind: bool,
+    /// `redo`: undo the last rewind.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub redo: bool,
+    /// `SessionInfo::background_tasks` is reported and `stop_task` works.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub background_tasks: bool,
+    /// `context_breakdown`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub context_breakdown: bool,
+    /// `mcp_reconnect` and `mcp_authenticate`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub mcp_actions: bool,
+    /// `review` with every `ReviewTarget`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub review_targets: bool,
+    /// `implement_plan` on a `plan_proposal` item.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub implement_plan: bool,
+    /// `share` and `unshare`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub share: bool,
+    /// `rename`: the session title can be changed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub rename: bool,
+    /// `stats`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub stats: bool,
+    /// `saved_permissions` and `revoke_permission`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub saved_permissions: bool,
+}
+
+impl Capabilities {
+    /// Whether this agent offers `action` (CONV-005: a client shows only
+    /// what is true here, and the daemon refuses the rest).
+    pub fn allows(&self, action: &ConversationAction) -> bool {
+        use ConversationAction as A;
+        match action {
+            A::ListSessions | A::OpenSession { .. } => self.list_sessions,
+            A::Fork { .. } => self.fork,
+            A::Rewind { .. } => self.rewind,
+            A::Redo => self.redo,
+            A::StopTask { .. } => self.background_tasks,
+            A::ContextBreakdown => self.context_breakdown,
+            A::McpReconnect { .. } | A::McpAuthenticate { .. } => self.mcp_actions,
+            A::Review { .. } => self.review_targets,
+            A::ImplementPlan { .. } => self.implement_plan,
+            A::Share | A::Unshare => self.share,
+            A::Rename { .. } => self.rename,
+            A::Stats => self.stats,
+            A::SavedPermissions | A::RevokePermission { .. } => self.saved_permissions,
+            A::Unknown => false,
+        }
+    }
+
+    /// Every capability either side reports. For a host that serves some
+    /// actions itself (such as the OpenCode server connection) on top of
+    /// what the driver reports.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            streaming: self.streaming || other.streaming,
+            interrupt: self.interrupt || other.interrupt,
+            approvals: self.approvals || other.approvals,
+            questions: self.questions || other.questions,
+            resume: self.resume || other.resume,
+            set_model: self.set_model || other.set_model,
+            set_mode: self.set_mode || other.set_mode,
+            set_effort: self.set_effort || other.set_effort,
+            attachments: self.attachments || other.attachments,
+            steer: self.steer || other.steer,
+            native_follow_up: self.native_follow_up || other.native_follow_up,
+            compact: self.compact || other.compact,
+            cost: self.cost || other.cost,
+            list_sessions: self.list_sessions || other.list_sessions,
+            fork: self.fork || other.fork,
+            rewind: self.rewind || other.rewind,
+            redo: self.redo || other.redo,
+            background_tasks: self.background_tasks || other.background_tasks,
+            context_breakdown: self.context_breakdown || other.context_breakdown,
+            mcp_actions: self.mcp_actions || other.mcp_actions,
+            review_targets: self.review_targets || other.review_targets,
+            implement_plan: self.implement_plan || other.implement_plan,
+            share: self.share || other.share,
+            rename: self.rename || other.rename,
+            stats: self.stats || other.stats,
+            saved_permissions: self.saved_permissions || other.saved_permissions,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,6 +827,18 @@ pub struct ModelOption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ModeOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub description: Option<String>,
+}
+
+/// A reasoning effort the agent offers for the current model. `id` is what an
+/// effort change sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EffortOption {
     pub id: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -645,6 +927,263 @@ pub struct RateLimit {
     pub resets_at_ms: Option<i64>,
 }
 
+/// Utilization at or above which a window reads as `warning` when the agent
+/// gives a number but no status of its own.
+pub const RATE_LIMIT_WARNING_AT: f64 = 0.8;
+
+impl RateLimitStatus {
+    /// The status to show: the agent's own when it gave one, else derived
+    /// from utilization (≥ 1 limited, ≥ [`RATE_LIMIT_WARNING_AT`] warning).
+    pub fn derive(reported: Option<Self>, utilization: Option<f64>) -> Self {
+        let derived = match utilization {
+            Some(used) if used >= 1.0 => Self::Limited,
+            Some(used) if used >= RATE_LIMIT_WARNING_AT => Self::Warning,
+            _ => Self::Ok,
+        };
+        match reported {
+            // An agent that says ok while the number says otherwise still warns.
+            Some(Self::Ok) | None => derived,
+            Some(status) => status,
+        }
+    }
+
+    fn severity(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Warning => 1,
+            Self::Limited => 2,
+        }
+    }
+}
+
+/// One usage-limit window: Claude's five-hour and weekly limits, Codex's
+/// primary and secondary windows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct RateLimitWindow {
+    /// Stable across updates: `five_hour`, `weekly`, `opus_weekly`,
+    /// `primary`, `secondary`, or the agent's own name for any other.
+    pub id: String,
+    /// What to show for it, such as "5-hour limit".
+    pub label: String,
+    pub status: RateLimitStatus,
+    /// How much of it is used, from 0 to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub utilization: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub resets_at_ms: Option<i64>,
+    /// The window's length, when the agent says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub window_minutes: Option<u64>,
+}
+
+impl RateLimitWindow {
+    /// A window whose status is derived with [`RateLimitStatus::derive`].
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        reported: Option<RateLimitStatus>,
+        utilization: Option<f64>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            status: RateLimitStatus::derive(reported, utilization),
+            utilization,
+            resets_at_ms: None,
+            window_minutes: None,
+        }
+    }
+}
+
+/// The single `rate_limit` older clients read: the most constrained window
+/// (worst status, then highest use, then soonest reset).
+pub fn most_constrained(windows: &[RateLimitWindow]) -> Option<RateLimit> {
+    windows
+        .iter()
+        .max_by(|a, b| {
+            a.status
+                .severity()
+                .cmp(&b.status.severity())
+                .then(
+                    a.utilization
+                        .unwrap_or(0.0)
+                        .total_cmp(&b.utilization.unwrap_or(0.0)),
+                )
+                .then(
+                    b.resets_at_ms
+                        .unwrap_or(i64::MAX)
+                        .cmp(&a.resets_at_ms.unwrap_or(i64::MAX)),
+                )
+        })
+        .map(|window| RateLimit {
+            status: window.status,
+            utilization: window.utilization,
+            resets_at_ms: window.resets_at_ms,
+        })
+}
+
+/// What a transient pause is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    /// Retrying a failed request.
+    Retrying,
+    /// Compacting the conversation.
+    Compacting,
+    /// The provider is overloaded; waiting to try again.
+    Overloaded,
+    /// Waiting for a rate limit.
+    RateLimited,
+    /// A provider error the agent is reporting while it carries on.
+    Error,
+    /// Any kind this build does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// What the agent is doing right now besides its normal work, such as
+/// retrying after an overload. Set and cleared by the driver; cleared at
+/// the end of every turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Activity {
+    pub kind: ActivityKind,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub max_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub next_retry_at_ms: Option<i64>,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub since_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SettingKind {
+    /// One of `choices`.
+    Choice,
+    /// On or off: the value is `"true"` or `"false"`.
+    Toggle,
+}
+
+/// When a setting change takes effect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SettingApplies {
+    #[default]
+    NextTurn,
+    Immediately,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SettingChoice {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub description: Option<String>,
+}
+
+/// A session setting the agent offers beyond model, mode and effort: output
+/// style, fast mode, Codex sandbox, service tier, reasoning summaries.
+/// Changed with `conversation_set_setting`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SessionSetting {
+    /// Stable: `output_style`, `fast_mode`, `sandbox`, `service_tier`,
+    /// `reasoning_summary`, or the agent's own name.
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub description: Option<String>,
+    pub kind: SettingKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<SettingChoice>,
+    /// A choice ID, or `"true"`/`"false"` for a toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub current: Option<String>,
+    #[serde(default)]
+    pub applies: SettingApplies,
+}
+
+impl SessionSetting {
+    /// Whether `value` is one this setting takes.
+    pub fn accepts(&self, value: &str) -> bool {
+        match self.kind {
+            SettingKind::Toggle => matches!(value, "true" | "false"),
+            SettingKind::Choice => self.choices.iter().any(|choice| choice.id == value),
+        }
+    }
+}
+
+/// One way the agent can rewind to an earlier message, stating exactly what
+/// it restores (SES-F).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct RewindOption {
+    /// What `rewind` sends: `files`, `conversation`, `undo`, or the agent's own.
+    pub id: String,
+    pub label: String,
+    /// What it does and does not restore, in a sentence.
+    pub description: String,
+    /// Files go back to how they were before the message.
+    pub restores_files: bool,
+    /// The message and everything after it leave the conversation.
+    pub rewinds_conversation: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskKind {
+    Shell,
+    Agent,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+/// Work the agent left running in the background, such as a shell started
+/// with `run_in_background`. Stopped with the `stop_task` action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct BackgroundTask {
+    pub id: String,
+    pub kind: BackgroundTaskKind,
+    pub description: String,
+    pub status: BackgroundTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub command: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -718,6 +1257,11 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub current_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<EffortOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub current_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub usage: Option<Usage>,
@@ -729,6 +1273,24 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub account: Option<Account>,
+    /// Every usage-limit window the agent reports. `rate_limit` mirrors the
+    /// most constrained one for older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rate_limits: Vec<RateLimitWindow>,
+    /// A transient pause, such as a retry or compaction; absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub activity: Option<Activity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<SessionSetting>,
+    /// The mode IDs Shift+Tab steps through, in order, as the agent's own
+    /// terminal UI does. Empty: Shift+Tab does nothing special.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mode_cycle: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewind_options: Vec<RewindOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_tasks: Vec<BackgroundTask>,
 }
 
 impl SessionInfo {
@@ -764,6 +1326,12 @@ pub struct SessionInfoUpdate {
     pub current_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
+    pub efforts: Option<Vec<EffortOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub current_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -774,6 +1342,23 @@ pub struct SessionInfoUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub account: Option<Account>,
+    /// Replaces every window. Without `rate_limit` in the same update,
+    /// `rate_limit` becomes the most constrained of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub rate_limits: Option<Vec<RateLimitWindow>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub settings: Option<Vec<SessionSetting>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub mode_cycle: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub rewind_options: Option<Vec<RewindOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub background_tasks: Option<Vec<BackgroundTask>>,
 }
 
 impl SessionInfo {
@@ -796,11 +1381,30 @@ impl SessionInfo {
         set_some(&mut self.current_model, &update.current_model);
         set(&mut self.modes, &update.modes);
         set_some(&mut self.current_mode, &update.current_mode);
+        set(&mut self.efforts, &update.efforts);
+        set_some(&mut self.current_effort, &update.current_effort);
         set_some(&mut self.usage, &update.usage);
         set_some(&mut self.rate_limit, &update.rate_limit);
         set(&mut self.mcp_servers, &update.mcp_servers);
         set_some(&mut self.account, &update.account);
         set_some(&mut self.goal, &update.goal);
+        set(&mut self.rate_limits, &update.rate_limits);
+        if update.rate_limits.is_some() && update.rate_limit.is_none() {
+            self.rate_limit = most_constrained(&self.rate_limits).or(self.rate_limit.take());
+        }
+        set(&mut self.settings, &update.settings);
+        set(&mut self.mode_cycle, &update.mode_cycle);
+        set(&mut self.rewind_options, &update.rewind_options);
+        set(&mut self.background_tasks, &update.background_tasks);
+        // An effort the current model does not offer is no selection.
+        if update.efforts.is_some()
+            && self
+                .current_effort
+                .as_ref()
+                .is_some_and(|current| !self.efforts.iter().any(|e| e.id == *current))
+        {
+            self.current_effort = None;
+        }
         *self != before
     }
 }
@@ -1046,6 +1650,13 @@ pub enum Event {
     Delivery {
         delivery: Box<Delivery>,
     },
+    /// Set `SessionInfo::activity`, or clear it when absent. Every turn end
+    /// clears it too.
+    Activity {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        activity: Option<Activity>,
+    },
     /// Internal signal to replace the transcript with a fresh snapshot.
     #[serde(skip)]
     #[cfg_attr(feature = "ts", ts(skip))]
@@ -1055,4 +1666,382 @@ pub enum Event {
     #[serde(other)]
     #[cfg_attr(feature = "ts", ts(skip))]
     Unknown,
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    fn window(id: &str, status: RateLimitStatus, used: Option<f64>) -> RateLimitWindow {
+        RateLimitWindow {
+            status,
+            ..RateLimitWindow::new(id, id, None, used)
+        }
+    }
+
+    #[test]
+    fn given_only_utilization_should_derive_the_status_from_it() {
+        assert_eq!(RateLimitStatus::derive(None, None), RateLimitStatus::Ok);
+        assert_eq!(
+            RateLimitStatus::derive(None, Some(0.79)),
+            RateLimitStatus::Ok
+        );
+        assert_eq!(
+            RateLimitStatus::derive(None, Some(0.8)),
+            RateLimitStatus::Warning
+        );
+        assert_eq!(
+            RateLimitStatus::derive(None, Some(1.0)),
+            RateLimitStatus::Limited
+        );
+    }
+
+    #[test]
+    fn given_a_reported_status_should_keep_it_unless_ok_contradicts_the_number() {
+        assert_eq!(
+            RateLimitStatus::derive(Some(RateLimitStatus::Limited), Some(0.1)),
+            RateLimitStatus::Limited
+        );
+        assert_eq!(
+            RateLimitStatus::derive(Some(RateLimitStatus::Warning), None),
+            RateLimitStatus::Warning
+        );
+        assert_eq!(
+            RateLimitStatus::derive(Some(RateLimitStatus::Ok), Some(0.92)),
+            RateLimitStatus::Warning
+        );
+    }
+
+    #[test]
+    fn given_windows_without_a_single_limit_should_mirror_the_most_constrained() {
+        // given
+        let mut session = SessionInfo::default();
+        let mut weekly = window("weekly", RateLimitStatus::Warning, Some(0.85));
+        weekly.resets_at_ms = Some(9_000);
+        let update = SessionInfoUpdate {
+            rate_limits: Some(vec![
+                window("five_hour", RateLimitStatus::Ok, Some(0.95)),
+                weekly,
+            ]),
+            ..Default::default()
+        };
+
+        // when
+        let changed = session.merge(&update);
+
+        // then: a warning outranks a higher number that is still ok
+        assert!(changed);
+        assert_eq!(
+            session.rate_limit,
+            Some(RateLimit {
+                status: RateLimitStatus::Warning,
+                utilization: Some(0.85),
+                resets_at_ms: Some(9_000),
+            })
+        );
+        assert_eq!(session.rate_limits.len(), 2);
+    }
+
+    #[test]
+    fn given_windows_and_an_explicit_single_limit_should_keep_the_explicit_one() {
+        // given
+        let mut session = SessionInfo::default();
+        let explicit = RateLimit {
+            status: RateLimitStatus::Limited,
+            utilization: None,
+            resets_at_ms: Some(1),
+        };
+
+        // when
+        session.merge(&SessionInfoUpdate {
+            rate_limit: Some(explicit.clone()),
+            rate_limits: Some(vec![window("primary", RateLimitStatus::Ok, Some(0.2))]),
+            ..Default::default()
+        });
+
+        // then
+        assert_eq!(session.rate_limit, Some(explicit));
+    }
+
+    fn effort(id: &str) -> EffortOption {
+        EffortOption {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+        }
+    }
+
+    #[test]
+    fn given_new_efforts_without_the_current_one_should_clear_the_selection() {
+        // given: high is selected on a model that offers it
+        let mut session = SessionInfo {
+            efforts: vec![effort("low"), effort("high")],
+            current_effort: Some("high".into()),
+            ..Default::default()
+        };
+
+        // when: the model changes to one that offers only low and medium
+        session.merge(&SessionInfoUpdate {
+            efforts: Some(vec![effort("low"), effort("medium")]),
+            ..Default::default()
+        });
+
+        // then
+        assert_eq!(session.current_effort, None);
+    }
+
+    #[test]
+    fn given_new_efforts_with_a_new_current_one_should_keep_that_selection() {
+        // given
+        let mut session = SessionInfo {
+            efforts: vec![effort("high")],
+            current_effort: Some("high".into()),
+            ..Default::default()
+        };
+
+        // when
+        session.merge(&SessionInfoUpdate {
+            efforts: Some(vec![effort("low"), effort("medium")]),
+            current_effort: Some("medium".into()),
+            ..Default::default()
+        });
+
+        // then
+        assert_eq!(session.current_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn given_new_efforts_still_offering_the_current_one_should_keep_it() {
+        let mut session = SessionInfo {
+            efforts: vec![effort("high")],
+            current_effort: Some("high".into()),
+            ..Default::default()
+        };
+        session.merge(&SessionInfoUpdate {
+            efforts: Some(vec![effort("low"), effort("high")]),
+            ..Default::default()
+        });
+        assert_eq!(session.current_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn given_a_setting_should_accept_only_its_own_values() {
+        let toggle = SessionSetting {
+            id: "fast_mode".into(),
+            label: "Fast mode".into(),
+            description: None,
+            kind: SettingKind::Toggle,
+            choices: Vec::new(),
+            current: Some("false".into()),
+            applies: SettingApplies::Immediately,
+        };
+        let choice = SessionSetting {
+            id: "sandbox".into(),
+            kind: SettingKind::Choice,
+            choices: vec![SettingChoice {
+                id: "read-only".into(),
+                label: "Read only".into(),
+                description: None,
+            }],
+            ..toggle.clone()
+        };
+        assert!(toggle.accepts("true") && toggle.accepts("false"));
+        assert!(!toggle.accepts("yes"));
+        assert!(choice.accepts("read-only"));
+        assert!(!choice.accepts("true"));
+    }
+
+    #[test]
+    fn given_capabilities_should_gate_each_action_family_by_its_flag() {
+        use ConversationAction as A;
+        let none = Capabilities::default();
+        let actions = [
+            A::ListSessions,
+            A::OpenSession {
+                session_id: "s".into(),
+            },
+            A::Fork { at_item_id: None },
+            A::Rewind {
+                item_id: "i".into(),
+                option_id: "files".into(),
+            },
+            A::Redo,
+            A::StopTask {
+                task_id: "t".into(),
+            },
+            A::ContextBreakdown,
+            A::McpReconnect { server: "s".into() },
+            A::McpAuthenticate { server: "s".into() },
+            A::Review {
+                target: ReviewTarget::Uncommitted,
+            },
+            A::ImplementPlan {
+                item_id: "i".into(),
+            },
+            A::Share,
+            A::Unshare,
+            A::Rename { title: "t".into() },
+            A::Stats,
+            A::SavedPermissions,
+            A::RevokePermission { id: "r".into() },
+            A::Unknown,
+        ];
+        assert!(actions.iter().all(|a| !none.allows(a)));
+        let all = Capabilities {
+            list_sessions: true,
+            fork: true,
+            rewind: true,
+            redo: true,
+            background_tasks: true,
+            context_breakdown: true,
+            mcp_actions: true,
+            review_targets: true,
+            implement_plan: true,
+            share: true,
+            rename: true,
+            stats: true,
+            saved_permissions: true,
+            ..Default::default()
+        };
+        let allowed: Vec<&str> = actions
+            .iter()
+            .filter(|a| !all.allows(a))
+            .map(|a| a.name())
+            .collect();
+        assert_eq!(allowed, ["unknown"]);
+        let only_fork = Capabilities {
+            fork: true,
+            ..Default::default()
+        };
+        assert!(only_fork.allows(&A::Fork { at_item_id: None }));
+        assert!(!only_fork.allows(&A::Redo));
+    }
+
+    #[test]
+    fn given_two_capability_sets_should_union_every_flag() {
+        let driver = Capabilities {
+            streaming: true,
+            ..Default::default()
+        };
+        let server = Capabilities {
+            share: true,
+            stats: true,
+            ..Default::default()
+        };
+        let both = driver.union(server);
+        assert!(both.streaming && both.share && both.stats);
+        assert!(!both.fork);
+    }
+
+    #[test]
+    fn given_an_old_capabilities_object_should_read_every_action_flag_as_off() {
+        let caps: Capabilities = serde_json::from_str(r#"{"streaming":true}"#).unwrap();
+        assert!(!caps.fork && !caps.rewind && !caps.saved_permissions);
+        let json = serde_json::to_string(&Capabilities::default()).unwrap();
+        assert!(
+            !json.contains("fork"),
+            "off action flags are left out: {json}"
+        );
+    }
+
+    #[test]
+    fn given_each_new_item_body_should_round_trip_with_its_wire_name() {
+        let cases = [
+            r#"{"id":"h","status":"completed","type":"hook","event":"PreToolUse","name":"lint","output":"ok","exit_code":0,"outcome":"success"}"#,
+            r#"{"id":"p","status":"completed","type":"permission_denied","tool":"Bash","reason":"denied by rule","input_summary":"rm -rf /"}"#,
+            r#"{"id":"d","status":"running","type":"turn_diff","changes":[{"path":"a.rs","kind":"modify","diff":"+x\n","diagnostics":[{"severity":"error","message":"boom","line":3,"column":1,"source":"rustc"}]}]}"#,
+            r#"{"id":"g","status":"completed","type":"generated_image","path":"/tmp/a.png","prompt":"a cat","revised_prompt":"a small cat"}"#,
+            r#"{"id":"pp","status":"completed","type":"plan_proposal","text":"1. do it"}"#,
+            r#"{"id":"r","status":"completed","type":"reasoning","text":"thought","summary":true}"#,
+            r#"{"id":"s","status":"running","type":"subagent","title":"Explore","progress":{"tokens":1200,"tool_uses":3,"last_tool":"Grep","summary":"searching"},"duration_ms":40}"#,
+            r#"{"id":"u","status":"completed","type":"user_message","text":"hi","rewind":["files"]}"#,
+            r#"{"id":"w","status":"completed","type":"web_search","query":"q","results":[{"title":"T","url":"https://x","snippet":"s"}]}"#,
+        ];
+        for json in cases {
+            let item: Item = serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}: {json}"));
+            assert!(!matches!(item.body, ItemBody::Unknown), "{json}");
+            let back: serde_json::Value = serde_json::to_value(&item).unwrap();
+            let want: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(back, want, "{json}");
+        }
+    }
+
+    #[test]
+    fn given_a_session_with_every_new_field_should_round_trip() {
+        let json = r#"{
+            "rate_limits":[{"id":"five_hour","label":"5-hour limit","status":"warning","utilization":0.83,"resets_at_ms":10,"window_minutes":300}],
+            "activity":{"kind":"retrying","message":"Overloaded","attempt":1,"max_attempts":10,"next_retry_at_ms":20,"since_ms":5},
+            "settings":[{"id":"sandbox","label":"Sandbox","kind":"choice","choices":[{"id":"read-only","label":"Read only"}],"current":"read-only","applies":"next_turn"}],
+            "mode_cycle":["default","acceptEdits","plan"],
+            "rewind_options":[{"id":"files","label":"Restore files","description":"Restore files to before this message. The conversation is kept.","restores_files":true,"rewinds_conversation":false}],
+            "background_tasks":[{"id":"b1","kind":"shell","description":"npm run dev","status":"running","started_at_ms":3,"command":"npm run dev"}]
+        }"#;
+        let session: SessionInfo = serde_json::from_str(json).unwrap();
+        let back = serde_json::to_value(&session).unwrap();
+        assert_eq!(
+            back,
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+        let activity: Activity =
+            serde_json::from_str(r#"{"kind":"thinking_hard","message":"m","since_ms":1}"#).unwrap();
+        assert_eq!(activity.kind, ActivityKind::Other);
+    }
+
+    #[test]
+    fn given_an_elicitation_request_should_carry_its_server_and_url() {
+        let json = r#"{"id":"e1","kind":"question","title":"Sign in","status":"pending","server":"github","url":"https://example.test/auth"}"#;
+        let request: RuntimeRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(request.server.as_deref(), Some("github"));
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+    }
+
+    #[test]
+    fn given_each_action_and_result_should_round_trip_with_its_wire_name() {
+        let actions = [
+            r#"{"type":"list_sessions"}"#,
+            r#"{"type":"open_session","session_id":"s1"}"#,
+            r#"{"type":"fork","at_item_id":"u1"}"#,
+            r#"{"type":"rewind","item_id":"u1","option_id":"files"}"#,
+            r#"{"type":"redo"}"#,
+            r#"{"type":"stop_task","task_id":"b1"}"#,
+            r#"{"type":"context_breakdown"}"#,
+            r#"{"type":"mcp_reconnect","server":"github"}"#,
+            r#"{"type":"mcp_authenticate","server":"github"}"#,
+            r#"{"type":"review","target":{"type":"base_branch","branch":"main"}}"#,
+            r#"{"type":"review","target":{"type":"commit","sha":"abc","title":"fix"}}"#,
+            r#"{"type":"review","target":{"type":"uncommitted"}}"#,
+            r#"{"type":"review","target":{"type":"custom","instructions":"look at auth"}}"#,
+            r#"{"type":"implement_plan","item_id":"pp"}"#,
+            r#"{"type":"share"}"#,
+            r#"{"type":"unshare"}"#,
+            r#"{"type":"rename","title":"New"}"#,
+            r#"{"type":"stats"}"#,
+            r#"{"type":"saved_permissions"}"#,
+            r#"{"type":"revoke_permission","id":"p1"}"#,
+        ];
+        for json in actions {
+            let action: ConversationAction = serde_json::from_str(json).unwrap();
+            assert!(json.contains(action.name()), "{json}");
+            assert_eq!(serde_json::to_string(&action).unwrap(), json);
+        }
+        let results = [
+            r#"{"type":"ok"}"#,
+            r#"{"type":"sessions","sessions":[{"id":"s1","cwd":"/work","label":"Fix the parser"}]}"#,
+            r#"{"type":"spawned","agent_id":"ag-2"}"#,
+            r#"{"type":"context_breakdown","categories":[{"name":"System prompt","tokens":3000,"color_hint":"promptBorder"}],"total":3000,"window":200000}"#,
+            r#"{"type":"auth_url","url":"https://x"}"#,
+            r#"{"type":"share_url","url":"https://opncd.ai/s/1"}"#,
+            r#"{"type":"stats","stats":{"period":"last 7 days","sessions":4,"messages":20,"days":7,"tokens":{"input_tokens":1,"output_tokens":2,"cache_read_tokens":0,"cache_write_tokens":0,"reasoning_tokens":0},"cost":{"amount":0.5,"currency":"USD"},"models":[{"model":"m","messages":3}],"tools":[{"name":"bash","calls":5,"failures":1}]}}"#,
+            r#"{"type":"saved_permissions","rules":[{"id":"p1","permission":"bash","pattern":"git *","action":"allow"}]}"#,
+        ];
+        for json in results {
+            let result: ActionResult = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&result).unwrap(), json);
+        }
+        let unknown: ConversationAction = serde_json::from_str(r#"{"type":"teleport"}"#).unwrap();
+        assert_eq!(unknown, ConversationAction::Unknown);
+    }
 }
