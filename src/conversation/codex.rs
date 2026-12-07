@@ -289,6 +289,9 @@ pub struct CodexDriver {
     frame_at_ms: Option<i64>,
     /// The mode the chat works in outside Plan: where Plan returns to.
     work_mode: Option<Mode>,
+    /// An effort chosen while in Plan. Plan keeps its own effort, as
+    /// Codex's TUI does, so the chat's returns on leaving Plan.
+    plan_effort: Option<String>,
     /// Plan proposals shown, which `implement_plan` can approve.
     proposals: HashSet<String>,
     /// The thread's service tier and reasoning summary, as Codex last said.
@@ -368,6 +371,7 @@ impl CodexDriver {
             limits_reported: false,
             ledger: Ledger::default(),
             work_mode: None,
+            plan_effort: None,
             activity: None,
             retry_turn: None,
             reviewing: false,
@@ -426,7 +430,8 @@ impl CodexDriver {
             current_model: Some(model.to_owned()),
             // The effort list follows the selected model at once.
             efforts: Some(self.effort_options()),
-            current_effort: self.next_effort(Some(model), self.held.effort.as_ref()),
+            current_effort:
+                self.shown_effort(self.next_effort(Some(model), self.held.effort.as_ref())),
             ..Default::default()
         })];
         self.capabilities_event(&before, &mut out);
@@ -453,9 +458,12 @@ impl CodexDriver {
         if mode != Mode::Plan {
             self.work_mode = Some(mode);
         }
+        // Plan shows its own effort; leaving it shows the chat's again.
+        let chat = self.next_effort(self.next_model(), self.held.effort.as_ref());
         Ok(vec![self.session(SessionInfoUpdate {
             current_mode: Some(mode.id().to_owned()),
             mode_cycle: Some(self.mode_cycle()),
+            current_effort: self.shown_effort(chat),
             ..Default::default()
         })])
     }
@@ -479,6 +487,14 @@ impl CodexDriver {
                     "Codex does not offer the effort {effort}"
                 )));
             }
+        }
+        if self.selected_mode() == Some(Mode::Plan) {
+            // Chosen in Plan, it is Plan's: the chat's effort waits for Plan to end.
+            self.plan_effort = Some(effort.to_owned());
+            return Ok(vec![self.session(SessionInfoUpdate {
+                current_effort: Some(effort.to_owned()),
+                ..Default::default()
+            })]);
         }
         let next = self
             .in_flight_settings()
@@ -1216,7 +1232,8 @@ impl CodexDriver {
         out.push(self.session(SessionInfoUpdate {
             current_model: self.selected_model().map(str::to_owned),
             efforts: Some(efforts),
-            current_effort: self.effort_for(&model).or_else(|| self.effort.clone()),
+            current_effort:
+                self.shown_effort(self.effort_for(&model).or_else(|| self.effort.clone())),
             ..Default::default()
         }));
         if self.thread.model.as_deref() != Some(model.as_str()) {
@@ -1401,12 +1418,20 @@ impl CodexDriver {
                 if let Some(model) = &settings.model {
                     params["model"] = model.clone().into();
                 }
+                let mode = settings.mode.or(self.current_mode);
+                let next_model = settings.model.as_deref().or(self.current_model.as_deref());
                 // The effort rides the turn that takes it: a staged effort,
-                // or what the staged model pairs with.
-                if let Some(effort) =
+                // or what the staged model pairs with. Plan runs at Plan's
+                // effort, and the turn leaving Plan brings the chat's back.
+                let effort = if mode == Some(Mode::Plan) {
+                    self.plan_effort_for(next_model)
+                } else if self.current_mode == Some(Mode::Plan) {
+                    self.next_effort(next_model, settings.effort.as_ref())
+                } else {
                     self.next_effort(settings.model.as_deref(), settings.effort.as_ref())
-                {
-                    params["effort"] = effort.into();
+                };
+                if let Some(effort) = &effort {
+                    params["effort"] = effort.clone().into();
                 }
                 if let Some(tier) = &settings.service_tier {
                     params["serviceTier"] = tier.clone().into();
@@ -1418,7 +1443,6 @@ impl CodexDriver {
                     // The chosen sandbox is the configured one from now on.
                     self.options.codex_sandbox = Some(sandbox);
                 }
-                let mode = settings.mode.or(self.current_mode);
                 let approval_mode = if self.options.codex_sandbox.is_some() {
                     mode
                 } else {
@@ -1442,8 +1466,7 @@ impl CodexDriver {
                         "mode": collaboration,
                         "settings": {
                             "model": model,
-                            "reasoning_effort": self
-                                .next_effort(Some(model), settings.effort.as_ref()),
+                            "reasoning_effort": effort,
                         },
                     });
                 }
@@ -1514,6 +1537,31 @@ impl CodexDriver {
         staged
             .cloned()
             .or_else(|| model.and_then(|model| self.effort_for(model)))
+    }
+
+    /// The effort a Plan turn runs at: one chosen in Plan, else Codex's
+    /// Plan preset (`plan_mode_reasoning_effort`, medium unless configured;
+    /// the TUI prints "Model changed to … medium for Plan mode"), else the
+    /// model's default when the model does not take it.
+    fn plan_effort_for(&self, model: Option<&str>) -> Option<String> {
+        if let Some(effort) = &self.plan_effort {
+            return Some(effort.clone());
+        }
+        match model.and_then(|model| self.models.iter().find(|info| info.id == model)) {
+            Some(info) if !info.efforts.iter().any(|effort| effort == PLAN_EFFORT) => {
+                info.default_effort.clone()
+            }
+            _ => Some(PLAN_EFFORT.to_owned()),
+        }
+    }
+
+    /// The effort the chat shows: Plan's while Plan is selected, else `chat`.
+    fn shown_effort(&self, chat: Option<String>) -> Option<String> {
+        if self.selected_mode() == Some(Mode::Plan) {
+            self.plan_effort_for(self.next_model())
+        } else {
+            chat
+        }
     }
 
     fn finish_queued_start(&mut self, out: &mut Vec<Effect>) {
@@ -2019,7 +2067,7 @@ impl CodexDriver {
         if !efforts.is_empty() || self.effort.is_some() {
             out.push(self.session(SessionInfoUpdate {
                 efforts: (!efforts.is_empty()).then_some(efforts),
-                current_effort: self.effort.clone(),
+                current_effort: self.shown_effort(self.effort.clone()),
                 ..Default::default()
             }));
         }
@@ -2164,6 +2212,19 @@ impl CodexDriver {
                 ..Default::default()
             }));
         }
+        // The mode first: the effort shown depends on whether it is Plan.
+        if let Some(mode) = settings.mode
+            && self.current_mode != Some(mode)
+        {
+            self.current_mode = Some(mode);
+            if mode != Mode::Plan {
+                self.work_mode = Some(mode);
+            }
+            out.push(self.session(SessionInfoUpdate {
+                current_mode: self.selected_mode().map(|mode| mode.id().to_owned()),
+                ..Default::default()
+            }));
+        }
         if let Some(model) = settings.model {
             if let Some(effort) = self.effort_for(&model) {
                 self.effort = Some(effort);
@@ -2175,19 +2236,7 @@ impl CodexDriver {
         {
             self.effort = Some(effort.clone());
             out.push(self.session(SessionInfoUpdate {
-                current_effort: Some(effort),
-                ..Default::default()
-            }));
-        }
-        if let Some(mode) = settings.mode
-            && self.current_mode != Some(mode)
-        {
-            self.current_mode = Some(mode);
-            if mode != Mode::Plan {
-                self.work_mode = Some(mode);
-            }
-            out.push(self.session(SessionInfoUpdate {
-                current_mode: self.selected_mode().map(|mode| mode.id().to_owned()),
+                current_effort: self.shown_effort(Some(effort)),
                 ..Default::default()
             }));
         }
@@ -2326,7 +2375,7 @@ impl CodexDriver {
                     models: Some(models),
                     current_model: self.selected_model().map(str::to_owned),
                     efforts: (!efforts.is_empty()).then_some(efforts),
-                    current_effort: self.effort.clone(),
+                    current_effort: self.shown_effort(self.effort.clone()),
                     // The service tiers follow the model.
                     settings: Some(self.settings()),
                     ..Default::default()
@@ -4673,6 +4722,9 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
 
 /// What Codex's TUI sends for "Yes, implement this plan" (codex-plan:58).
 const IMPLEMENT_PLAN: &str = "Implement the plan.";
+
+/// Codex's Plan preset effort: `plan_mode_reasoning_effort`'s default.
+const PLAN_EFFORT: &str = "medium";
 
 /// Codex TUI commands (0.173, `tui/src/slash_command.rs`) the driver does
 /// not run, with what to use instead. Commands it runs itself: `/compact`,

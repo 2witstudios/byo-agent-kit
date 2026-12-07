@@ -2674,6 +2674,78 @@ fn given_any_chat_should_offer_plan_and_cycle_between_its_mode_and_plan() {
     );
 }
 
+/// What Codex's TUI prints on Shift+Tab into Plan (PurePoint's
+/// `codex-tui-shift-tab.txt`, Codex 0.173): Plan runs at Codex's plan-mode
+/// effort (`plan_mode_reasoning_effort`, default medium), not the chat's.
+const TUI_PLAN_EFFORT: &str = "Model changed to gpt-6.2-sol medium for Plan mode";
+
+#[test]
+fn given_plan_mode_should_run_at_codexs_plan_effort_and_restore_the_chats_on_leaving() {
+    let plan_effort = TUI_PLAN_EFFORT
+        .split_whitespace()
+        .nth(4)
+        .expect("the TUI names the effort");
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let work = replay.snapshot().session.current_mode.clone().unwrap();
+    let effects = replay.driver.set_effort("high").unwrap();
+    replay.apply(effects);
+
+    // Entering Plan shows Plan's effort; the Plan turn runs at it.
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some(plan_effort)
+    );
+    replay.text("Plan a test for add()");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["params"]["collaborationMode"]["mode"], "plan");
+    assert_eq!(
+        turn["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        plan_effort
+    );
+    assert_eq!(turn["params"]["effort"], plan_effort);
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-1"}}}));
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some(plan_effort)
+    );
+    finish_turn(&mut replay, "native-1");
+
+    // An effort chosen in Plan is Plan's own.
+    let effects = replay.driver.set_effort("low").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("low")
+    );
+    replay.text("Revise it");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(
+        turn["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "low"
+    );
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-2"}}}));
+    finish_turn(&mut replay, "native-2");
+
+    // Leaving Plan brings back the chat's effort, on the chip and the turn.
+    let effects = replay.driver.set_mode(&work).unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("high")
+    );
+    replay.text("Implement it");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["params"]["collaborationMode"]["mode"], "default");
+    assert_eq!(
+        turn["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(turn["params"]["effort"], "high");
+}
+
 #[test]
 fn given_a_running_turn_should_refuse_to_enter_or_leave_plan() {
     let mut replay = Replay::new(PermissionMode::AgentDefault, None);
