@@ -2533,3 +2533,93 @@ fn given_a_proposed_plan_should_show_a_plan_proposal_and_implement_it_on_approva
         &item.body, ItemBody::UserMessage { text, .. } if text == "Implement the plan."
     )));
 }
+
+#[test]
+fn given_turn_diff_updates_should_keep_one_turn_diff_item_with_each_file() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    replay.text("Implement the plan.");
+    let turn = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-1"}}}));
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let updates: Vec<Value> = incoming(PLAN_CAPTURE, "turn/diff/updated").collect();
+    assert_eq!(updates.len(), 2);
+    for mut update in updates {
+        update["params"]["threadId"] = json!(thread);
+        update["params"]["turnId"] = json!("native-1");
+        replay.feed(update);
+    }
+    let diffs: Vec<Item> = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .filter(|item| matches!(item.body, ItemBody::TurnDiff { .. }))
+        .collect();
+    assert_eq!(diffs.len(), 1, "each update replaces the turn's diff");
+    let our_turn = diffs[0].turn_id.clone().unwrap();
+    assert_eq!(diffs[0].id, format!("turn-diff:{our_turn}"));
+    let ItemBody::TurnDiff { changes } = &diffs[0].body else {
+        unreachable!()
+    };
+    let files: Vec<(&str, FileChangeKind)> =
+        changes.iter().map(|c| (c.path.as_str(), c.kind)).collect();
+    assert_eq!(
+        files,
+        [
+            ("src/app.py", FileChangeKind::Modify),
+            ("tests/test_app.py", FileChangeKind::Add)
+        ]
+    );
+    let modified = &changes[0];
+    assert_eq!(
+        (
+            modified.hunks[0].old_start,
+            modified.hunks[0].old_lines,
+            modified.hunks[0].new_start,
+            modified.hunks[0].new_lines
+        ),
+        (1, 4, 1, 5)
+    );
+    assert!(
+        modified
+            .diff
+            .contains("+    \"\"\"Return the sum of a and b.\"\"\"")
+    );
+    // The next file's headers stay out of this file's hunk.
+    assert!(
+        modified.hunks[0]
+            .lines
+            .iter()
+            .all(|l| !l.starts_with("---") && !l.starts_with("+++"))
+    );
+    assert_eq!(changes[1].hunks[0].lines[0], "+from src.app import add");
+}
+
+#[test]
+fn given_the_recorded_patch_turn_should_show_its_diff_once_and_keep_a_late_update_on_that_turn() {
+    let mut replay = Replay::new(PermissionMode::Ask, None);
+    replay.play(PATCH);
+    let diffs = |replay: &Replay| -> Vec<Item> {
+        replay
+            .snapshot()
+            .items
+            .into_iter()
+            .filter(|item| matches!(item.body, ItemBody::TurnDiff { .. }))
+            .collect()
+    };
+    let shown = diffs(&replay);
+    assert_eq!(shown.len(), 1);
+    let ItemBody::TurnDiff { changes } = &shown[0].body else {
+        unreachable!()
+    };
+    assert_eq!(changes[0].path, "note.txt");
+    assert_eq!(changes[0].kind, FileChangeKind::Add);
+    assert_eq!(changes[0].diff, "+hello\n");
+
+    // The same update again after that turn ended still lands on it.
+    let late = incoming(PATCH, "turn/diff/updated").last().unwrap();
+    replay.feed(late);
+    let again = diffs(&replay);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].turn_id, shown[0].turn_id);
+}
