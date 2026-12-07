@@ -188,7 +188,8 @@ impl AcpDriver {
         Self::with_client(options, ClientInfo::new(name, title, version))
     }
 
-    fn with_client(options: OpenOptions, client_info: ClientInfo) -> Self {
+    fn with_client(mut options: OpenOptions, client_info: ClientInfo) -> Self {
+        options.cwd = canonical_dir(&options.cwd);
         let thread = Thread {
             agent_version: options.agent_version.clone(),
             driver: DriverKind::Acp,
@@ -2379,6 +2380,22 @@ impl Driver for AcpDriver {
     fn native_cwd(&self) -> Option<&str> {
         self.verified_resume_cwd.as_deref()
     }
+}
+
+/// The directory with symlinks resolved, as the agent should see it: OpenCode
+/// keeps file snapshots (undo, revert) only for a session opened in the
+/// canonical path, and a sidecar on the same session must name the same one.
+/// A path that cannot be resolved is kept as given.
+fn canonical_dir(cwd: &str) -> String {
+    if cwd.is_empty() {
+        return String::new();
+    }
+    std::fs::canonicalize(cwd)
+        .map(|path| {
+            let path = path.to_string_lossy();
+            path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+        })
+        .unwrap_or_else(|_| cwd.to_owned())
 }
 
 fn session(update: SessionInfoUpdate) -> Effect {

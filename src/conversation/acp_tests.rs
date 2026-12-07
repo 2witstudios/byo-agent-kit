@@ -1683,3 +1683,31 @@ fn given_any_other_error_opening_the_session_should_fail_without_retrying() {
     assert_eq!(h.writes.len(), writes);
     assert!(h.driver.broken());
 }
+
+#[test]
+fn given_a_cwd_through_a_symlink_should_open_the_session_in_its_canonical_directory() {
+    // given: OpenCode keys snapshots and revert on the directory it is given,
+    // and records none for a symlinked path such as macOS's /tmp.
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&real, &link).unwrap();
+    let canonical = std::fs::canonicalize(&real).unwrap();
+    let canonical = canonical.to_string_lossy();
+    let canonical = canonical.trim_start_matches(r"\\?\");
+
+    // when
+    let mut h = Harness::new(OpenOptions {
+        cwd: link.to_string_lossy().into_owned(),
+        ..options()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
+
+    // then
+    assert_eq!(h.last_write()["method"], "session/new");
+    assert_eq!(h.last_write()["params"]["cwd"], canonical);
+}
