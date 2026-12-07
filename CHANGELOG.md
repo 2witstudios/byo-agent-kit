@@ -20,6 +20,7 @@
 - `Driver::native_id` gives a host the agent's own ID anchoring a transcript item, for actions served through the agent's own API.
 - New transcript items for hooks, denied permissions, turn diffs, generated images and plan proposals. New fields for subagent progress, reasoning summaries, per-message rewind choices, file diagnostics, web result snippets and the MCP server behind an elicitation. `SessionInfo::rewind_options` and `background_tasks` are new.
 - Forms answered through the question card accept number and integer fields as typed text, checked against the field's minimum and maximum.
+- Secret questions: `Question::secret` marks a question whose answer is a password or key, so a UI can mask the input. Codex sets it from `isSecret`, and the answer is kept out of the transcript as "(hidden)". Claude Code and ACP have no such marking and always send `false`. Older payloads without the field load as `false`.
 
 #### Claude Code
 
@@ -79,14 +80,22 @@
 - Claude Code: a follow-up Claude cancelled, discarded or left when it exited is no longer re-emitted as delivered. A rewind cuts only what was shown when it was asked for, a second rewind while one runs is refused, and Claude exiting answers every pending action with an error.
 - Claude Code: a hook whose response says nothing ends instead of staying running. Rewind bookkeeping stays bounded to the transcript, and a compaction's turn can be rewound.
 - Claude Code: the session list holds only this folder's sessions, also for long folder names that share a prefix, and never a transcript named like a command-line flag.
+- Claude Code: a rate limit Claude sent is kept when only another window changes. A fork at a block of a reply cuts at that block's own record. Rewinding a turn also removes the question answered in it.
 - Codex: a review turn ends. Its inner turn no longer replaces the turn that `turn/completed` names, which left the review running and blocked every later message, compaction and rewind. A review's message offers no rewind, since Codex keeps no start boundary for a review turn.
 - Codex: a fork from a person's message keeps only what came before it, and forking from the first message is refused.
 - Codex: a rewind forgets the plan proposals it removed, so `implement_plan` refuses them.
 - Codex: a reasoning summary is marked as one, and the efforts offered follow the model the next turn runs with. A staged effort the new model does not take is dropped.
 - Codex: git's quoted file paths (and the tab after a name with a space) in the turn diff are decoded.
 - Codex: a retry is cleared only by output from its own turn.
+- Codex: the first Plan turn waits for `config/read`, so it runs at the configured `plan_mode_reasoning_effort`. A Plan effort the next model lacks falls back to Plan's default for that model.
+- Codex: choosing a model refreshes the Speed setting and its tier commands, and drops a staged tier the model lacks. `/model <model> <effort>` checks both before staging either.
+- Codex: a Codex command wins over a skill with the same name; `$name` still sends the skill.
+- Codex: a resumed chat's history, inline or paged, can be rewound, forked and implemented from. A message sent while a rewind is pending waits until Codex has reverted. Fork and rewind follow the order turns began, so an earlier turn's late diff stays with it.
+- Codex: Codex's echo of Plan's read-only sandbox no longer replaces the working sandbox setting.
 - Codex: a reverted thread is listed once.
 - OpenCode: sessions made through a symlinked folder reopen, subagent sessions stay out of the chat's anchors and turns, and a compaction with an unknown status shows as running.
+- OpenCode: a subagent's usage, title, commands and settings never reach the chat's own session. A form's `_custom` text field pairs only with a choice field. A title lookup due while another is out is sent when that one answers. An effort asked for while opening waits for the model asked for with it. A failed second session listing keeps the sessions already found and says why in a notice.
+- `SessionInfo::merge` with an empty window list clears the mirrored `rate_limit`. A question ended with a deny or cancel option is declined or cancelled even when answers came with it. `Conversation::from_snapshot` clears the activity, which belonged to the process that stopped.
 
 ## [0.1.0-alpha.2] · 2026-12-04
 
