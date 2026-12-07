@@ -2774,7 +2774,9 @@ fn listed_session(line: usize) -> Value {
     listed
 }
 
-/// An OpenCode 2.1.3 chat that has finished one turn.
+/// An OpenCode 2.1.3 chat that has finished one turn. The lookup sent with
+/// its message answered OpenCode's placeholder before the turn ended, so the
+/// one after the turn (`title-2`) is its own and still unanswered.
 fn opencode_after_a_turn() -> Harness {
     let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
     h.send(UserMessage {
@@ -2782,6 +2784,8 @@ fn opencode_after_a_turn() -> Harness {
         ..Default::default()
     });
     h.reply("pong");
+    answer_title_lookup(&mut h, vec![listed_session(19)]);
+    assert_eq!(h.lookups.len(), 1, "no lookup is owed before the turn ends");
     h.feed(json!({"jsonrpc": "2.0", "id": h.writes.iter().rev()
         .find(|w| w["method"] == "session/prompt").unwrap()["id"], "result": {"stopReason": "end_turn"}}));
     h
@@ -2797,12 +2801,16 @@ fn given_an_opencode_turn_that_ends_should_look_up_the_session_title() {
     // given / when
     let h = opencode_after_a_turn();
 
-    // then: OpenCode names a session only in `session/list` (opencode-title 18).
+    // then: OpenCode names a session only in `session/list` (opencode-title
+    // 18). The end of the turn starts a lookup of its own after the one sent
+    // with the message.
     assert_eq!(
         h.lookups,
         vec![
             json!({"jsonrpc": "2.0", "id": "title-1", "method": "session/list",
-                    "params": {"cwd": "/work"}})
+                    "params": {"cwd": "/work"}}),
+            json!({"jsonrpc": "2.0", "id": "title-2", "method": "session/list",
+                    "params": {"cwd": "/work"}}),
         ]
     );
 }
@@ -2817,7 +2825,7 @@ fn given_the_placeholder_title_should_show_no_title_and_look_again_with_the_next
 
     // then
     assert_eq!(h.snapshot().session.title, None);
-    assert_eq!(h.lookups.len(), 1);
+    assert_eq!(h.lookups.len(), 2);
 
     // when: the next message.
     h.send(UserMessage {
@@ -2826,8 +2834,8 @@ fn given_the_placeholder_title_should_show_no_title_and_look_again_with_the_next
     });
 
     // then
-    assert_eq!(h.lookups.len(), 2);
-    assert_eq!(h.lookups[1]["id"], "title-2");
+    assert_eq!(h.lookups.len(), 3);
+    assert_eq!(h.lookups[2]["id"], "title-3");
 }
 
 #[test]
@@ -2853,7 +2861,7 @@ fn given_a_generated_title_should_show_it_and_stop_looking() {
         h.snapshot().session.title.as_deref(),
         Some("Pong response request")
     );
-    assert_eq!(h.lookups.len(), 1);
+    assert_eq!(h.lookups.len(), 2);
 }
 
 #[test]
@@ -2868,14 +2876,14 @@ fn given_a_lookup_in_flight_should_not_ask_twice() {
     });
 
     // then
-    assert_eq!(h.lookups.len(), 1);
+    assert_eq!(h.lookups.len(), 2);
 }
 
 #[test]
 fn given_a_failed_title_lookup_should_look_again_later_without_a_notice() {
     // given
     let mut h = opencode_after_a_turn();
-    let id = h.lookups[0]["id"].clone();
+    let id = h.lookups[1]["id"].clone();
 
     // when
     h.feed(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}));
@@ -2886,7 +2894,7 @@ fn given_a_failed_title_lookup_should_look_again_later_without_a_notice() {
 
     // then
     assert!(h.notices().is_empty());
-    assert_eq!(h.lookups.len(), 2);
+    assert_eq!(h.lookups.len(), 3);
 }
 
 #[test]
@@ -3649,4 +3657,185 @@ fn given_a_compaction_status_this_version_does_not_know_should_still_show_the_co
     let (item, summary) = compaction_item(&h, "compaction:c1");
     assert_eq!(item.status, ItemStatus::Running);
     assert_eq!(summary, None);
+}
+
+#[test]
+fn given_a_child_sessions_facts_on_the_root_session_should_leave_the_chats_own_alone() {
+    // given: OpenCode without the child-update opt-in marks a subagent's
+    // frames with `opencode/child-session` on the root session's updates.
+    let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
+    h.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+    let child = json!({"opencode/child-session": {
+        "id": "ses_child", "parentID": SESSION, "depth": 1, "title": "Subagent"}});
+
+    // when: the child's usage, title and commands
+    h.update(
+        json!({"sessionUpdate": "usage_update", "used": 900, "size": 2000,
+        "cost": {"amount": 1.5, "currency": "USD"}, "_meta": child}),
+    );
+    h.update(
+        json!({"sessionUpdate": "session_info_update", "title": "Subagent title",
+        "_meta": child}),
+    );
+    h.update(json!({"sessionUpdate": "available_commands_update",
+        "availableCommands": [{"name": "child-only", "description": "x"}], "_meta": child}));
+
+    // then: they are the child's session's, not the chat's
+    let session = &h.snapshot().session;
+    assert_eq!(session.usage, None);
+    assert_eq!(session.title, None);
+    assert!(!session.commands.iter().any(|c| c.name == "child-only"));
+}
+
+#[test]
+fn given_a_turn_that_ends_while_the_send_time_lookup_is_out_should_look_again_once_it_answers() {
+    // given: the lookup sent with the message is still unanswered when the
+    // turn ends, so the lookup after the turn could not go out then.
+    let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
+    h.send(UserMessage {
+        text: "Reply with the single word: pong".into(),
+        ..Default::default()
+    });
+    h.reply("pong");
+    h.answer(json!({"stopReason": "end_turn"}));
+    assert_eq!(h.lookups.len(), 1);
+
+    // when: it answers with OpenCode's placeholder
+    answer_title_lookup(&mut h, vec![listed_session(19)]);
+
+    // then: the lookup owed to the end of the turn goes out now
+    assert_eq!(h.lookups.len(), 2);
+    assert_eq!(h.lookups[1]["id"], "title-2");
+}
+
+#[test]
+fn given_an_effort_held_with_a_model_change_should_set_it_once_the_new_model_offers_it() {
+    // given: the effort and model are asked for before the session opens,
+    // and the session's first model has no effort control.
+    let mut h = Harness::new(options());
+    assert!(h.driver.set_model("a/one").is_empty());
+    assert!(h.driver.set_effort("high").is_empty());
+    h.send(UserMessage {
+        text: "hi".into(),
+        ..Default::default()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
+    let mut session = config_session_without_effort("b/two", "build");
+    session["sessionId"] = json!(SESSION);
+    h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": session}));
+    assert_eq!(
+        h.last_write()["params"],
+        json!({"sessionId": SESSION, "configId": "model", "value": "a/one"})
+    );
+
+    // when: the agent confirms the model, which offers effort
+    h.answer(config_session("a/one", "build", "default"));
+
+    // then: the held effort goes out before the first prompt
+    assert_eq!(
+        h.last_write()["params"],
+        json!({"sessionId": SESSION, "configId": "effort", "value": "high"})
+    );
+    h.answer(config_session("a/one", "build", "high"));
+    assert_eq!(h.snapshot().session.current_effort.as_deref(), Some("high"));
+    assert_eq!(h.last_write()["method"], "session/prompt");
+}
+
+#[test]
+fn given_an_effort_held_for_a_model_that_has_none_should_say_it_was_not_changed() {
+    // given
+    let mut h = Harness::new(options());
+    assert!(h.driver.set_model("b/three").is_empty());
+    assert!(h.driver.set_effort("high").is_empty());
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
+    let mut session = config_session_without_effort("b/two", "build");
+    session["sessionId"] = json!(SESSION);
+    h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": session}));
+
+    // when: the confirmed model has no effort either
+    h.answer(config_session_without_effort("b/three", "build"));
+
+    // then
+    assert_eq!(
+        h.notices(),
+        ["The effort was not changed: the model does not offer effort levels."]
+    );
+    assert_ne!(h.last_write()["params"]["configId"], "effort");
+}
+
+#[test]
+fn given_the_second_session_listing_fails_should_keep_the_sessions_the_first_found() {
+    // given: a folder given through a symlink is listed under both paths
+    let (_dir, link, canonical) = linked_folder();
+    let mut h = Harness::open(
+        OpenOptions {
+            cwd: link.clone(),
+            ..OpenOptions::default()
+        },
+        opencode_2_1_3(),
+        json!({}),
+    );
+    let effects = Driver::list_sessions(&mut h.driver, "r1".into()).unwrap();
+    h.absorb(effects);
+    let first = h.last_write().clone();
+    answer(
+        &mut h,
+        &first,
+        json!({"sessions": [{"sessionId": "a", "cwd": canonical}]}),
+    );
+    let second = h.last_write().clone();
+
+    // when
+    let effects = h
+        .driver
+        .handle(&json!({"jsonrpc": "2.0", "id": second["id"],
+        "error": {"code": -32603, "message": "boom"}}));
+    h.absorb(effects.clone());
+
+    // then: the sessions found, and the failure said apart from them
+    let listed = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::NativeSessions { request_id, result } if request_id == "r1" => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .expect("the listing");
+    let ids: Vec<String> = listed.unwrap().into_iter().map(|s| s.id).collect();
+    assert_eq!(ids, ["a"]);
+    assert_eq!(h.notices().len(), 1);
+    assert!(h.notices()[0].contains("boom"), "{:?}", h.notices());
+}
+
+#[test]
+fn given_a_fork_to_open_should_be_starting_until_the_copy_is_loaded() {
+    // given
+    let origin = frame_at(FORK, 14)["params"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut h = Harness::new(OpenOptions {
+        resume: Some(origin.clone()),
+        fork: Some(SessionOrigin::Fork {
+            session_id: origin,
+            native_at: None,
+        }),
+        ..options()
+    });
+
+    // when: initialized, with session/fork out
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": frame_at(FORK, 2)["result"]}));
+    assert_eq!(h.last_write()["method"], "session/fork");
+
+    // then
+    assert!(Driver::starting(&h.driver));
+    let mut fork = frame_at(FORK, 15);
+    fork["id"] = h.last_write()["id"].clone();
+    h.feed(fork);
+    assert_eq!(h.last_write()["method"], "session/load");
+    assert!(Driver::starting(&h.driver));
 }

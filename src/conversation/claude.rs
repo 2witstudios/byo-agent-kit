@@ -578,6 +578,14 @@ impl ClaudeDriver {
         fn keep_some<T: PartialEq>(new: Option<T>, old: &Option<T>) -> Option<T> {
             new.filter(|v| old.as_ref() != Some(v))
         }
+        let rate_limits = keep(update.rate_limits, &s.rate_limits);
+        // New windows without the scalar would make it the most constrained
+        // window: keep the one Claude sent, even unchanged.
+        let rate_limit = if rate_limits.is_some() {
+            update.rate_limit
+        } else {
+            keep_some(update.rate_limit, &s.rate_limit)
+        };
         let changed = SessionInfoUpdate {
             goal: keep_some(update.goal, &s.goal),
             title: keep_some(update.title, &s.title),
@@ -589,10 +597,10 @@ impl ClaudeDriver {
             efforts: keep(update.efforts, &s.efforts),
             current_effort: keep_some(update.current_effort, &s.current_effort),
             usage: keep_some(update.usage, &s.usage),
-            rate_limit: keep_some(update.rate_limit, &s.rate_limit),
+            rate_limit,
             mcp_servers: keep(update.mcp_servers, &s.mcp_servers),
             account: keep_some(update.account, &s.account),
-            rate_limits: keep(update.rate_limits, &s.rate_limits),
+            rate_limits,
             settings: keep(update.settings, &s.settings),
             mode_cycle: keep(update.mode_cycle, &s.mode_cycle),
             rewind_options: keep(update.rewind_options, &s.rewind_options),
@@ -949,6 +957,9 @@ impl ClaudeDriver {
                     && message.steered_item.is_some()
                     && !message.cancel_requested
                 {
+                    // Back with the host until it is sent again; nothing
+                    // to rewind to until Claude runs it.
+                    self.forget_sent(uuid);
                     out.push(Effect::Steer {
                         message_id: uuid.to_owned(),
                         outcome: super::SteerOutcome::QueuedForNextTurn,
@@ -2126,6 +2137,8 @@ impl Driver for ClaudeDriver {
                     .into_iter()
                     .map(Effect::event),
             );
+            // The answer is a transcript item: rewind takes it with its turn.
+            self.note_shown(&out);
             return Ok(out);
         }
         let mut denied = None;
@@ -2189,19 +2202,27 @@ impl Driver for ClaudeDriver {
                 .into_iter()
                 .map(Effect::event),
         );
+        self.note_shown(&out);
         Ok(out)
     }
 
     fn closed(&mut self, exit_code: Option<i32>) -> Vec<Effect> {
         let interrupted = self.turns.interrupting;
-        self.pending.clear();
+        // Nothing can answer them now: end each, as when Claude cancels one,
+        // including those asked outside any turn (an MCP page to open).
+        let mut pending: Vec<_> = self.pending.drain().collect();
+        pending.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out: Vec<Effect> = pending
+            .into_iter()
+            .flat_map(|(_, pending)| pending.request.end(None))
+            .map(Effect::event)
+            .collect();
         self.streams.clear();
         self.controls.clear();
         let reason = match exit_code {
             Some(code) => format!("Claude Code exited with code {code}"),
             None => "Claude Code exited".into(),
         };
-        let mut out = Vec::new();
         if let Some(turn_id) = self.turns.finish() {
             out.push(Effect::event(Event::TurnEnded {
                 stop_reason: None,
@@ -2468,6 +2489,7 @@ fn questions(input: &Value) -> Vec<Question> {
                         .unwrap_or_default(),
                     multi_select: q["multiSelect"].as_bool().unwrap_or(false),
                     allow_custom: true,
+                    secret: false,
                 })
                 .collect()
         })

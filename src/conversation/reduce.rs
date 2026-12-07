@@ -43,6 +43,8 @@ impl Conversation {
         {
             turn.status = TurnStatus::Interrupted;
         }
+        // A retry, compaction or wait belonged to the process that stopped.
+        snapshot.session.activity = None;
         for delivery in snapshot.deliveries.values_mut() {
             if delivery.state == super::DeliveryState::Queued
                 && delivery.steer_outcome == Some(super::SteerOutcome::Pending)
@@ -718,15 +720,30 @@ mod tests {
         );
         c.apply(&message("m1", "partial", ItemStatus::Running), 2);
         c.apply(&request("r1", RequestStatus::Pending), 3);
+        c.apply(
+            &Event::Activity {
+                activity: Some(super::super::Activity {
+                    kind: super::super::ActivityKind::Retrying,
+                    message: "Retrying".into(),
+                    attempt: Some(1),
+                    max_attempts: None,
+                    next_retry_at_ms: None,
+                    since_ms: 4,
+                }),
+            },
+            4,
+        );
+        assert!(c.snapshot().session.activity.is_some());
 
         // when
         let reopened = Conversation::from_snapshot(c.snapshot().clone());
 
-        // then
+        // then: the retry belonged to the process that stopped
         let s = reopened.snapshot();
         assert!(!s.is_running());
         assert_eq!(s.items[0].status, ItemStatus::Cancelled);
         assert!(s.requests.is_empty());
+        assert_eq!(s.session.activity, None);
     }
 
     #[test]

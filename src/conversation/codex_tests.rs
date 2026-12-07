@@ -2115,6 +2115,44 @@ fn given_a_reverted_thread_listed_twice_should_list_it_once_with_its_latest_stat
         sessions[0].created_at_ms,
         Some(first["createdAt"].as_i64().unwrap() * 1000)
     );
+
+    // and whichever row comes first, the newer rollout is the one kept: the
+    // capture lists it first, so the stale one goes first here as well.
+    let rows = listed["data"].as_array().unwrap();
+    let twice = rows
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .find(|id| rows.iter().filter(|row| row["id"] == *id).count() == 2)
+        .unwrap();
+    let newest = rows
+        .iter()
+        .filter(|row| row["id"] == twice)
+        .map(|row| row["updatedAt"].as_i64().unwrap())
+        .max()
+        .unwrap();
+    let mut stale_first = rows.clone();
+    stale_first.sort_by_key(|row| (row["id"] != twice, row["updatedAt"].as_i64()));
+    assert_ne!(stale_first[0]["updatedAt"].as_i64(), Some(newest));
+    let request = driver
+        .list_sessions("list-2".into())
+        .unwrap()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) if frame["method"] == "thread/list" => Some(frame),
+            _ => None,
+        })
+        .unwrap();
+    let sessions = driver
+        .handle(&json!({"id": request["id"], "result": {"data": stale_first}}))
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::NativeSessions { result, .. } => Some(result.unwrap()),
+            _ => None,
+        })
+        .unwrap();
+    let kept: Vec<_> = sessions.iter().filter(|s| s.id == twice).collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].updated_at_ms, Some(newest * 1000));
 }
 
 #[test]
@@ -2860,6 +2898,140 @@ fn given_a_running_turn_should_refuse_to_enter_or_leave_plan() {
     );
     finish_turn(&mut replay, "native-2");
     assert!(replay.driver.set_mode(&others[0]).is_ok());
+}
+
+/// The recorded Codex question (codex-plan line 17) on a running turn,
+/// with `edit` applied to its params; returns the request frame.
+fn ask_recorded_question(replay: &mut Replay, edit: impl FnOnce(&mut Value)) -> Value {
+    let thread = running_turn(replay);
+    let mut request = frames(PLAN_CAPTURE)
+        .find(|l| l["dir"] == "in" && l["frame"]["method"] == "item/tool/requestUserInput")
+        .unwrap()["frame"]
+        .clone();
+    request["params"]["threadId"] = json!(thread);
+    request["params"]["turnId"] = json!("native-1");
+    edit(&mut request["params"]);
+    replay.feed(request.clone());
+    request
+}
+
+#[test]
+fn given_a_secret_codex_question_should_send_the_answer_but_never_keep_it_in_the_transcript() {
+    // given: the recorded question, marked `isSecret` as Codex's schema allows
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let request = ask_recorded_question(&mut replay, |params| {
+        params["questions"][0]["isSecret"] = json!(true);
+    });
+    let pending = replay.snapshot().requests.pop().unwrap();
+    // ...which a UI can see, to mask the input
+    assert!(pending.questions[0].secret);
+
+    // when: the person types a secret, as a chosen answer and as free text
+    let decision = Decision {
+        answers: [("lang".to_owned(), vec!["hunter2".to_owned()])].into(),
+        text: Some("hunter2".into()),
+        ..Default::default()
+    };
+    let effects = replay.driver.respond(&pending.id, &decision).unwrap();
+    replay.apply(effects);
+
+    // then: Codex gets the answer...
+    let sent = replay.writes.pop_front().unwrap();
+    assert_eq!(sent["id"], request["id"]);
+    assert_eq!(
+        sent["result"]["answers"]["lang"]["answers"],
+        json!(["hunter2"])
+    );
+    // ...and the transcript keeps that it was answered, not what was typed
+    let snapshot = replay.snapshot();
+    let kept = serde_json::to_string(&snapshot).unwrap();
+    assert!(!kept.contains("hunter2"), "{kept}");
+    let answered = snapshot
+        .items
+        .iter()
+        .find_map(|item| match &item.body {
+            ItemBody::Question { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
+        .expect("a question item");
+    assert_eq!(answered, QuestionOutcome::Answered);
+}
+
+#[test]
+fn given_a_codex_question_not_marked_secret_should_not_ask_to_mask_it() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    ask_recorded_question(&mut replay, |_| {});
+    let pending = replay.snapshot().requests.pop().unwrap();
+    assert!(!pending.questions[0].secret);
+}
+
+#[test]
+fn given_an_answered_codex_question_should_go_with_its_turn_on_rewind() {
+    // given: a turn whose question the person answered
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    ask_recorded_question(&mut replay, |_| {});
+    let pending = replay.snapshot().requests.pop().unwrap();
+    let decision = Decision {
+        answers: [("lang".to_owned(), vec!["unittest".to_owned()])].into(),
+        ..Default::default()
+    };
+    let effects = replay.driver.respond(&pending.id, &decision).unwrap();
+    replay.apply(effects);
+    replay.writes.clear();
+    finish_turn(&mut replay, "native-1");
+    let question = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| matches!(item.body, ItemBody::Question { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let opener = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| {
+            matches!(
+                &item.body,
+                ItemBody::UserMessage {
+                    rewind: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("the turn's message offers a rewind")
+        .id
+        .clone();
+
+    // when: the person rewinds to before that turn and Codex reverts it
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(7),
+            &ConversationAction::Rewind {
+                item_id: opener,
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    assert_eq!(revert["method"], "thread/revert");
+    replay.feed(json!({"id": revert["id"], "result": {"thread": {"turns": []}}}));
+
+    // then: the answered question went with its turn
+    assert!(
+        replay
+            .snapshot()
+            .items
+            .iter()
+            .all(|item| item.id != question),
+        "the question stayed after its turn was rewound"
+    );
 }
 
 #[test]
@@ -4426,5 +4598,513 @@ fn given_a_review_turn_should_not_offer_a_rewind_codex_cannot_do() {
                 },
             )
             .is_err()
+    );
+}
+
+#[test]
+fn given_plans_read_only_echo_should_keep_the_working_sandbox_for_after_plan() {
+    // given: a workspace-write chat
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let work = replay.snapshot().session.current_mode.clone().unwrap();
+    let effects = replay
+        .driver
+        .set_setting("sandbox", "workspace-write")
+        .unwrap();
+    replay.apply(effects);
+    replay.text("hi");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-1"}}}));
+    finish_turn(&mut replay, "native-1");
+
+    // when: a Plan turn runs read-only and Codex echoes that override
+    // (codex-settings line 144)
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    replay.text("Plan it");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["params"]["sandboxPolicy"]["type"], "readOnly");
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-2"}}}));
+    let mut echo = frames(SETTINGS)
+        .filter(|l| l["dir"] == "in" && l["frame"]["method"] == "thread/settings/updated")
+        .find(|l| l["frame"]["params"]["threadSettings"]["sandboxPolicy"]["type"] == "readOnly")
+        .unwrap()["frame"]
+        .clone();
+    echo["params"]["threadId"] = json!(thread);
+    replay.feed(echo);
+    finish_turn(&mut replay, "native-2");
+
+    // then: leaving Plan runs the working sandbox again
+    let effects = replay.driver.set_mode(&work).unwrap();
+    replay.apply(effects);
+    replay.text("Implement it");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+}
+
+#[test]
+fn given_a_message_sent_while_a_rewind_is_pending_should_keep_it_after_codex_reverts() {
+    // given: three finished turns, and a rewind to the second sent to Codex
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    let items = replay.snapshot().items;
+    let second = items
+        .iter()
+        .find(|item| {
+            matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "create note.txt")
+        })
+        .unwrap()
+        .id
+        .clone();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(7),
+            &ConversationAction::Rewind {
+                item_id: second,
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    assert_eq!(revert["method"], "thread/revert");
+
+    // when: the person sends before Codex answers the revert
+    replay.text("after the rewind");
+    // Nothing starts on a thread that is being reverted.
+    assert!(
+        replay.writes.iter().all(|w| w["method"] != "turn/start"),
+        "{:?}",
+        replay.writes
+    );
+    replay.feed(json!({"id": revert["id"], "result": {"thread": {"turns": []}}}));
+
+    // then: the message survives the revert and starts on the reverted thread
+    let kept = replay.snapshot().items.iter().any(|item| {
+        matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "after the rewind")
+    });
+    let start = replay
+        .writes
+        .iter()
+        .find(|w| w["method"] == "turn/start")
+        .expect("the message starts once the revert is done");
+    assert_eq!(start["params"]["input"][0]["text"], "after the rewind");
+    assert!(kept, "the prompt disappeared from the transcript");
+}
+
+/// A resumed chat that imports history: Codex answers `thread/resume` with
+/// `thread`; returns the history the driver shows, from either path.
+fn resumed_history(thread: Value, pages: Option<Vec<Value>>) -> (Replay, Vec<Item>) {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, Some("saved".into()));
+    replay.driver.options.import_history = true;
+    let init = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": init["id"], "result": {}}));
+    replay.writes.pop_front().unwrap();
+    let read = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": read["id"], "result": {"thread": {"id": "saved", "cwd": "/work"}}}));
+    let resume = replay.writes.pop_front().unwrap();
+    let mut effects = replay
+        .driver
+        .handle(&json!({"id": resume["id"], "result": {"thread": thread}}));
+    if let Some(newest_first) = pages {
+        let page = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Write(frame) if frame["method"] == "thread/turns/list" => {
+                    Some(frame.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        effects = replay.driver.handle(
+            &json!({"id": page["id"], "result": {"data": newest_first, "nextCursor": null}}),
+        );
+    }
+    let history = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::NativeHistory { items, .. } => Some(items),
+            _ => None,
+        })
+        .expect("the resumed history");
+    replay.writes.clear();
+    (replay, history)
+}
+
+fn recorded_three_turns() -> Vec<Value> {
+    frames(SESSIONS)
+        .find_map(|line| {
+            let turns = line["frame"]["result"]["thread"]["turns"].as_array()?;
+            (turns.len() == 3).then(|| turns.clone())
+        })
+        .unwrap()
+}
+
+#[test]
+fn given_history_codex_sends_inline_should_offer_rewind_and_fork_as_paged_history_does() {
+    // given: the three recorded turns, inline in the resume answer
+    let turns = recorded_three_turns();
+    let (mut replay, history) =
+        resumed_history(json!({"id": "saved", "cwd": "/work", "turns": turns}), None);
+
+    // then: each opener offers a rewind
+    let openers: Vec<&Option<Vec<String>>> = history
+        .iter()
+        .filter_map(|item| match &item.body {
+            ItemBody::UserMessage { rewind, .. } => Some(rewind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(openers.len(), 3);
+    assert!(openers.iter().all(|rewind| rewind.is_some()), "{openers:?}");
+    // and a fork from the second reply keeps the turn it belongs to
+    let reply = history
+        .iter()
+        .filter(|item| matches!(item.body, ItemBody::AssistantMessage { .. }))
+        .nth(1)
+        .unwrap();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Fork {
+                at_item_id: Some(reply.id.clone()),
+            },
+        )
+        .unwrap();
+    match action_results(&effects).pop().unwrap() {
+        Ok(ActionReply::Spawn(SessionOrigin::Fork { native_at, .. })) => {
+            assert_eq!(native_at.as_deref(), turns[1]["id"].as_str());
+        }
+        other => panic!("a spawn: {other:?}"),
+    }
+}
+
+#[test]
+fn given_a_plan_in_resumed_history_should_be_implementable() {
+    // given: a paged history whose last turn ends with a proposed plan
+    let mut turns = recorded_three_turns();
+    turns[2]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "plan", "id": "plan-1", "text": "# Test add()\n\n1. Add a test"}));
+    let newest_first: Vec<Value> = turns.iter().rev().cloned().collect();
+    let (mut replay, history) = resumed_history(
+        json!({"id": "saved", "cwd": "/work", "historyMode": "paginated"}),
+        Some(newest_first),
+    );
+    let proposal = history
+        .iter()
+        .find(|item| matches!(item.body, ItemBody::PlanProposal { .. }))
+        .expect("the plan shows as a proposal")
+        .id
+        .clone();
+
+    // when
+    let implemented = replay.driver.action(
+        ActionToken(1),
+        &ConversationAction::ImplementPlan { item_id: proposal },
+    );
+
+    // then
+    assert!(implemented.is_ok(), "{implemented:?}");
+}
+
+/// Three finished turns, then a diff for the first that Codex sends late,
+/// after the third. Returns the replay and the three Codex turn IDs.
+fn three_turns_with_a_late_diff_for_the_first() -> (Replay, Vec<String>) {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    let natives: Vec<String> = recorded_three_turns()
+        .iter()
+        .map(|turn| turn["id"].as_str().unwrap().to_owned())
+        .collect();
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    replay.feed(json!({"method": "turn/diff/updated", "params": {
+        "threadId": thread, "turnId": natives[0],
+        "diff": "diff --git a/late.txt b/late.txt\nnew file mode 100644\n--- /dev/null\n+++ b/late.txt\n@@ -0,0 +1 @@\n+late\n"
+    }}));
+    (replay, natives)
+}
+
+fn late_diff_id(replay: &Replay) -> String {
+    replay
+        .snapshot()
+        .items
+        .iter()
+        .rev()
+        .find(|item| matches!(item.body, ItemBody::TurnDiff { .. }))
+        .unwrap()
+        .id
+        .clone()
+}
+
+#[test]
+fn given_a_late_diff_for_an_earlier_turn_should_fork_a_message_at_the_turn_just_before_it() {
+    // given: a fourth turn after the late diff of the first
+    let (mut replay, natives) = three_turns_with_a_late_diff_for_the_first();
+    replay.text("fourth");
+    let start = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": start["id"], "result": {"turn": {"id": "native-4"}}}));
+    finish_turn(&mut replay, "native-4");
+    let fourth = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "fourth"))
+        .unwrap()
+        .id
+        .clone();
+
+    // when
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Fork {
+                at_item_id: Some(fourth),
+            },
+        )
+        .unwrap();
+
+    // then: the copy ends at the third turn, not the first
+    match action_results(&effects).pop().unwrap() {
+        Ok(ActionReply::Spawn(SessionOrigin::Fork { native_at, .. })) => {
+            assert_eq!(native_at.as_deref(), Some(natives[2].as_str()));
+        }
+        other => panic!("a spawn: {other:?}"),
+    }
+}
+
+#[test]
+fn given_a_late_diff_for_an_earlier_turn_should_keep_it_when_rewinding_a_later_turn() {
+    // given
+    let (mut replay, _) = three_turns_with_a_late_diff_for_the_first();
+    let late = late_diff_id(&replay);
+    let third = replay
+        .snapshot()
+        .items
+        .iter()
+        .filter(|item| matches!(item.body, ItemBody::UserMessage { .. }))
+        .nth(2)
+        .unwrap()
+        .id
+        .clone();
+
+    // when: the person rewinds to before the third turn
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Rewind {
+                item_id: third.clone(),
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": revert["id"], "result": {"thread": {"turns": []}}}));
+
+    // then: the third turn went, the first turn's diff stayed
+    let items = replay.snapshot().items;
+    assert!(items.iter().all(|item| item.id != third));
+    assert!(
+        items.iter().any(|item| item.id == late),
+        "the first turn lost its diff"
+    );
+}
+
+#[test]
+fn given_a_skill_named_like_a_codex_command_should_run_or_refuse_the_command() {
+    // given: skills that share names with Codex TUI commands
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    for name in ["diff", "plan"] {
+        replay
+            .driver
+            .skills
+            .push((name.to_owned(), format!("/skills/{name}/SKILL.md")));
+    }
+
+    // when / then: /diff is refused as the terminal command, nothing sent
+    let error = replay
+        .driver
+        .send_message(&UserMessage {
+            text: "/diff".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("/diff is a Codex terminal command."),
+        "{error}"
+    );
+    assert!(replay.writes.is_empty(), "{:?}", replay.writes);
+    // and /plan switches to Plan mode, as the command does
+    replay.text("/plan");
+    assert!(replay.writes.is_empty(), "{:?}", replay.writes);
+    assert_eq!(
+        replay.snapshot().session.current_mode.as_deref(),
+        Some("plan")
+    );
+    // while `$diff` still sends the skill
+    replay.text("$diff");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["input"][0]["text"], "$diff");
+}
+
+#[test]
+fn given_a_model_command_with_an_effort_the_model_lacks_should_change_nothing() {
+    // given: the startup model, and another the catalog offers
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let before = replay.snapshot().session.current_model.clone().unwrap();
+    let other = replay
+        .snapshot()
+        .session
+        .models
+        .iter()
+        .map(|m| m.id.clone())
+        .find(|id| *id != before)
+        .unwrap();
+
+    // when: the effort is not one that model takes
+    let error = replay
+        .driver
+        .send_message(&UserMessage {
+            text: format!("/model {other} bogus"),
+            ..Default::default()
+        })
+        .unwrap_err();
+
+    // then: refused, and the next turn still runs the model it had
+    assert!(error.to_string().contains("bogus"), "{error}");
+    replay.text("hi");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert!(turn["params"].get("model").is_none(), "{turn}");
+}
+
+#[test]
+fn given_a_plan_effort_the_next_model_lacks_should_fall_back_to_plans_default() {
+    // given: Plan at ultra on a model that offers it
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    let effects = replay.driver.set_effort("ultra").unwrap();
+    replay.apply(effects);
+
+    // when: the person picks a model without ultra (codex-startup's catalog)
+    let effects = replay.driver.set_model("gpt-6-luna").unwrap();
+    replay.apply(effects);
+
+    // then: Plan runs at its default for that model, and says so
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("medium")
+    );
+    replay.text("Plan it");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(
+        turn["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "medium"
+    );
+    // and back on a model with ultra, Plan's own choice returns
+    let effects = replay.driver.set_model("gpt-6.2-sol").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("ultra")
+    );
+}
+
+#[test]
+fn given_a_model_without_service_tiers_should_drop_speed_fast_and_a_staged_tier() {
+    // given: Fast staged on a model that offers it, and one model without
+    // tiers (codex-startup lists priority for all, so one is emptied here)
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let plain = "gpt-6-luna";
+    replay
+        .driver
+        .models
+        .iter_mut()
+        .find(|m| m.id == plain)
+        .unwrap()
+        .tiers
+        .clear();
+    let effects = replay
+        .driver
+        .set_setting("service_tier", "priority")
+        .unwrap();
+    replay.apply(effects);
+    let names = |replay: &Replay| -> Vec<String> {
+        replay
+            .snapshot()
+            .session
+            .commands
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
+    };
+    assert!(names(&replay).contains(&"fast".to_owned()));
+
+    // when
+    let effects = replay.driver.set_model(plain).unwrap();
+    replay.apply(effects);
+
+    // then: no Speed setting, no /fast, and the next turn sends no tier
+    let session = replay.snapshot().session;
+    assert!(
+        session.settings.iter().all(|s| s.id != "service_tier"),
+        "{:?}",
+        session.settings
+    );
+    assert!(!names(&replay).contains(&"fast".to_owned()));
+    replay.text("hi");
+    let turn = replay.writes.pop_front().unwrap();
+    assert!(turn["params"].get("serviceTier").is_none(), "{turn}");
+}
+
+#[test]
+fn given_a_plan_message_queued_before_the_thread_opens_should_wait_for_plans_configured_effort() {
+    // given: Plan with a message waiting, and a configured Plan effort
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.config = recorded_config("plan_mode_reasoning_effort = high");
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    replay.text("Plan it");
+
+    // when: Codex starts the thread (config/read is answered by the harness)
+    let mut turn = None;
+    for _ in 0..20 {
+        let Some(frame) = replay.writes.pop_front() else {
+            break;
+        };
+        match frame["method"].as_str() {
+            Some("initialize") => replay.feed(json!({"id": frame["id"], "result": {}})),
+            Some("thread/start") => replay.feed(json!({"id": frame["id"], "result": {
+                "thread": {"id": "t1", "cwd": "/work"}, "model": "gpt-6.2-sol"
+            }})),
+            Some("turn/start") => {
+                turn = Some(frame);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // then: the first Plan turn carries the configured effort
+    let turn = turn.expect("the Plan turn starts");
+    assert_eq!(
+        turn["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "high"
     );
 }

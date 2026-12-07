@@ -432,12 +432,24 @@ impl CodexDriver {
         {
             self.held.effort = None;
         }
+        // So is a staged tier the new model does not list.
+        if let (Some(tier), Some(info)) = (
+            &self.held.service_tier,
+            self.models.iter().find(|info| info.id == model),
+        ) && tier != SERVICE_TIER_DEFAULT
+            && !info.tiers.iter().any(|offered| offered.id == *tier)
+        {
+            self.held.service_tier = None;
+        }
         let mut out = vec![self.session(SessionInfoUpdate {
             current_model: Some(model.to_owned()),
-            // The effort list follows the selected model at once.
+            // The effort list follows the selected model at once, and so
+            // do Speed and its tier commands.
             efforts: Some(self.effort_options()),
             current_effort:
                 self.shown_effort(self.next_effort(Some(model), self.held.effort.as_ref())),
+            settings: Some(self.settings()),
+            commands: Some(self.commands()),
             ..Default::default()
         })];
         self.capabilities_event(&before, &mut out);
@@ -479,21 +491,7 @@ impl CodexDriver {
     /// (CONV-029) and the agent's own effort list follows that model.
     pub fn set_effort(&mut self, effort: &str) -> Result<Vec<Effect>, DriverError> {
         let model = self.next_model().map(str::to_owned);
-        let info = model
-            .as_deref()
-            .and_then(|model| self.models.iter().find(|info| info.id == model));
-        if let Some(info) = info {
-            if info.efforts.is_empty() {
-                return Err(DriverError::InvalidDecision(format!(
-                    "the model {model:?} takes no reasoning effort"
-                )));
-            }
-            if !info.efforts.iter().any(|listed| listed == effort) {
-                return Err(DriverError::InvalidDecision(format!(
-                    "Codex does not offer the effort {effort}"
-                )));
-            }
-        }
+        self.check_effort(model.as_deref(), effort)?;
         if self.selected_mode() == Some(Mode::Plan) {
             // Chosen in Plan, it is Plan's: the chat's effort waits for Plan to end.
             self.plan_effort = Some(effort.to_owned());
@@ -511,6 +509,25 @@ impl CodexDriver {
             current_effort: Some(effort.to_owned()),
             ..Default::default()
         })])
+    }
+
+    /// Whether `model` (when the catalog lists it) takes `effort`.
+    fn check_effort(&self, model: Option<&str>, effort: &str) -> Result<(), DriverError> {
+        let Some(info) = model.and_then(|model| self.models.iter().find(|info| info.id == model))
+        else {
+            return Ok(());
+        };
+        if info.efforts.is_empty() {
+            return Err(DriverError::InvalidDecision(format!(
+                "the model {model:?} takes no reasoning effort"
+            )));
+        }
+        if !info.efforts.iter().any(|listed| listed == effort) {
+            return Err(DriverError::InvalidDecision(format!(
+                "Codex does not offer the effort {effort}"
+            )));
+        }
+        Ok(())
     }
 
     /// The effort options for the model that runs next, as the canonical
@@ -712,7 +729,11 @@ impl CodexDriver {
             )));
         }
         let (mut command, mut rest) = slash_command(&msg.text);
-        let skill = command.is_some_and(|name| self.skills.iter().any(|(skill, _)| skill == name));
+        // A Codex command wins over a skill of the same name; `$name` still
+        // sends the skill.
+        let skill = command.is_some_and(|name| {
+            !self.is_codex_command(name) && self.skills.iter().any(|(skill, _)| skill == name)
+        });
         let mut before = Vec::new();
         let planned;
         let mut msg = msg;
@@ -1102,7 +1123,11 @@ impl CodexDriver {
     /// (`thread/settings/updated`).
     fn thread_settings(&mut self, settings: &Value, out: &mut Vec<Effect>) {
         let before = self.settings();
-        if settings["sandboxPolicy"].is_object() {
+        // A Plan turn runs read-only by our override; Codex echoing it is not
+        // the working policy, which leaving Plan restores.
+        let plan_echo = self.current_mode == Some(Mode::Plan)
+            && str_at(&settings["sandboxPolicy"], "type") == CodexSandbox::ReadOnly.policy_type();
+        if settings["sandboxPolicy"].is_object() && !plan_echo {
             self.thread_sandbox = Some(settings["sandboxPolicy"].clone());
             // What Codex runs with now is the configured sandbox.
             let kind = str_at(&settings["sandboxPolicy"], "type");
@@ -1237,6 +1262,8 @@ impl CodexDriver {
         let efforts = self.effort_options();
         out.push(self.session(SessionInfoUpdate {
             current_model: self.selected_model().map(str::to_owned),
+            settings: Some(self.settings()),
+            commands: Some(self.commands()),
             efforts: Some(efforts),
             current_effort:
                 self.shown_effort(self.effort_for(&model).or_else(|| self.effort.clone())),
@@ -1328,12 +1355,21 @@ impl CodexDriver {
             self.begin_next(out);
             return;
         };
+        // Nothing starts on a thread Codex is reverting: the cut would take
+        // the new prompt with it. Waiting work goes once the revert answers.
+        // A Plan turn waits for Codex's config, which holds Plan's effort.
+        let reading_config = self.selected_mode() == Some(Mode::Plan)
+            && self
+                .calls
+                .values()
+                .any(|call| matches!(call, Call::Read(Read::Config)));
         if self.steering()
             || self.in_flight_settings().is_some()
+            || reading_config
             || self
                 .calls
                 .values()
-                .any(|call| matches!(call, Call::ProbeSandbox { .. }))
+                .any(|call| matches!(call, Call::ProbeSandbox { .. } | Call::Revert { .. }))
         {
             return;
         }
@@ -1550,19 +1586,20 @@ impl CodexDriver {
     /// preset, medium (the TUI prints "Model changed to … medium for Plan
     /// mode"), or the model's default when the model does not take medium.
     fn plan_effort_for(&self, model: Option<&str>) -> Option<String> {
-        if let Some(effort) = self
-            .plan_effort
-            .as_ref()
-            .or(self.configured_plan_effort.as_ref())
-        {
-            return Some(effort.clone());
-        }
-        match model.and_then(|model| self.models.iter().find(|info| info.id == model)) {
-            Some(info) if !info.efforts.iter().any(|effort| effort == PLAN_EFFORT) => {
-                info.default_effort.clone()
-            }
-            _ => Some(PLAN_EFFORT.to_owned()),
-        }
+        let info = model.and_then(|model| self.models.iter().find(|info| info.id == model));
+        // Each choice counts only on a model that takes it (or one the
+        // catalog does not list); otherwise the next one does.
+        let takes = |effort: &str| info.is_none_or(|info| info.efforts.iter().any(|e| e == effort));
+        [
+            self.plan_effort.as_deref(),
+            self.configured_plan_effort.as_deref(),
+            Some(PLAN_EFFORT),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|effort| takes(effort))
+        .map(str::to_owned)
+        .or_else(|| info.and_then(|info| info.default_effort.clone()))
     }
 
     /// The effort the chat shows: Plan's while Plan is selected, else `chat`.
@@ -1571,6 +1608,30 @@ impl CodexDriver {
             self.plan_effort_for(self.next_model())
         } else {
             chat
+        }
+    }
+
+    /// The Codex turn IDs of history turns, inline or paged, so their
+    /// items can be rewound to and forked from.
+    fn note_history_turns(&mut self, turns: &[Value]) {
+        for turn in turns {
+            let native = str_at(turn, "id");
+            if !native.is_empty() {
+                self.ledger
+                    .native
+                    .insert(scoped(&self.options.id_scope, native), native.to_owned());
+            }
+        }
+    }
+
+    /// History items about to be shown: offered a rewind, known to the
+    /// ledger, and their plans implementable, as live items are.
+    fn register_history(&mut self, items: &mut [Item]) {
+        self.ledger.offer_history(items);
+        for item in items.iter() {
+            if matches!(item.body, ItemBody::PlanProposal { .. }) {
+                self.proposals.insert(item.id.clone());
+            }
         }
     }
 
@@ -1752,14 +1813,7 @@ impl CodexDriver {
                     return;
                 };
                 self.history_turns += turns.len();
-                for turn in turns {
-                    let native = str_at(turn, "id");
-                    if !native.is_empty() {
-                        self.ledger
-                            .native
-                            .insert(scoped(&self.options.id_scope, native), native.to_owned());
-                    }
-                }
+                self.note_history_turns(turns);
                 let mut truncated = false;
                 let items = history_items(&self.options.id_scope, turns.iter().rev());
                 for item in items.into_iter().rev() {
@@ -1777,8 +1831,7 @@ impl CodexDriver {
                     out.push(self.history_page(Some(cursor)));
                 } else {
                     let mut items: Vec<Item> = std::mem::take(&mut self.history).into();
-                    // A resumed chat can rewind to its history too.
-                    self.ledger.offer_history(&mut items);
+                    self.register_history(&mut items);
                     out.push(Effect::NativeHistory {
                         items,
                         limited: truncated || next.is_some(),
@@ -1848,6 +1901,7 @@ impl CodexDriver {
                     }
                 };
                 out.push(Effect::ActionResult { token, result });
+                self.pump(out);
             }
             Call::StartTurn(settings) => match error {
                 Some(error) => {
@@ -1930,7 +1984,7 @@ impl CodexDriver {
                 if error.is_none() {
                     self.read_result(read, result, out);
                 }
-                if matches!(read, Read::Models | Read::Skills) {
+                if matches!(read, Read::Models | Read::Skills | Read::Config) {
                     self.pump(out);
                 }
             }
@@ -2096,9 +2150,11 @@ impl CodexDriver {
                 out.push(self.history_page(None));
             } else if let Some(turns) = result["thread"]["turns"].as_array() {
                 let skipped_turns = turns.len().saturating_sub(MAX_NATIVE_HISTORY_TURNS);
+                self.note_history_turns(&turns[skipped_turns..]);
                 let mut items = history_items(&self.options.id_scope, &turns[skipped_turns..]);
                 let skipped_items = items.len().saturating_sub(MAX_NATIVE_HISTORY_ITEMS);
                 items.drain(..skipped_items);
+                self.register_history(&mut items);
                 out.push(Effect::NativeHistory {
                     items,
                     limited: skipped_turns != 0 || skipped_items != 0,
@@ -2711,6 +2767,16 @@ impl CodexDriver {
             .collect()
     }
 
+    /// A Codex TUI command the driver runs or refuses (not a skill's name).
+    fn is_codex_command(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "plan" | "rename" | "model" | "goal" | "compact" | "review"
+        ) || NATIVE_EQUIVALENTS.iter().any(|(native, _)| *native == name)
+            || NOT_IN_PUREPOINT.iter().any(|(native, _)| *native == name)
+            || self.tier_commands().iter().any(|(tier, _)| tier == name)
+    }
+
     /// Run a native slash command that maps to a driver control. `None`
     /// when `name` is not one; the message is then sent as usual.
     fn local_command(
@@ -2761,6 +2827,15 @@ impl CodexDriver {
                 let model = words.next().unwrap_or_default();
                 let effort = words.next();
                 Some((|| {
+                    // Both checked first: a refused effort stages nothing.
+                    if let Some(effort) = effort {
+                        if !self.models.iter().any(|m| m.id == model && m.selectable) {
+                            return Err(DriverError::InvalidDecision(format!(
+                                "Codex does not offer the model {model}"
+                            )));
+                        }
+                        self.check_effort(Some(model), effort)?;
+                    }
                     let mut out = self.set_model(model)?;
                     if let Some(effort) = effort {
                         out.extend(self.set_effort(effort)?);
@@ -3837,13 +3912,18 @@ impl Driver for CodexDriver {
         let mut out = vec![Effect::Write(
             json!({"id": pending.rpc_id, "result": result}),
         )];
+        // Codex gets the answer; the transcript keeps only that a secret
+        // question (`isSecret`) was answered, never what was typed.
+        let shown = shown_decision(&pending.params, decision);
         out.extend(
             pending
                 .request
-                .end(Some(decision))
+                .end(Some(&shown))
                 .into_iter()
                 .map(Effect::event),
         );
+        // The answered question belongs to its turn: rewind and fork find it.
+        self.track(&mut out);
         Ok(out)
     }
 
@@ -4279,6 +4359,34 @@ fn legacy_approvals() -> Vec<RequestOption> {
     .collect()
 }
 
+/// What a secret answer shows as in the transcript.
+const SECRET_ANSWER: &str = "(hidden)";
+
+/// `decision` as the transcript may keep it: the answers to the questions
+/// Codex marked `isSecret` are masked, and so is typed text when any is.
+fn shown_decision(params: &Value, decision: &Decision) -> Decision {
+    let secret: HashSet<&str> = params["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|q| q["isSecret"].as_bool().unwrap_or(false))
+        .map(|q| str_at(q, "id"))
+        .collect();
+    if secret.is_empty() {
+        return decision.clone();
+    }
+    let mut shown = decision.clone();
+    for (id, answers) in &mut shown.answers {
+        if secret.contains(id.as_str()) {
+            *answers = vec![SECRET_ANSWER.to_owned()];
+        }
+    }
+    if shown.text.is_some() {
+        shown.text = Some(SECRET_ANSWER.to_owned());
+    }
+    shown
+}
+
 fn question(q: &Value) -> Question {
     Question {
         id: str_at(q, "id").to_owned(),
@@ -4299,6 +4407,7 @@ fn question(q: &Value) -> Question {
         multi_select: false,
         allow_custom: q["isOther"].as_bool().unwrap_or(false)
             || q["options"].as_array().is_none_or(Vec::is_empty),
+        secret: q["isSecret"].as_bool().unwrap_or(false),
     }
 }
 
@@ -5231,16 +5340,21 @@ impl Ledger {
         if !self.asked.contains(item_id) {
             return Ok(own);
         }
-        let at = self
+        // Turns in the order they began: an item a turn sends late (a diff
+        // after the next turn opened) does not move its turn.
+        let mut began = HashSet::new();
+        let order: Vec<String> = self
             .items
             .iter()
-            .position(|id| id == item_id)
-            .ok_or_else(unknown)?;
-        self.items[..at]
-            .iter()
-            .rev()
             .filter_map(|id| self.native_turn_of_item(id))
-            .find(|native| *native != own)
+            .filter(|native| began.insert(native.clone()))
+            .collect();
+        let at = order
+            .iter()
+            .position(|native| *native == own)
+            .ok_or_else(unknown)?;
+        at.checked_sub(1)
+            .map(|before| order[before].clone())
             .ok_or(DriverError::Unsupported(
                 "forking before the first message: nothing comes before it",
             ))
@@ -5269,8 +5383,22 @@ impl Ledger {
     }
 
     /// Forget everything from `from` on, returning those item IDs.
+    /// Remove the items from `from` on, except those of turns that began
+    /// before it (an earlier turn's late diff stays with its turn).
     fn cut(&mut self, from: usize) -> Vec<String> {
-        let removed: Vec<String> = self.items.drain(from.min(self.items.len())..).collect();
+        let from = from.min(self.items.len());
+        let surviving: HashSet<&String> = self.items[..from]
+            .iter()
+            .filter_map(|id| self.item_turns.get(id))
+            .collect();
+        let (kept, removed): (Vec<String>, Vec<String>) =
+            self.items[from..].iter().cloned().partition(|id| {
+                self.item_turns
+                    .get(id)
+                    .is_some_and(|turn| surviving.contains(turn))
+            });
+        self.items.truncate(from);
+        self.items.extend(kept);
         for id in &removed {
             self.seen.remove(id);
             self.item_turns.remove(id);

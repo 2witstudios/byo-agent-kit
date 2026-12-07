@@ -738,19 +738,24 @@ fn given_a_model_with_fast_mode_should_offer_the_toggle_and_say_why_it_is_unavai
         json!({"subtype": "apply_flag_settings", "settings": {"fastMode": true}})
     );
     let id = writes(&sent)[0]["request_id"].clone();
-    let effects = replay.driver.handle(&json!({"type": "control_response",
+    let acknowledged = replay.driver.handle(&json!({"type": "control_response",
         "response": {"subtype": "success", "request_id": id}}));
+    let read = writes(&acknowledged)[0]["request_id"].clone();
+    assert_eq!(
+        writes(&acknowledged)[0]["request"]["subtype"],
+        "get_settings"
+    );
+    replay.absorb(acknowledged);
     assert_eq!(
         fast(&replay).current.as_deref(),
         Some("false"),
-        "not until Claude confirms"
+        "not on the acknowledgement: only once Claude's settings say so"
     );
-    let read = writes(&effects)[0]["request_id"].clone();
     let mut reply = lines(BACKGROUND)[149]["frame"].clone();
     reply["response"]["request_id"] = read;
     // Recorded on Haiku; here the session is on Opus.
     reply["response"]["response"]["applied"]["model"] = json!("claude-opus-5-5");
-    let effects = [effects, replay.driver.handle(&reply)].concat();
+    let effects = replay.driver.handle(&reply);
     replay.absorb(effects);
 
     // then
@@ -876,6 +881,47 @@ fn given_a_model_without_auto_mode_should_leave_auto_out_of_the_cycle() {
 }
 
 // ----- VIS-A: rate-limit windows
+
+#[test]
+fn given_the_same_limit_while_another_window_moves_should_keep_the_limit_claude_sent() {
+    // given: Claude repeats an allowed five-hour limit while the weekly
+    // window moves to a warning
+    let mut driver = ClaudeDriver::new(options());
+    let mut conversation =
+        Conversation::new("ag-limits", driver.thread.clone(), driver.capabilities());
+    let event = |weekly: &str, used: f64| {
+        json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed", "resetsAt": 1_796_605_200, "rateLimitType": "five_hour",
+            "utilization": 0.2,
+            "unifiedWindows": {"seven_day": {"status": weekly, "utilization": used,
+                "resetsAt": 1_797_000_000}},
+        }})
+    };
+
+    // when
+    for frame in [event("allowed", 0.3), event("allowed_warning", 0.8)] {
+        for effect in driver.handle(&frame) {
+            if let Effect::Event(event) = effect {
+                conversation.apply(&event, 1);
+            }
+        }
+    }
+
+    // then: the limit is the one Claude reported; the weekly window warns
+    let session = &conversation.snapshot().session;
+    assert_eq!(
+        session.rate_limit.as_ref().map(|limit| limit.status),
+        Some(RateLimitStatus::Ok)
+    );
+    assert!(
+        session
+            .rate_limits
+            .iter()
+            .any(|w| w.id == "seven_day" && w.status == RateLimitStatus::Warning),
+        "{:?}",
+        session.rate_limits
+    );
+}
 
 #[test]
 fn given_a_rate_limit_event_should_keep_each_window_it_names() {
@@ -1358,6 +1404,44 @@ fn fork(replay: &mut Replay, at: Option<&str>) -> Result<SessionOrigin, String> 
 }
 
 #[test]
+fn given_a_fork_at_one_block_of_a_reply_should_cut_at_that_blocks_own_record() {
+    // given: one API message Claude recorded as three records
+    // (`claude-background` 72 thinking, 83 and 92 Bash calls)
+    let mut replay = Replay::play(BACKGROUND);
+    let session = replay.snapshot().thread.native_session_id.clone().unwrap();
+    let reasoning = "s:msg_011ChmhhuQBeW4jBMxMfNkv2:0";
+    assert!(
+        replay
+            .snapshot()
+            .items
+            .iter()
+            .any(|item| item.id == reasoning),
+        "the thinking block is shown"
+    );
+    let at = |uuid: &str| {
+        Ok(SessionOrigin::Fork {
+            session_id: session.clone(),
+            native_at: Some(uuid.to_owned()),
+        })
+    };
+
+    // then: the thinking's own record, not the message's last one
+    assert_eq!(
+        fork(&mut replay, Some(reasoning)),
+        at("c060f0ac-4afe-4822-965f-a32f1d5ccd27")
+    );
+    // and a tool call at its own record, as before
+    let first_call = lines(BACKGROUND)[82]["frame"]["uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        fork(&mut replay, Some("s:toolu_018SMDAajCRUXWQnDYpysi4W")),
+        at(&first_call)
+    );
+}
+
+#[test]
 fn given_a_fork_should_cut_where_the_person_asked() {
     // given: two turns of `claude-rewind` (to line 156)
     let mut replay = Replay::new(REWIND, options());
@@ -1689,6 +1773,41 @@ fn given_an_mcp_form_question_should_ask_it_and_answer_as_recorded() {
 }
 
 #[test]
+fn given_claude_exiting_with_a_page_to_open_and_no_turn_should_end_the_question() {
+    // given: an MCP page to open, asked outside any turn
+    let mut driver = ClaudeDriver::new(options());
+    driver.handle(&json!({"type": "control_request", "request_id": "e1",
+        "request": {"subtype": "elicitation", "mcp_server_name": "secure",
+        "message": "Sign in to continue", "mode": "url",
+        "url": "https://auth.example/start", "elicitation_id": "x"}}));
+
+    // when
+    let events: Vec<Event> = driver
+        .closed(Some(1))
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Event(event) => Some(*event),
+            _ => None,
+        })
+        .collect();
+
+    // then: the host's question ends, as when Claude cancels one
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Request { request }
+            if request.id == "s:e1" && request.status == RequestStatus::Cancelled)),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Item { item }
+        if matches!(&item.body, ItemBody::Question { outcome: QuestionOutcome::Cancelled, .. })))
+    );
+}
+
+#[test]
 fn given_an_mcp_page_to_open_should_offer_done_decline_and_cancel() {
     // given
     let mut driver = ClaudeDriver::new(options());
@@ -1964,6 +2083,86 @@ fn given_a_message_sent_while_a_rewind_runs_should_keep_it() {
 }
 
 #[test]
+fn given_an_answered_question_should_go_when_its_turn_is_rewound() {
+    // given: a later turn in which the person answered Claude's question
+    let (mut replay, reply) = rewind_ready();
+    let effects = replay
+        .driver
+        .send(
+            SendIds {
+                message_id: "later".into(),
+                turn_id: "turn-later".into(),
+            },
+            "ask me something",
+        )
+        .unwrap();
+    replay.absorb(effects);
+    let effects = replay.driver.handle(&json!({
+        "type": "control_request", "request_id": "ask-1",
+        "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {
+            "questions": [{"question": "Which one?", "header": "Pick", "multiSelect": false,
+                "options": [{"label": "red", "description": ""}, {"label": "blue", "description": ""}]}]
+        }}
+    }));
+    replay.absorb(effects);
+    let request = replay
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Request { request } if request.kind == RequestKind::Question => {
+                Some(request.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let decision = Decision {
+        answers: [(request.questions[0].id.clone(), vec!["red".to_owned()])].into(),
+        ..Default::default()
+    };
+    let shown = replay.events.len();
+    let effects = replay.driver.respond(&request.id, &decision).unwrap();
+    replay.absorb(effects);
+    let answered: Vec<String> = replay.events[shown..]
+        .iter()
+        .filter_map(|e| match e {
+            Event::Item { item } => Some(item.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answered.len(), 1, "the answer shows as an item");
+    let effects = replay.driver.handle(&json!({
+        "type": "result", "subtype": "success", "stop_reason": "end_turn"
+    }));
+    replay.absorb(effects);
+
+    // when: the conversation is rewound to an earlier message
+    replay.act(
+        "rewind",
+        ConversationAction::Rewind {
+            item_id: FIRST_MESSAGE.into(),
+            option_id: REWIND_CONVERSATION.into(),
+        },
+    );
+    let conversation = replay.written("rewind_conversation")[0]["request_id"].clone();
+    let effects = replay.driver.handle(&reply(169, &conversation));
+    replay.absorb(effects);
+
+    // then: the answer goes with its turn
+    let removed: Vec<_> = replay
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ItemsRemoved { item_ids } => Some(item_ids.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(removed.contains(&"later".to_owned()), "{removed:?}");
+    assert!(removed.contains(&answered[0]), "{removed:?}");
+}
+
+#[test]
 fn given_claude_exiting_with_an_action_pending_should_answer_it() {
     // given
     let (mut replay, _) = rewind_ready();
@@ -2113,6 +2312,128 @@ fn given_a_long_session_should_keep_its_rewind_bookkeeping_bounded() {
     assert!(shown <= cap, "{shown}");
     assert!(sent <= cap, "{sent}");
     assert!(turns <= cap, "{turns}");
+}
+
+/// Show `items` (ID, turn, sent by the person) as the driver would: a turn
+/// starts with its first item, and the person's messages can be rewound to.
+fn seed(driver: &mut ClaudeDriver, items: &[(&str, &str, bool)]) {
+    for (id, turn, sent) in items {
+        let body = if *sent {
+            ItemBody::UserMessage {
+                text: format!("message {id}"),
+                attachments: None,
+                mentions: None,
+                rewind: None,
+                review: None,
+            }
+        } else {
+            ItemBody::AssistantMessage {
+                text: format!("reply {id}"),
+            }
+        };
+        let item = Item::new(*id, Some((*turn).to_owned()), ItemStatus::Completed, body);
+        if *sent {
+            driver.note_sent(&item);
+        }
+        driver.note_shown(&[
+            Effect::event(Event::TurnStarted {
+                turn_id: (*turn).to_owned(),
+                started_at_ms: None,
+            }),
+            Effect::event(Event::Item { item }),
+        ]);
+    }
+}
+
+/// Ask Claude to rewind the conversation to `item_id`; `meanwhile` runs
+/// before Claude says it did. The IDs the driver removed.
+fn rewind_to(
+    driver: &mut ClaudeDriver,
+    item_id: &str,
+    meanwhile: impl FnOnce(&mut ClaudeDriver),
+) -> Vec<String> {
+    let asked = driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Rewind {
+                item_id: item_id.into(),
+                option_id: REWIND_CONVERSATION.into(),
+            },
+        )
+        .unwrap();
+    let request_id = asked
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) => Some(frame["request_id"].clone()),
+            _ => None,
+        })
+        .unwrap();
+    meanwhile(driver);
+    driver
+        .handle(&json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": request_id,
+            "response": {"rewound": true, "targetMessageUuid": item_id}}}))
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Event(event) => match *event {
+                Event::ItemsRemoved { item_ids } => Some(item_ids),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn given_a_rewind_to_a_follow_up_should_keep_what_came_before_it_in_its_turn() {
+    // given: a follow-up that joined turn t1 after its prompt and reply
+    let mut driver = ClaudeDriver::new(options());
+    seed(
+        &mut driver,
+        &[
+            ("prompt", "t1", true),
+            ("first-reply", "t1", false),
+            ("follow-up", "t1", true),
+            ("second-reply", "t1", false),
+            ("next", "t2", true),
+            ("next-reply", "t2", false),
+        ],
+    );
+
+    // when
+    let removed = rewind_to(&mut driver, "follow-up", |_| {});
+
+    // then
+    assert_eq!(removed, ["follow-up", "second-reply", "next", "next-reply"]);
+}
+
+#[test]
+fn given_a_full_transcript_should_rewind_to_its_oldest_message_after_a_send_evicts_it() {
+    // given: a transcript at its cap whose oldest item is the target
+    let cap = crate::conversation::MAX_TRANSCRIPT_ITEMS;
+    let mut driver = ClaudeDriver::new(options());
+    let ids: Vec<String> = (0..cap).map(|n| format!("i{n}")).collect();
+    let items: Vec<(&str, &str, bool)> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| {
+            let turn = if n < 3 { "t0" } else { "t1" };
+            (id.as_str(), turn, n == 0 || n == 3)
+        })
+        .collect();
+    seed(&mut driver, &items);
+
+    // when: a message sent while Claude rewinds pushes the target out
+    let removed = rewind_to(&mut driver, "i0", |driver| {
+        seed(driver, &[("new", "t-new", true)]);
+    });
+
+    // then: what survives of the target's turn and after goes; the new
+    // message stays
+    assert_eq!(removed.len(), cap - 1, "every surviving old item");
+    assert_eq!(removed.first().map(String::as_str), Some("i1"));
+    assert!(!removed.contains(&"new".to_owned()));
 }
 
 #[test]
