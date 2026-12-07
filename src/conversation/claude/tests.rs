@@ -1996,7 +1996,8 @@ fn given_a_safety_check_in_bypass_permissions_should_say_on_the_card_why_claude_
         let why = format!("Claude's safety check asks even in Bypass Permissions: {reason}");
         let request = requests(&events)[0];
         assert_eq!(request.kind, RequestKind::Command);
-        assert_eq!(request.title, format!("Run a command — {why}"));
+        assert_eq!(request.title, "Run a command");
+        assert_eq!(request.reason.as_deref(), Some(why.as_str()));
         assert_eq!(request.detail, "rm -rf $(cat stale.txt)");
         assert_eq!(notices(&events), [(NoticeLevel::Warning, why)]);
         let notice = events
@@ -2028,9 +2029,10 @@ fn given_a_reason_outside_bypass_permissions_should_show_it_without_escape_codes
     let ruled = effect_events(driver.handle(&rule));
 
     // then: only the safety check is a warning in the transcript
+    assert_eq!(requests(&checked)[0].title, "Run a command");
     assert_eq!(
-        requests(&checked)[0].title,
-        "Run a command — Claude's safety check: Dangerous rm operation"
+        requests(&checked)[0].reason.as_deref(),
+        Some("Claude's safety check: Dangerous rm operation")
     );
     assert_eq!(
         notices(&checked),
@@ -2039,9 +2041,10 @@ fn given_a_reason_outside_bypass_permissions_should_show_it_without_escape_codes
             "Claude's safety check: Dangerous rm operation".to_owned()
         )]
     );
+    assert_eq!(requests(&ruled)[0].title, "Run a command");
     assert_eq!(
-        requests(&ruled)[0].title,
-        "Run a command — Permission rule 'Bash(rm:*)' requires approval"
+        requests(&ruled)[0].reason.as_deref(),
+        Some("Permission rule 'Bash(rm:*)' requires approval")
     );
     assert!(notices(&ruled).is_empty());
 }
@@ -2060,6 +2063,7 @@ fn given_an_ask_with_no_reason_should_keep_the_plain_title() {
     }
     let events = effect_events(driver.handle(&ask));
     assert_eq!(requests(&events)[0].title, "Run a command");
+    assert_eq!(requests(&events)[0].reason, None);
 }
 
 #[test]

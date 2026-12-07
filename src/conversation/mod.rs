@@ -555,6 +555,12 @@ pub struct RuntimeRequest {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// Why the agent asks, in its own words when it gives them: Claude's
+    /// `decision_reason` (a safety check says so), Codex's approval `reason`.
+    /// Shown beside the title, which says only what is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<RequestOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1824,6 +1830,25 @@ mod contract_tests {
     use super::*;
 
     #[test]
+    fn given_a_request_saved_before_reason_existed_should_load_with_no_reason() {
+        let wire = serde_json::json!({
+            "id": "r1", "kind": "command", "title": "Run a command",
+            "detail": "rm -rf build", "status": "pending"
+        });
+        let request: RuntimeRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(request.reason, None);
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+
+        let reasoned = RuntimeRequest {
+            reason: Some("Claude's safety check: Dangerous rm operation".into()),
+            ..request
+        };
+        let mut expected = wire;
+        expected["reason"] = "Claude's safety check: Dangerous rm operation".into();
+        assert_eq!(serde_json::to_value(&reasoned).unwrap(), expected);
+    }
+
+    #[test]
     fn given_a_question_saved_before_secret_existed_should_load_as_not_secret() {
         let question: Question = serde_json::from_value(serde_json::json!({
             "id": "q0", "question": "Which?", "options": []
@@ -1883,6 +1908,7 @@ mod contract_tests {
             kind,
             title: "Where should I deploy?".into(),
             detail: String::new(),
+            reason: None,
             options: vec![
                 RequestOption {
                     id: "go".into(),

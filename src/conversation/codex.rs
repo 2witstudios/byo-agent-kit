@@ -3325,7 +3325,7 @@ impl CodexDriver {
                     (
                         RequestKind::Command,
                         "Run a command".to_owned(),
-                        if command.is_empty() { reason } else { command }.to_owned(),
+                        command.to_owned(),
                         approvals(),
                         Vec::new(),
                     )
@@ -3342,7 +3342,7 @@ impl CodexDriver {
             "item/fileChange/requestApproval" => (
                 RequestKind::FileChange,
                 "Edit files".to_owned(),
-                reason.to_owned(),
+                String::new(),
                 approvals(),
                 Vec::new(),
             ),
@@ -3359,11 +3359,7 @@ impl CodexDriver {
             "item/permissions/requestApproval" => (
                 RequestKind::Tool,
                 "Grant extra permissions".to_owned(),
-                if reason.is_empty() {
-                    pretty(&params["permissions"])
-                } else {
-                    reason.to_owned()
-                },
+                pretty(&params["permissions"]),
                 vec![
                     option("turn", "Allow for this turn", OptionKind::AllowOnce),
                     option(
@@ -3397,7 +3393,7 @@ impl CodexDriver {
             "applyPatchApproval" => (
                 RequestKind::FileChange,
                 "Edit files".to_owned(),
-                reason.to_owned(),
+                String::new(),
                 legacy_approvals(),
                 Vec::new(),
             ),
@@ -3417,6 +3413,7 @@ impl CodexDriver {
             kind,
             title,
             detail,
+            reason: (!reason.is_empty()).then(|| reason.to_owned()),
             options,
             questions,
             status: RequestStatus::Pending,
@@ -3548,6 +3545,7 @@ impl CodexDriver {
             kind,
             title,
             detail,
+            reason: None,
             options,
             questions,
             status: RequestStatus::Pending,

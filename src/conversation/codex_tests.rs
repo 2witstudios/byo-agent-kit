@@ -5615,3 +5615,66 @@ fn given_a_plan_message_queued_before_the_thread_opens_should_wait_for_plans_con
         "high"
     );
 }
+
+/// Every Codex approval carries an optional `reason` (0.173 schema: command
+/// execution, file change, permissions, and the legacy exec and patch
+/// approvals). It travels as the request's `reason`; the title and detail say
+/// what is asked, not why.
+#[test]
+fn given_an_approval_with_a_reason_should_carry_it_apart_from_the_title_and_detail() {
+    let cases = [
+        (
+            "item/commandExecution/requestApproval",
+            json!({"command": "curl example.com", "reason": "request for network access"}),
+            "Run a command",
+            "curl example.com",
+        ),
+        (
+            "item/fileChange/requestApproval",
+            json!({"reason": "request for extra write access"}),
+            "Edit files",
+            "",
+        ),
+        (
+            "item/permissions/requestApproval",
+            json!({"permissions": {"network": true}, "reason": "needs the network"}),
+            "Grant extra permissions",
+            "{\n  \"network\": true\n}",
+        ),
+        (
+            "execCommandApproval",
+            json!({"command": ["ls", "-la"], "reason": "outside the sandbox"}),
+            "Run a command",
+            "ls -la",
+        ),
+        (
+            "applyPatchApproval",
+            json!({"reason": "request for extra write access"}),
+            "Edit files",
+            "",
+        ),
+    ];
+    for (n, (method, params, title, detail)) in cases.into_iter().enumerate() {
+        let reason = params["reason"].as_str().unwrap().to_owned();
+        for with_reason in [true, false] {
+            let mut replay = Replay::new(PermissionMode::Ask, None);
+            let mut params = params.clone();
+            if !with_reason {
+                params.as_object_mut().unwrap().remove("reason");
+            }
+            replay.feed(json!({"id": 900 + n, "method": method, "params": params}));
+            let snapshot = replay.snapshot();
+            let request = snapshot
+                .requests
+                .last()
+                .unwrap_or_else(|| panic!("{method}: a request"));
+            assert_eq!(request.title, title, "{method}");
+            assert_eq!(request.detail, detail, "{method}");
+            assert_eq!(
+                request.reason,
+                with_reason.then(|| reason.clone()),
+                "{method}"
+            );
+        }
+    }
+}

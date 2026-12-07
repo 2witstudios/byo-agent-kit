@@ -2609,6 +2609,7 @@ impl AcpDriver {
                 .find(|s| !s.is_empty())
                 .unwrap_or("")
                 .to_owned(),
+            reason: None,
             options: params["options"]
                 .as_array()
                 .map(|options| {
@@ -2704,6 +2705,7 @@ impl AcpDriver {
             kind: RequestKind::Question,
             title: str_at(params, "message").to_owned(),
             detail: String::new(),
+            reason: None,
             options: Vec::new(),
             questions: form.questions(),
             status: RequestStatus::Pending,

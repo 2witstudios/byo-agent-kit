@@ -971,10 +971,12 @@ fn given_the_live_bypass_launch_should_show_the_real_mode_why_claude_asked_and_t
     assert_eq!(asked.len(), 2, "the safety check, then the plan");
     assert_eq!(asked[0].kind, RequestKind::Command);
     assert!(asked[0].detail.starts_with("rm -rf $(cat stale.txt)"));
+    assert_eq!(asked[0].title, "Run a command");
     assert!(
         asked[0]
-            .title
-            .starts_with(&format!("Run a command — {why}"))
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(why))
     );
     assert!(
         notices

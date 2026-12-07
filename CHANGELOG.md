@@ -21,6 +21,7 @@
 - New transcript items for hooks, denied permissions, turn diffs, generated images and plan proposals. New fields for subagent progress, reasoning summaries, per-message rewind choices, file diagnostics, web result snippets and the MCP server behind an elicitation. `SessionInfo::rewind_options` and `background_tasks` are new.
 - Forms answered through the question card accept number and integer fields as typed text, checked against the field's minimum and maximum.
 - Secret questions: `Question::secret` marks a question whose answer is a password or key, so a UI can mask the input. Codex sets it from `isSecret`, and the answer is kept out of the transcript as "(hidden)". Claude Code and ACP have no such marking and always send `false`. Older payloads without the field load as `false`.
+- Approval reasons: `RuntimeRequest::reason` (`reason?: string` in TypeScript) says why the agent asks, separate from the title, which says only what is asked. It is set from Claude Code's `decision_reason` and from the `reason` on Codex's approvals (command, file change, permissions and the legacy exec and patch approvals). ACP permission requests carry no reason. Requests saved without it still load.
 
 #### Claude Code
 
@@ -28,7 +29,7 @@
 - Change the output style, and turn fast mode on or off on models that have it. When fast mode is unavailable, its description says why.
 - `SessionInfo::mode_cycle` follows Claude Code's Shift+Tab order. Bypass permissions is included only when the session was launched with it, and auto whenever the model offers auto mode.
 - `OpenOptions::remote_control` (a `RemoteControl` with an optional name) turns on Remote Control when the session starts, as the terminal's `--remote-control [name]` does. Claude Code ignores that flag in stream-json mode, so the driver sends Claude's `remote_control` request instead. The chat shows the session link in a notice, and a warning if Claude refuses or the bridge fails later. The connect link is never shown.
-- An approval card's title says why Claude asks, using the reason Claude gives. A safety check that asks even in bypass permissions (such as an `rm` whose target Claude cannot resolve) says so, in the title and in a warning notice placed just before the card.
+- An approval card says why Claude asks in `RuntimeRequest::reason`, using the reason Claude gives, and its title stays the plain title. A safety check that asks even in bypass permissions (such as an `rm` whose target Claude cannot resolve) says so, in the reason and in a warning notice placed just before the card.
 - Rewind restores the files Claude edited, rewinds the conversation (removing the rewound items with `Event::ItemsRemoved`), or does both. Each message offers rewind once its turn ends. File checkpoints are turned on at launch.
 - Fork opens a copy of the session, cut before a message of yours or after one of Claude's.
 - List, stop and inspect background tasks. Show the context breakdown, subagent progress, hook output, denied tool calls and every rate-limit window Claude Code reports.
@@ -104,6 +105,7 @@
 - OpenCode: a newer effort choice replaces one held for the startup model.
 - OpenCode: an effort chosen while a model change is out is held in place of an older one and applied once the change is confirmed.
 - Codex: a rewind is refused while paged history is still loading, so it cannot remove older messages that arrive afterwards.
+- Codex: an approval's `reason` is no longer shown as the card's detail; it is `RuntimeRequest::reason`.
 - Claude Code: a rewind also removes later turns that aged out of the kept history, by each turn's place among the turns started. A fork before a handed message leaves that message's own reply out.
 - Claude Code: when Claude refuses Remote Control because the sign-in has expired, the chat shows one warning asking to sign in to Claude Code again (`/login`).
 - `SessionInfo::merge` with an empty window list clears the mirrored `rate_limit`. A question ended with a deny or cancel option is declined or cancelled even when answers came with it. `Conversation::from_snapshot` clears the activity, which belonged to the process that stopped.
