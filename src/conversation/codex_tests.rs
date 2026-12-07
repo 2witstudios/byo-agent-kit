@@ -4941,3 +4941,37 @@ fn given_a_model_command_with_an_effort_the_model_lacks_should_change_nothing() 
     assert_eq!(turn["method"], "turn/start");
     assert!(turn["params"].get("model").is_none(), "{turn}");
 }
+
+#[test]
+fn given_a_plan_effort_the_next_model_lacks_should_fall_back_to_plans_default() {
+    // given: Plan at ultra on a model that offers it
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    let effects = replay.driver.set_effort("ultra").unwrap();
+    replay.apply(effects);
+
+    // when: the person picks a model without ultra (codex-startup's catalog)
+    let effects = replay.driver.set_model("gpt-6-luna").unwrap();
+    replay.apply(effects);
+
+    // then: Plan runs at its default for that model, and says so
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("medium")
+    );
+    replay.text("Plan it");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(
+        turn["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "medium"
+    );
+    // and back on a model with ultra, Plan's own choice returns
+    let effects = replay.driver.set_model("gpt-6.2-sol").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("ultra")
+    );
+}

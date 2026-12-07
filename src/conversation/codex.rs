@@ -1565,19 +1565,20 @@ impl CodexDriver {
     /// preset, medium (the TUI prints "Model changed to … medium for Plan
     /// mode"), or the model's default when the model does not take medium.
     fn plan_effort_for(&self, model: Option<&str>) -> Option<String> {
-        if let Some(effort) = self
-            .plan_effort
-            .as_ref()
-            .or(self.configured_plan_effort.as_ref())
-        {
-            return Some(effort.clone());
-        }
-        match model.and_then(|model| self.models.iter().find(|info| info.id == model)) {
-            Some(info) if !info.efforts.iter().any(|effort| effort == PLAN_EFFORT) => {
-                info.default_effort.clone()
-            }
-            _ => Some(PLAN_EFFORT.to_owned()),
-        }
+        let info = model.and_then(|model| self.models.iter().find(|info| info.id == model));
+        // Each choice counts only on a model that takes it (or one the
+        // catalog does not list); otherwise the next one does.
+        let takes = |effort: &str| info.is_none_or(|info| info.efforts.iter().any(|e| e == effort));
+        [
+            self.plan_effort.as_deref(),
+            self.configured_plan_effort.as_deref(),
+            Some(PLAN_EFFORT),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|effort| takes(effort))
+        .map(str::to_owned)
+        .or_else(|| info.and_then(|info| info.default_effort.clone()))
     }
 
     /// The effort the chat shows: Plan's while Plan is selected, else `chat`.
