@@ -5185,6 +5185,12 @@ fn given_a_skill_named_fast_on_a_model_without_fast_should_refuse_the_command() 
     let turn = replay.writes.pop_front().unwrap();
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["input"][0]["text"], "$fast");
+    assert!(
+        turn["params"]["input"].as_array().unwrap().contains(&json!({
+            "type": "skill", "name": "fast", "path": "/skills/fast/SKILL.md"
+        })),
+        "{turn}"
+    );
 }
 
 #[test]
