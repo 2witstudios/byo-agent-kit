@@ -185,6 +185,19 @@ impl Replay {
         self.feed(frame);
     }
 
+    /// Answer the driver's pending `model/list` with the recorded catalog
+    /// (codex-startup). Replays of later captures leave that read open,
+    /// and a Plan turn waits for it.
+    fn answer_models(&mut self) {
+        let id = self
+            .driver
+            .calls
+            .iter()
+            .find_map(|(id, call)| matches!(call, Call::Read(Read::Models)).then(|| id.clone()))
+            .expect("model/list is pending");
+        self.feed(json!({"id": id, "result": recorded_models()}));
+    }
+
     fn feed(&mut self, frame: Value) {
         let effects = self.driver.handle(&frame);
         self.apply(effects);
@@ -1311,6 +1324,7 @@ fn given_configured_sandboxes_should_keep_the_outbound_policy_after_mode_changes
             replay.feed(json!({"id": open["id"], "result": {
                 "thread": {"id": "saved"}, "approvalPolicy": approval, "sandbox": {"type": turn_sandbox},
             }}));
+            replay.answer_models();
             replay.writes.clear();
 
             for (mode, expected_approval, expected_sandbox) in [
@@ -4726,6 +4740,7 @@ fn given_plan_text_sent_while_a_rewind_is_pending_should_run_as_plan_after_a_mod
 
     // when: `/plan <text>` waits on the revert, and the person then picks
     // Accept Edits before Codex answers
+    replay.answer_models();
     replay.text("/plan Draft a migration");
     let effects = replay.driver.set_mode("accept_edits").unwrap();
     replay.apply(effects);
@@ -5184,57 +5199,61 @@ fn given_codex_reroutes_to_a_model_without_the_staged_tier_should_send_no_tier()
     assert!(turn["params"].get("serviceTier").is_none(), "{turn}");
 }
 
-#[test]
-fn given_plan_text_accepted_before_codexs_config_arrives_should_wait_for_it_after_a_mode_switch() {
-    // given: an open thread whose config/read has not answered yet
+/// A driver whose thread opened on `model`, with its session reads still
+/// unanswered: each read's frame by method.
+fn opened_with_reads_pending(model: &str) -> (CodexDriver, HashMap<String, Value>) {
     let mut driver = CodexDriver::new(OpenOptions {
         cwd: "/work".into(),
         ..Default::default()
     });
-    let mut writes: VecDeque<Value> = driver
-        .start()
+    let mut writes = writes_of(driver.start());
+    let mut reads = HashMap::new();
+    while let Some(frame) = writes.pop() {
+        let answer = match frame["method"].as_str() {
+            Some("initialize") => json!({}),
+            Some("thread/start") => json!({
+                "thread": {"id": "t1", "cwd": "/work"}, "model": model
+            }),
+            Some(method) => {
+                reads.insert(method.to_owned(), frame);
+                continue;
+            }
+            None => continue,
+        };
+        writes.extend(writes_of(
+            driver.handle(&json!({"id": frame["id"], "result": answer})),
+        ));
+    }
+    (driver, reads)
+}
+
+fn writes_of(effects: Vec<Effect>) -> Vec<Value> {
+    effects
         .into_iter()
         .filter_map(|effect| match effect {
             Effect::Write(frame) => Some(frame),
             _ => None,
         })
-        .collect();
-    let mut config = None;
-    let mut reads = Vec::new();
-    while let Some(frame) = writes.pop_front() {
-        let answer = match frame["method"].as_str() {
-            Some("initialize") => json!({}),
-            Some("thread/start") => json!({
-                "thread": {"id": "t1", "cwd": "/work"}, "model": "gpt-6.2-sol"
-            }),
-            Some("config/read") => {
-                config = Some(frame);
-                continue;
-            }
-            _ => {
-                reads.push(frame);
-                continue;
-            }
-        };
-        for effect in driver.handle(&json!({"id": frame["id"], "result": answer})) {
-            if let Effect::Write(frame) = effect {
-                writes.push_back(frame);
-            }
-        }
-    }
-    let config = config.expect("the driver reads Codex's config");
+        .collect()
+}
+
+/// The recorded `model/list` result (codex-startup).
+fn recorded_models() -> Value {
+    frames(STARTUP)
+        .filter(|l| l["dir"] == "in")
+        .map(|l| l["frame"]["result"].clone())
+        .find(|result| result["data"][0]["supportedReasoningEfforts"].is_array())
+        .unwrap()
+}
+
+#[test]
+fn given_plan_text_accepted_before_codexs_config_arrives_should_wait_for_it_after_a_mode_switch() {
+    // given: an open thread whose config/read has not answered yet
+    let (mut driver, reads) = opened_with_reads_pending("gpt-6.2-sol");
 
     // when: `/plan <text>` is accepted, the person picks Accept Edits, and
     // Codex answers its other reads first
-    let mut sent: Vec<Value> = Vec::new();
-    fn keep(sent: &mut Vec<Value>, effects: Vec<Effect>) {
-        sent.extend(effects.into_iter().filter_map(|effect| match effect {
-            Effect::Write(frame) => Some(frame),
-            _ => None,
-        }));
-    }
-    keep(
-        &mut sent,
+    let mut sent = writes_of(
         driver
             .send_message(&UserMessage {
                 text: "/plan Draft a migration".into(),
@@ -5242,23 +5261,23 @@ fn given_plan_text_accepted_before_codexs_config_arrives_should_wait_for_it_afte
             })
             .unwrap(),
     );
-    keep(&mut sent, driver.set_mode("accept_edits").unwrap());
-    for read in reads {
-        keep(
-            &mut sent,
-            driver.handle(&json!({"id": read["id"], "result": {"data": []}})),
-        );
+    sent.extend(writes_of(driver.set_mode("accept_edits").unwrap()));
+    for (method, read) in &reads {
+        if method != "config/read" {
+            sent.extend(writes_of(
+                driver.handle(&json!({"id": read["id"], "result": {"data": []}})),
+            ));
+        }
     }
     assert!(
         sent.iter().all(|w| w["method"] != "turn/start"),
         "a Plan turn went before Plan's effort was known: {sent:?}"
     );
-    keep(
-        &mut sent,
-        driver.handle(&json!({"id": config["id"], "result": {
+    sent.extend(writes_of(driver.handle(
+        &json!({"id": reads["config/read"]["id"], "result": {
             "config": {"plan_mode_reasoning_effort": "high"}
-        }})),
-    );
+        }}),
+    )));
 
     // then: the Plan turn runs at the configured Plan effort
     let turn = sent
@@ -5270,6 +5289,72 @@ fn given_plan_text_accepted_before_codexs_config_arrives_should_wait_for_it_afte
         turn["params"]["collaborationMode"]["settings"]["reasoning_effort"],
         "high"
     );
+}
+
+#[test]
+fn given_a_configured_plan_effort_read_before_the_model_list_should_check_it_against_the_model() {
+    // given: Plan on gpt-6-luna, which does not offer ultra (codex-startup),
+    // with a message waiting
+    let (mut driver, reads) = opened_with_reads_pending("gpt-6-luna");
+    let mut sent = writes_of(driver.set_mode("plan").unwrap());
+    sent.extend(writes_of(
+        driver
+            .send_message(&UserMessage {
+                text: "Plan it".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+    ));
+
+    // when: Codex answers config/read (ultra) before model/list
+    sent.extend(writes_of(driver.handle(
+        &json!({"id": reads["config/read"]["id"], "result": {
+            "config": {"plan_mode_reasoning_effort": "ultra"}
+        }}),
+    )));
+    sent.extend(writes_of(driver.handle(
+        &json!({"id": reads["model/list"]["id"], "result": recorded_models()}),
+    )));
+
+    // then: the Plan turn runs at Plan's default, as with the reads in
+    // the other order
+    let turn = sent
+        .iter()
+        .find(|w| w["method"] == "turn/start")
+        .expect("the Plan turn starts once both reads are in");
+    assert_eq!(turn["params"]["effort"], "medium", "{turn}");
+}
+
+#[test]
+fn given_a_failed_model_list_should_not_hold_a_plan_turn() {
+    // given: Plan with a message waiting and Codex's config read
+    let (mut driver, reads) = opened_with_reads_pending("gpt-6-luna");
+    let mut sent = writes_of(driver.set_mode("plan").unwrap());
+    sent.extend(writes_of(
+        driver
+            .send_message(&UserMessage {
+                text: "Plan it".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+    ));
+    sent.extend(writes_of(driver.handle(
+        &json!({"id": reads["config/read"]["id"], "result": {
+            "config": {"plan_mode_reasoning_effort": "high"}
+        }}),
+    )));
+
+    // when: model/list fails
+    sent.extend(writes_of(driver.handle(&json!({
+        "id": reads["model/list"]["id"], "error": {"code": -32000, "message": "unavailable"}
+    }))));
+
+    // then: the turn goes, at the configured effort
+    let turn = sent
+        .iter()
+        .find(|w| w["method"] == "turn/start")
+        .expect("a failed read does not block the prompt");
+    assert_eq!(turn["params"]["effort"], "high", "{turn}");
 }
 
 #[test]
@@ -5292,6 +5377,9 @@ fn given_a_plan_message_queued_before_the_thread_opens_should_wait_for_plans_con
             Some("thread/start") => replay.feed(json!({"id": frame["id"], "result": {
                 "thread": {"id": "t1", "cwd": "/work"}, "model": "gpt-6.2-sol"
             }})),
+            Some("model/list") => {
+                replay.feed(json!({"id": frame["id"], "result": recorded_models()}))
+            }
             Some("turn/start") => {
                 turn = Some(frame);
                 break;

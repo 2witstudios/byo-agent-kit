@@ -1379,7 +1379,9 @@ impl CodexDriver {
         };
         // Nothing starts on a thread Codex is reverting: the cut would take
         // the new prompt with it. Waiting work goes once the revert answers.
-        // A Plan turn waits for Codex's config, which holds Plan's effort.
+        // A Plan turn waits for Codex's config, which holds Plan's effort,
+        // and for the model list that effort is checked against. A failed
+        // read ends the wait; the effort then falls back.
         let next_pinned = self
             .unsent
             .as_ref()
@@ -1393,7 +1395,7 @@ impl CodexDriver {
             && self
                 .calls
                 .values()
-                .any(|call| matches!(call, Call::Read(Read::Config)));
+                .any(|call| matches!(call, Call::Read(Read::Config | Read::Models)));
         if self.steering()
             || self.in_flight_settings().is_some()
             || reading_config
