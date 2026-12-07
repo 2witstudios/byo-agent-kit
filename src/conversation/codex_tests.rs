@@ -3764,6 +3764,12 @@ fn given_a_native_command_without_a_driver_path_should_name_the_equivalent() {
             "exit",
             "approve",
             "worktree",
+            "mcp",
+            "skills",
+            "agents",
+            "subagents",
+            "warnings",
+            "recap",
         ]
     );
     for (name, equivalent) in NATIVE_EQUIVALENTS {
@@ -3796,6 +3802,135 @@ fn given_a_native_command_without_a_driver_path_should_name_the_equivalent() {
             assert!(replay.writes.is_empty(), "{text}");
             assert_eq!(replay.snapshot().items.len(), before, "{text}");
         }
+    }
+}
+
+/// Every command of Codex 0.173's TUI, aliases included
+/// (`codex-slash-commands.md`, rows 1-66, plus the `/fast` catalog tier).
+const CODEX_TUI_COMMANDS: &[&str] = &[
+    "model",
+    "fast",
+    "presets",
+    "daybreak",
+    "ide",
+    "permissions",
+    "keymap",
+    "vim",
+    "setup-default-sandbox",
+    "experimental",
+    "approve",
+    "memories",
+    "skills",
+    "import",
+    "hooks",
+    "review",
+    "rename",
+    "new",
+    "archive",
+    "delete",
+    "resume",
+    "fork",
+    "worktree",
+    "app",
+    "init",
+    "compact",
+    "config",
+    "recap",
+    "plan",
+    "voice",
+    "goal",
+    "agents",
+    "side",
+    "btw",
+    "copy",
+    "export",
+    "raw",
+    "tui",
+    "diff",
+    "mention",
+    "status",
+    "daemon",
+    "rc",
+    "remote",
+    "warnings",
+    "cd",
+    "pwd",
+    "cwd",
+    "usage",
+    "debug-config",
+    "title",
+    "statusline",
+    "theme",
+    "pets",
+    "pet",
+    "mcp",
+    "apps",
+    "plugins",
+    "logout",
+    "quit",
+    "exit",
+    "feedback",
+    "rollout",
+    "ps",
+    "stop",
+    "clean",
+    "clear",
+    "test-approval",
+    "subagents",
+    "debug-m-drop",
+    "debug-m-update",
+];
+
+#[test]
+fn given_any_codex_tui_command_should_run_it_or_refuse_it_never_send_it_as_text() {
+    // Run by the driver, as their own tests show; `/new` and `/resume` are
+    // the host's and never reach a driver.
+    let run = [
+        "model", "fast", "review", "rename", "compact", "plan", "goal",
+    ];
+    let host = ["new", "resume"];
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let mut refused = 0;
+    for name in CODEX_TUI_COMMANDS {
+        if run.contains(name) || host.contains(name) {
+            continue;
+        }
+        let text = format!("/{name}");
+        let before = replay.snapshot().items.len();
+        let error = replay
+            .driver
+            .send_message(&UserMessage {
+                text: text.clone(),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        let equivalent = NATIVE_EQUIVALENTS.iter().find(|(n, _)| n == name);
+        let missing = NOT_IN_PUREPOINT.iter().find(|(n, _)| n == name);
+        match (equivalent, missing) {
+            (Some((_, equivalent)), None) => assert!(
+                error.ends_with(&format!(
+                    "/{name} is a Codex terminal command. {equivalent}"
+                )),
+                "{error}"
+            ),
+            (None, Some((_, reason))) => assert!(
+                error.ends_with(&format!(
+                    "/{name} is a Codex terminal command, not available in PurePoint: {reason}"
+                )),
+                "{error}"
+            ),
+            _ => panic!("/{name} must be in exactly one list"),
+        }
+        assert!(replay.writes.is_empty(), "{text} reached Codex");
+        assert_eq!(replay.snapshot().items.len(), before, "{text}");
+        refused += 1;
+    }
+    assert_eq!(refused, CODEX_TUI_COMMANDS.len() - run.len() - host.len());
+    // Both lists hold inventory commands only.
+    for (name, _) in NATIVE_EQUIVALENTS.iter().chain(NOT_IN_PUREPOINT) {
+        assert!(CODEX_TUI_COMMANDS.contains(name), "/{name}");
     }
 }
 

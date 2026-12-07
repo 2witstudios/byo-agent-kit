@@ -1088,18 +1088,56 @@ fn given_an_empty_title_should_refuse_it() {
 
 #[test]
 fn given_rewind_options_should_say_exactly_what_each_restores() {
+    // given
     let replay = Replay::play(REWIND);
-    let options = &replay.snapshot().session.rewind_options;
-    let ids: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
-    assert_eq!(ids, [REWIND_FILES, REWIND_CONVERSATION, REWIND_BOTH]);
-    assert!(options[0].restores_files && !options[0].rewinds_conversation);
-    assert!(
-        options[0]
-            .description
-            .contains("Changes made by shell commands are not undone")
+
+    // then: each option's words, and what it restores, exactly
+    let options: Vec<(&str, &str, &str, bool, bool)> = replay
+        .snapshot()
+        .session
+        .rewind_options
+        .iter()
+        .map(|o| {
+            (
+                o.id.as_str(),
+                o.label.as_str(),
+                o.description.as_str(),
+                o.restores_files,
+                o.rewinds_conversation,
+            )
+        })
+        .collect();
+    assert_eq!(
+        options,
+        [
+            (
+                REWIND_FILES,
+                "Restore files",
+                "Put back the files Claude changed with its edit tools since before this \
+                 message. Changes made by shell commands are not undone, and the \
+                 conversation is kept.",
+                true,
+                false,
+            ),
+            (
+                REWIND_CONVERSATION,
+                "Rewind conversation",
+                "Claude forgets this message and everything after it. Files on disk are not \
+                 changed.",
+                false,
+                true,
+            ),
+            (
+                REWIND_BOTH,
+                "Restore files and rewind conversation",
+                "Put back the files Claude's edit tools changed since before this message, \
+                 and make Claude forget this message and everything after it. Changes made \
+                 by shell commands are not undone.",
+                true,
+                true,
+            ),
+        ]
     );
-    assert!(!options[1].restores_files && options[1].rewinds_conversation);
-    assert!(options[2].restores_files && options[2].rewinds_conversation);
 }
 
 #[test]

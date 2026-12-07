@@ -2785,6 +2785,16 @@ impl CodexDriver {
                     Err(DriverError::InvalidDecision(format!(
                         "/{name} is a Codex terminal command. {equivalent}"
                     )))
+                })
+                .or_else(|| {
+                    NOT_IN_PUREPOINT
+                        .iter()
+                        .find(|(native, _)| *native == name)
+                        .map(|(_, reason)| {
+                            Err(DriverError::InvalidDecision(format!(
+                                "/{name} is a Codex terminal command, not available in PurePoint: {reason}"
+                            )))
+                        })
                 }),
         }
     }
@@ -4787,6 +4797,88 @@ const NATIVE_EQUIVALENTS: &[(&str, &str)] = &[
     ("exit", "Close the session."),
     ("approve", "Approve requests where they show in the chat."),
     ("worktree", "Start the session in a worktree."),
+    ("mcp", "MCP server status shows in the session details."),
+    ("skills", "Skills are offered as commands in the composer."),
+    ("agents", "Codex's sub-agents show in the chat as they run."),
+    (
+        "subagents",
+        "Codex's sub-agents show in the chat as they run.",
+    ),
+    (
+        "warnings",
+        "Codex's warnings show in the chat as they arrive.",
+    ),
+    ("recap", "Ask Codex for a summary in a message."),
+];
+
+/// The rest of Codex 0.173's TUI commands (`codex-slash-commands.md`), which
+/// PurePoint has no equivalent for, each with why. Refused, never sent:
+/// app-server would hand the text to the model as a prompt.
+const NOT_IN_PUREPOINT: &[(&str, &str)] = &[
+    ("presets", "saved prompts are a Codex terminal feature."),
+    ("daybreak", "it toggles a Codex terminal feature."),
+    ("ide", "PurePoint does not connect Codex to an IDE."),
+    ("keymap", "it remaps Codex's terminal shortcuts."),
+    ("vim", "it sets Codex's terminal composer."),
+    (
+        "setup-default-sandbox",
+        "it sets up Codex's Windows sandbox.",
+    ),
+    (
+        "experimental",
+        "Codex's experimental features are set in its config.toml.",
+    ),
+    (
+        "memories",
+        "Codex's memory settings are set in its config.toml.",
+    ),
+    (
+        "import",
+        "it imports Claude Code setup into Codex's terminal app.",
+    ),
+    (
+        "hooks",
+        "Codex's hooks are set in its config; their runs show in the chat.",
+    ),
+    ("app", "it opens Codex's desktop app."),
+    ("config", "Codex's preferences are set in its config.toml."),
+    (
+        "debug-config",
+        "Codex's preferences are set in its config.toml.",
+    ),
+    ("voice", "PurePoint has no voice input for Codex."),
+    ("raw", "it sets Codex's terminal scrollback."),
+    ("tui", "it sets Codex's terminal mode."),
+    ("daemon", "it manages Codex's own background server."),
+    ("rc", "it manages Codex's own background server."),
+    ("remote", "it manages Codex's own background server."),
+    ("pwd", "the chat runs in its session's folder."),
+    ("cwd", "the chat runs in its session's folder."),
+    ("title", "it sets Codex's terminal title."),
+    ("statusline", "it sets Codex's terminal status line."),
+    ("theme", "it sets Codex's terminal theme."),
+    ("pets", "it sets Codex's terminal pet."),
+    ("pet", "it sets Codex's terminal pet."),
+    ("apps", "PurePoint does not manage Codex's apps."),
+    ("plugins", "PurePoint does not manage Codex's plugins."),
+    ("logout", "sign out with `codex logout` in a terminal."),
+    ("feedback", "it sends logs to Codex's maintainers."),
+    (
+        "ps",
+        "PurePoint does not list Codex's background terminals.",
+    ),
+    (
+        "stop",
+        "PurePoint does not manage Codex's background terminals.",
+    ),
+    (
+        "clean",
+        "PurePoint does not manage Codex's background terminals.",
+    ),
+    ("rollout", "it is in Codex's debug builds only."),
+    ("test-approval", "it is in Codex's debug builds only."),
+    ("debug-m-drop", "it is a Codex debug command."),
+    ("debug-m-update", "it is a Codex debug command."),
 ];
 
 /// Codex notifications the driver turns into chat state (CX-I). A test
