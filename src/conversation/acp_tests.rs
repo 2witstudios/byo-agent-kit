@@ -614,10 +614,11 @@ impl Harness {
 }
 
 /// Client capabilities the driver declares that the older captures
-/// (2026-12-01) did not: form questions and OpenCode's child-session updates.
+/// (2026-12-01) did not: form questions, OpenCode's child-session updates and compaction progress.
 fn added_client_capabilities(recorded: &mut Value) {
     recorded["elicitation"] = json!({"form": {}});
     recorded["_meta"] = json!({"opencode/child-session-updates": true});
+    recorded["session"] = json!({"compaction": {}});
 }
 
 fn opencode_agent() -> Value {
@@ -2057,6 +2058,11 @@ fn fold_to(fixture: &str, last: usize) -> Harness {
                     Driver::set_model(&mut h.driver, line["model"].as_str().unwrap()).unwrap();
                 h.absorb(effects);
             }
+            Some("set_effort") => {
+                let effects =
+                    Driver::set_effort(&mut h.driver, line["effort"].as_str().unwrap()).unwrap();
+                h.absorb(effects);
+            }
             Some(_) => {}
             None if line["dir"] == "in" => h.feed(line["frame"].clone()),
             None => {}
@@ -2301,4 +2307,87 @@ fn given_a_provider_quota_error_should_fail_the_turn_as_a_usage_limit() {
     let turn = h.snapshot().turn.as_ref().unwrap();
     assert_eq!(turn.failure, Some(FailureKind::UsageLimit));
     assert_eq!(turn.error.as_deref(), Some("Free usage exceeded"));
+}
+
+const SESSIONS: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-sessions.ndjson");
+
+fn compaction_item<'a>(
+    h: &'a Harness,
+    id: &str,
+) -> (&'a crate::conversation::Item, Option<&'a str>) {
+    let item = item(h, id);
+    match &item.body {
+        ItemBody::Compaction { summary } => (item, summary.as_deref()),
+        other => panic!("not a compaction: {other:?}"),
+    }
+}
+
+#[test]
+fn given_any_acp_chat_should_ask_for_compaction_progress_and_summaries() {
+    let h = Harness::new(options());
+    assert_eq!(
+        h.writes[0]["params"]["clientCapabilities"]["session"],
+        json!({"compaction": {}})
+    );
+}
+
+#[test]
+fn given_opencode_compacting_should_show_it_running_then_its_summary() {
+    // given / when: opencode-sessions 22, `compaction_update in_progress`.
+    let h = fold_to(SESSIONS, 22);
+
+    // then
+    let id = "compaction:msg_24ed2ed98001PNpY61S46BPJVC";
+    let (item, summary) = compaction_item(&h, id);
+    assert_eq!(item.status, ItemStatus::Running);
+    assert_eq!(summary, None);
+    let activity = h.snapshot().session.activity.clone().expect("compacting");
+    assert_eq!(activity.kind, crate::conversation::ActivityKind::Compacting);
+
+    // when: the summary streams (23–29) and the compaction ends (30–31).
+    let h = fold_to(SESSIONS, 31);
+
+    // then
+    let (item, summary) = compaction_item(&h, id);
+    assert_eq!(item.status, ItemStatus::Completed);
+    let summary = summary.expect("a summary");
+    assert!(summary.starts_with("## Objective"), "{summary}");
+    let streamed: String = SESSIONS
+        .lines()
+        .skip(22)
+        .take(7)
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            v["frame"]["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(summary, streamed);
+    assert_eq!(h.snapshot().session.activity, None);
+    assert_eq!(
+        h.snapshot().turn.as_ref().unwrap().status,
+        TurnStatus::Completed
+    );
+}
+
+#[test]
+fn given_a_compaction_that_fails_should_say_why() {
+    // given / when: opencode-errors 10–13, automatic compaction after a
+    // context overflow whose summary OpenCode rejects.
+    let h = fold_to(ERRORS, 13);
+
+    // then
+    let (item, _) = compaction_item(&h, "compaction:msg_24ed5951f001J9Hl0xXz4I9wDr");
+    assert_eq!(item.status, ItemStatus::Failed);
+    assert_eq!(h.snapshot().session.activity, None);
+    assert!(
+        h.notices()
+            .iter()
+            .any(|n| n.contains("Compaction summary did not match the required template")),
+        "{:?}",
+        h.notices()
+    );
 }

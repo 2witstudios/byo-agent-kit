@@ -212,6 +212,8 @@ pub struct AcpDriver {
     tools: HashMap<String, Tool>,
     tool_seq: u64,
     children: HashMap<String, Child>,
+    /// Summaries of compactions still running, by compaction ID.
+    compactions: HashMap<String, String>,
     message: Option<OpenMessage>,
     message_seq: u64,
     pending: HashMap<String, Pending>,
@@ -281,6 +283,7 @@ impl AcpDriver {
             tools: HashMap::new(),
             tool_seq: 0,
             children: HashMap::new(),
+            compactions: HashMap::new(),
             message: None,
             message_seq: 0,
             pending: HashMap::new(),
@@ -795,6 +798,7 @@ impl AcpDriver {
             "agent_thought_chunk" => self.chunk(update, true, out),
             "tool_call" | "tool_call_update" => self.tool_update(update, out),
             "session_info_update" => self.compaction(&update["_meta"][COMPACTION_META], out),
+            "compaction_update" | "compaction_summary_chunk" => self.compaction_update(update, out),
             "plan" => {
                 let Some(turn_id) = self.turn() else { return };
                 self.close_message(out);
@@ -1081,6 +1085,84 @@ impl AcpDriver {
                 ItemBody::Compaction { summary: None },
             ),
         }));
+    }
+
+    /// `compaction_update {compactionId, status, summary?, error?}` and
+    /// `compaction_summary_chunk {compactionId, content}`, sent to a client
+    /// that declares `session.compaction` (`opencode-sessions` 22–30).
+    fn compaction_update(&mut self, update: &Value, out: &mut Vec<Effect>) {
+        let native = str_at(update, "compactionId").to_owned();
+        if native.is_empty() {
+            return;
+        }
+        self.close_message(out);
+        let status = match (str_at(update, "sessionUpdate"), str_at(update, "status")) {
+            ("compaction_summary_chunk", _) => {
+                let text = content_text(&update["content"]);
+                self.compactions
+                    .entry(native.clone())
+                    .or_default()
+                    .push_str(&text);
+                ItemStatus::Running
+            }
+            (_, "in_progress") => {
+                self.compactions.entry(native.clone()).or_default();
+                out.push(Effect::event(Event::Activity {
+                    activity: Some(Activity {
+                        kind: ActivityKind::Compacting,
+                        message: "Compacting the conversation".into(),
+                        attempt: None,
+                        max_attempts: None,
+                        next_retry_at_ms: None,
+                        since_ms: now_ms(),
+                    }),
+                }));
+                ItemStatus::Running
+            }
+            (_, end @ ("completed" | "failed" | "cancelled")) => {
+                out.push(Effect::event(Event::Activity { activity: None }));
+                let streamed = self.compactions.remove(&native).unwrap_or_default();
+                let summary = content_text(&update["summary"]);
+                let summary = if summary.is_empty() {
+                    streamed
+                } else {
+                    summary
+                };
+                let status = match end {
+                    "completed" => ItemStatus::Completed,
+                    "failed" => {
+                        let why = str_at(update, "error");
+                        out.push(self.warn(if why.is_empty() {
+                            "Compaction failed.".to_owned()
+                        } else {
+                            format!("Compaction failed: {why}")
+                        }));
+                        ItemStatus::Failed
+                    }
+                    _ => ItemStatus::Cancelled,
+                };
+                let summary = (end == "completed" && !summary.is_empty()).then_some(summary);
+                return out.push(self.compaction_item(&native, status, summary));
+            }
+            _ => return,
+        };
+        let summary = self
+            .compactions
+            .get(&native)
+            .filter(|summary| !summary.is_empty())
+            .cloned();
+        out.push(self.compaction_item(&native, status, summary));
+    }
+
+    fn compaction_item(&self, native: &str, status: ItemStatus, summary: Option<String>) -> Effect {
+        Effect::event(Event::Item {
+            item: Item::new(
+                scoped(&self.options.id_scope, &format!("compaction:{native}")),
+                self.turn(),
+                status,
+                ItemBody::Compaction { summary },
+            ),
+        })
     }
 
     fn commands_update(&mut self, update: &Value, out: &mut Vec<Effect>) {
@@ -2321,6 +2403,9 @@ impl Driver for AcpDriver {
                 // OpenCode: subagent activity as `CHILD_UPDATE` notifications
                 // with the child's status. Other agents ignore the key.
                 "_meta": {CHILD_UPDATES_OPT_IN: true},
+                // Compaction progress and its summary (`compaction_update`,
+                // `compaction_summary_chunk`) instead of a bare divider.
+                "session": {"compaction": {}},
             },
             "clientInfo": self.client_info,
         });
@@ -2841,10 +2926,6 @@ fn retry_activity(retry: &Value) -> Option<Activity> {
         _ if message.to_ascii_lowercase().contains("overloaded") => ActivityKind::Overloaded,
         _ => ActivityKind::Retrying,
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or_default();
     Some(Activity {
         kind,
         message: if message.is_empty() {
@@ -2858,8 +2939,16 @@ fn retry_activity(retry: &Value) -> Option<Activity> {
             .as_str()
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.timestamp_millis()),
-        since_ms: now,
+        since_ms: now_ms(),
     })
+}
+
+/// Wall-clock milliseconds, for when an activity began.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 /// A tool that hands work to a subagent: OpenCode's `subagent` (its task

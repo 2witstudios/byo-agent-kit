@@ -161,6 +161,7 @@ impl Replay {
                 // OpenCode's child-session updates.
                 capabilities["elicitation"] = json!({"form": {}});
                 capabilities["_meta"] = json!({"opencode/child-session-updates": true});
+                capabilities["session"] = json!({"compaction": {}});
             }
             assert_eq!(
                 written, expected,
