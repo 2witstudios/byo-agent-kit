@@ -3714,3 +3714,45 @@ fn given_a_recorded_review_should_end_its_turn_and_leave_nothing_running() {
         "{shown:?}"
     );
 }
+
+#[test]
+fn given_a_review_turn_should_not_offer_a_rewind_codex_cannot_do() {
+    // Codex keeps no start boundary for a review turn, so thread/revert
+    // refuses it ("does not have a persisted start boundary").
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Review {
+                target: ReviewTarget::Uncommitted,
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let start = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": start["id"], "result": {"turn": {"id": "review-turn"}}}));
+    let review = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .find(|item| matches!(&item.body, ItemBody::UserMessage { text, .. } if text.starts_with("Review")))
+        .unwrap();
+    assert!(
+        matches!(&review.body, ItemBody::UserMessage { rewind: None, .. }),
+        "{review:?}"
+    );
+    assert!(
+        replay
+            .driver
+            .action(
+                ActionToken(2),
+                &ConversationAction::Rewind {
+                    item_id: review.id,
+                    option_id: "conversation".into(),
+                },
+            )
+            .is_err()
+    );
+}

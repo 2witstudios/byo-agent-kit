@@ -725,6 +725,7 @@ impl CodexDriver {
                 Work::Compact(msg.clone())
             }
             Some("review") if msg.attachments.is_empty() && msg.mentions.is_empty() => {
+                self.ledger.reviews.insert(ids.turn_id.clone());
                 Work::Review {
                     target: review_target((!rest.is_empty()).then_some(rest)),
                     message: msg.clone(),
@@ -943,6 +944,7 @@ impl CodexDriver {
             message_id: scoped(&self.options.id_scope, &format!("user-{n}")),
             turn_id: scoped(&self.options.id_scope, &format!("turn-{n}")),
         };
+        self.ledger.reviews.insert(ids.turn_id.clone());
         self.waiting.push_back(Waiting {
             ids,
             work: Work::Review {
@@ -4929,6 +4931,9 @@ struct Ledger {
     /// Turns whose opener or Codex turn changed since the last offer, so
     /// `offerable` looks at those alone rather than every turn per frame.
     dirty: HashSet<String>,
+    /// Review turns: Codex keeps no start boundary for them, so
+    /// `thread/revert` cannot go back to before one.
+    reviews: HashSet<String>,
 }
 
 impl Ledger {
@@ -4963,7 +4968,10 @@ impl Ledger {
             let Some(opener) = self.openers.get_mut(&turn) else {
                 continue;
             };
-            if opener.status == ItemStatus::Cancelled || !self.native.contains_key(&turn) {
+            if opener.status == ItemStatus::Cancelled
+                || !self.native.contains_key(&turn)
+                || self.reviews.contains(&turn)
+            {
                 continue;
             }
             if let ItemBody::UserMessage { rewind, .. } = &mut opener.body
@@ -5019,6 +5027,9 @@ impl Ledger {
             .openers
             .iter()
             .find(|(_, opener)| opener.id == item_id)?;
+        if self.reviews.contains(turn) {
+            return None;
+        }
         let native = self.native.get(turn)?.clone();
         let from = self.items.iter().position(|id| id == item_id)?;
         Some((from, native))
