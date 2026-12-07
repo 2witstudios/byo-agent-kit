@@ -1258,6 +1258,15 @@ impl ClaudeDriver {
         )
     }
 
+    /// Claude started a handed message: a fork "before" it keeps whatever
+    /// Claude recorded since it was handed over.
+    pub(super) fn sent_started(&mut self, id: &str) {
+        let latest = self.parity.last_assistant_uuid.clone();
+        if let Some(sent) = self.parity.sent.get_mut(id) {
+            sent.before = latest;
+        }
+    }
+
     /// A follow-up that joined a running turn belongs to that turn.
     pub(super) fn sent_joined(&mut self, id: &str, turn_id: &str) {
         if let Some(sent) = self.parity.sent.get_mut(id) {
