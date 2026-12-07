@@ -3432,10 +3432,14 @@ fn linked_folder() -> (tempfile::TempDir, String, String) {
     #[cfg(windows)]
     std::os::windows::fs::symlink_dir(&real, &link).unwrap();
     let canonical = std::fs::canonicalize(&real).unwrap();
+    // Windows canonical paths carry the verbatim `\\?\` prefix, which the
+    // driver strips before naming the folder to OpenCode.
+    let canonical = canonical.to_string_lossy();
+    let canonical = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical);
     (
         dir,
         link.to_string_lossy().into_owned(),
-        canonical.to_string_lossy().into_owned(),
+        canonical.to_owned(),
     )
 }
 
