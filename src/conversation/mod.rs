@@ -686,7 +686,10 @@ pub struct Capabilities {
     #[serde(default, skip_serializing_if = "is_false")]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub list_sessions: bool,
-    /// `fork`.
+    /// `fork`. Some agents copy only a whole session: such a driver refuses
+    /// a fork with `at_item_id` (`DriverError::Unsupported`), and a host
+    /// should still offer a whole-session fork when that is refused. The
+    /// ACP driver copies whole sessions only.
     #[serde(default, skip_serializing_if = "is_false")]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub fork: bool,
