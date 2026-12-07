@@ -37,6 +37,7 @@
   - Opening a session retries while OpenCode's background service is still starting.
   - Sessions open in the canonical working directory, which OpenCode needs for its snapshots.
   - OpenCode's `_meta` is read only when the agent says it is OpenCode.
+- Rewind a Codex conversation to before a sent message with the `rewind` action (option `conversation`), which runs `thread/revert`. The message and everything after it leave the transcript through `Event::ItemsRemoved`. Files are not restored, and Codex has no redo.
 
 ### Changed
 

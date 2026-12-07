@@ -29,7 +29,7 @@
 //!   images (`model/list` `inputModalities`); mentions are `mention {name,
 //!   path}` items.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -49,6 +49,7 @@ use super::{
     Sender, SessionCommand, SessionInfoUpdate, Thread, TokenCounts, ToolCategory, TurnStatus,
     Usage, UserMessage, WebResult,
 };
+use super::{ActionReply, ActionResult, ActionToken, ConversationAction, RewindOption};
 
 /// What the driver asks Codex about the session once its thread is open,
 /// in the order it asks.
@@ -92,6 +93,11 @@ enum Call {
     },
     Compact,
     Read(Read),
+    /// `thread/revert` for a rewind: the items it removes once Codex agrees.
+    Revert {
+        token: ActionToken,
+        from: usize,
+    },
     Other,
 }
 
@@ -256,6 +262,8 @@ pub struct CodexDriver {
     /// The account's usage limit, merged from Codex's sparse updates.
     limits: Limits,
     limits_reported: bool,
+    /// What a rewind can go back to and what it removes.
+    ledger: Ledger,
     next_id: u64,
     next_read: u64,
     calls: HashMap<String, Call>,
@@ -328,6 +336,7 @@ impl CodexDriver {
             limit_reset_at_ms: None,
             limits: Limits::default(),
             limits_reported: false,
+            ledger: Ledger::default(),
             next_id: 0,
             next_read: 0,
             calls: HashMap::new(),
@@ -617,6 +626,17 @@ impl CodexDriver {
         msg: &UserMessage,
         paths: Vec<String>,
     ) -> Result<Vec<Effect>, DriverError> {
+        let mut out = self.send_untracked(ids, msg, paths)?;
+        self.track(&mut out);
+        Ok(out)
+    }
+
+    fn send_untracked(
+        &mut self,
+        ids: SendIds,
+        msg: &UserMessage,
+        paths: Vec<String>,
+    ) -> Result<Vec<Effect>, DriverError> {
         if msg.text.trim().is_empty() && msg.attachments.is_empty() && msg.mentions.is_empty() {
             return Err(DriverError::EmptyMessage);
         }
@@ -695,6 +715,61 @@ impl CodexDriver {
 
     fn turn(&self) -> Option<String> {
         self.turns.current().map(str::to_owned)
+    }
+
+    /// Note the items these effects show, and offer a rewind on each turn's
+    /// opening message once Codex has named that turn.
+    fn track(&mut self, out: &mut Vec<Effect>) {
+        if let (Some(turn), Some(native)) = (self.turn(), self.native_turn.clone()) {
+            self.ledger.native.entry(turn).or_insert(native);
+        }
+        for effect in out.iter() {
+            if let Effect::Event(event) = effect
+                && let Event::Item { item } = event.as_ref()
+            {
+                self.ledger.note(item);
+            }
+        }
+        for item in self.ledger.offerable() {
+            out.push(Effect::event(Event::Item { item }));
+        }
+    }
+
+    /// Rewind Codex's thread to before the turn `item_id` opened
+    /// (`thread/revert`). Codex keeps the files as they are.
+    fn rewind(
+        &mut self,
+        token: ActionToken,
+        item_id: &str,
+        option_id: &str,
+    ) -> Result<Vec<Effect>, DriverError> {
+        if option_id != REWIND_CONVERSATION {
+            return Err(DriverError::InvalidDecision(format!(
+                "Codex has no rewind option {option_id:?}"
+            )));
+        }
+        let (from, native) = self.ledger.rewind_point(item_id).ok_or_else(|| {
+            DriverError::InvalidDecision("Codex cannot rewind to this message.".into())
+        })?;
+        if self.busy()
+            || self
+                .calls
+                .values()
+                .any(|c| matches!(c, Call::Revert { .. }))
+        {
+            return Err(DriverError::InvalidDecision(
+                "Wait for Codex to finish before rewinding.".into(),
+            ));
+        }
+        let thread_id = self
+            .thread_id
+            .clone()
+            .ok_or_else(|| DriverError::InvalidDecision("Codex has no thread yet.".into()))?;
+        Ok(vec![self.call(
+            Call::Revert { token, from },
+            "thread/revert",
+            json!({"threadId": thread_id, "beforeTurnId": native}),
+        )])
     }
 
     fn takes_images(&self) -> bool {
@@ -1258,6 +1333,19 @@ impl CodexDriver {
                 }
                 self.pump(out);
             }
+            Call::Revert { token, from } => {
+                let result = match error {
+                    Some(error) => Err(format!("Codex did not rewind: {error}")),
+                    None => {
+                        let item_ids = self.ledger.cut(from);
+                        if !item_ids.is_empty() {
+                            out.push(Effect::event(Event::ItemsRemoved { item_ids }));
+                        }
+                        Ok(ActionReply::Result(ActionResult::Ok))
+                    }
+                };
+                out.push(Effect::ActionResult { token, result });
+            }
             Call::StartTurn(settings) => match error {
                 Some(error) => {
                     out.push(self.selection());
@@ -1389,6 +1477,7 @@ impl CodexDriver {
             ),
             current_mode: self.selected_mode().map(|m| m.id().to_owned()),
             commands: Some(self.commands()),
+            rewind_options: Some(rewind_options()),
             ..Default::default()
         })
     }
@@ -2554,6 +2643,8 @@ impl Driver for CodexDriver {
             native_follow_up: true,
             compact: true,
             cost: false,
+            // thread/revert; Codex has no way back from it (no redo).
+            rewind: true,
             ..Default::default()
         }
     }
@@ -2613,6 +2704,7 @@ impl Driver for CodexDriver {
             (None, Some(_)) => self.response(frame, &mut out),
             (None, None) => {}
         }
+        self.track(&mut out);
         out
     }
 
@@ -2714,13 +2806,32 @@ impl Driver for CodexDriver {
         CodexDriver::set_effort(self, effort)
     }
     fn send_now(&mut self, id: &str) -> Result<Vec<Effect>, DriverError> {
-        CodexDriver::send_now(self, id)
+        let mut out = CodexDriver::send_now(self, id)?;
+        self.track(&mut out);
+        Ok(out)
     }
     fn cancel_queued(&mut self, id: &str) -> Result<Vec<Effect>, DriverError> {
-        CodexDriver::cancel_queued(self, id)
+        let mut out = CodexDriver::cancel_queued(self, id)?;
+        self.track(&mut out);
+        Ok(out)
     }
     fn compact(&mut self) -> Result<Vec<Effect>, DriverError> {
-        Ok(CodexDriver::compact(self))
+        let mut out = CodexDriver::compact(self);
+        self.track(&mut out);
+        Ok(out)
+    }
+
+    fn action(
+        &mut self,
+        token: ActionToken,
+        action: &ConversationAction,
+    ) -> Result<Vec<Effect>, DriverError> {
+        match action {
+            ConversationAction::Rewind { item_id, option_id } => {
+                self.rewind(token, item_id, option_id)
+            }
+            _ => Err(DriverError::Unsupported("this action")),
+        }
     }
 
     fn interrupt(&mut self) -> Vec<Effect> {
@@ -3540,6 +3651,94 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
         item.ended_at_ms = native["completedAtMs"].as_i64();
     }
     Some(item)
+}
+
+/// The one rewind Codex offers (`thread/revert`).
+const REWIND_CONVERSATION: &str = "conversation";
+
+fn rewind_options() -> Vec<RewindOption> {
+    vec![RewindOption {
+        id: REWIND_CONVERSATION.into(),
+        label: "Rewind conversation".into(),
+        description: "Removes this message and everything after it from Codex's history. \
+                      Files are not restored."
+            .into(),
+        restores_files: false,
+        rewinds_conversation: true,
+    }]
+}
+
+/// The items shown, in the order first shown, and the turns a rewind can go
+/// back to.
+#[derive(Debug, Default)]
+struct Ledger {
+    items: Vec<String>,
+    seen: HashSet<String>,
+    /// Codex's turn ID for each of the driver's turns.
+    native: HashMap<String, String>,
+    /// The person's message that opened each turn, as last shown.
+    openers: HashMap<String, Item>,
+}
+
+impl Ledger {
+    fn note(&mut self, item: &Item) {
+        if self.seen.insert(item.id.clone()) {
+            self.items.push(item.id.clone());
+        }
+        if let (ItemBody::UserMessage { .. }, Some(turn)) = (&item.body, &item.turn_id) {
+            // A message steered into a running turn is not where it starts.
+            match self.openers.get_mut(turn) {
+                Some(opener) if opener.id == item.id => opener.clone_from(item),
+                Some(_) => {}
+                None => {
+                    self.openers.insert(turn.clone(), item.clone());
+                }
+            }
+        }
+    }
+
+    /// Opening messages whose turn Codex has named and that do not offer a
+    /// rewind yet, marked as offering it.
+    fn offerable(&mut self) -> Vec<Item> {
+        let mut out = Vec::new();
+        for (turn, opener) in &mut self.openers {
+            if opener.status == ItemStatus::Cancelled || !self.native.contains_key(turn) {
+                continue;
+            }
+            if let ItemBody::UserMessage { rewind, .. } = &mut opener.body
+                && rewind.is_none()
+            {
+                *rewind = Some(vec![REWIND_CONVERSATION.to_owned()]);
+                out.push(opener.clone());
+            }
+        }
+        out.sort_by_key(|item| self.items.iter().position(|id| *id == item.id));
+        out
+    }
+
+    /// Where `item_id` sits among the items shown, and the Codex turn it opened.
+    fn rewind_point(&self, item_id: &str) -> Option<(usize, String)> {
+        let (turn, _) = self
+            .openers
+            .iter()
+            .find(|(_, opener)| opener.id == item_id)?;
+        let native = self.native.get(turn)?.clone();
+        let from = self.items.iter().position(|id| id == item_id)?;
+        Some((from, native))
+    }
+
+    /// Forget everything from `from` on, returning those item IDs.
+    fn cut(&mut self, from: usize) -> Vec<String> {
+        let removed: Vec<String> = self.items.drain(from.min(self.items.len())..).collect();
+        for id in &removed {
+            self.seen.remove(id);
+        }
+        self.openers
+            .retain(|_, opener| !removed.contains(&opener.id));
+        let openers = &self.openers;
+        self.native.retain(|turn, _| openers.contains_key(turn));
+        removed
+    }
 }
 
 #[cfg(test)]
