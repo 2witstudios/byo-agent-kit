@@ -366,10 +366,20 @@ impl CodexDriver {
             .and_then(|settings| settings.model.as_deref())
             .or(self.current_model.as_deref());
         self.held.model = (next_model != Some(model)).then(|| model.to_owned());
+        // A staged effort the new model does not take is dropped (EFF-D):
+        // the turn then carries what the thread and the new model agree on.
+        if let (Some(effort), Some(info)) = (
+            &self.held.effort,
+            self.models.iter().find(|info| info.id == model),
+        ) && !info.efforts.contains(effort)
+        {
+            self.held.effort = None;
+        }
         let mut out = vec![self.session(SessionInfoUpdate {
             current_model: Some(model.to_owned()),
             // The effort list follows the selected model at once.
             efforts: Some(self.effort_options()),
+            current_effort: self.next_effort(Some(model), self.held.effort.as_ref()),
             ..Default::default()
         })];
         self.capabilities_event(&before, &mut out);

@@ -1843,3 +1843,39 @@ fn given_codex_should_offer_the_list_sessions_action_its_thread_list_serves() {
     let driver = CodexDriver::new(OpenOptions::default());
     assert!(driver.capabilities().list_sessions);
 }
+
+#[test]
+fn given_a_model_change_should_drop_a_staged_effort_the_new_model_does_not_take() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let Effect::Write(request) = replay.driver.read(Read::Models, "model/list", json!({})) else {
+        panic!("model list request")
+    };
+    let efforts = |list: &[&str]| -> Vec<Value> {
+        list.iter().map(|e| json!({"reasoningEffort": e})).collect()
+    };
+    replay.feed(json!({"id": request["id"], "result": {"data": [
+        {"id": "gpt-6.2-sol", "supportedReasoningEfforts": efforts(&["low", "medium", "high", "xhigh", "max", "ultra"]), "defaultReasoningEffort": "low"},
+        {"id": "gpt-6-luna", "supportedReasoningEfforts": efforts(&["low", "medium", "high", "xhigh", "max"]), "defaultReasoningEffort": "medium"},
+    ]}}));
+    let effects = replay.driver.set_model("gpt-6.2-sol").unwrap();
+    replay.apply(effects);
+    let effects = replay.driver.set_effort("ultra").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("ultra")
+    );
+
+    let effects = replay.driver.set_model("gpt-6-luna").unwrap();
+    replay.apply(effects);
+    let session = replay.snapshot().session;
+    assert!(session.efforts.iter().all(|e| e.id != "ultra"));
+    assert_ne!(session.current_effort.as_deref(), Some("ultra"));
+    replay.text("think");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["params"]["model"], "gpt-6-luna");
+    let sent = turn["params"]["effort"].as_str().unwrap();
+    assert_eq!(session.current_effort.as_deref(), Some(sent));
+    assert_ne!(sent, "ultra");
+}
