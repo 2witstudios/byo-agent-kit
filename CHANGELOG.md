@@ -59,7 +59,7 @@
 
 - Claude Code: every message carries its ID as `uuid`, so Claude Code keeps it as the record's ID for rewind.
 - Claude Code: modes carry the titles Claude Code's own mode table gives them: Manual, Accept edits, Plan, Bypass Permissions, Auto and Don't Ask. Bypass permissions and Claude's classifier-run auto mode were both labelled "Auto". The picker now offers the modes Shift+Tab steps through, auto included when the model supports it.
-- Claude Code: an approval card says why Claude asks, using the reason Claude gives. A safety check that asks even in bypass permissions (such as an `rm` whose target Claude cannot resolve) says so.
+- Claude Code: an approval card's title says why Claude asks, using the reason Claude gives. A safety check that asks even in bypass permissions (such as an `rm` whose target Claude cannot resolve) says so, both in the title and in a warning notice placed just before the card.
 
 ### Fixed
 

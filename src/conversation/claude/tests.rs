@@ -1948,16 +1948,24 @@ fn given_a_safety_check_in_bypass_permissions_should_say_on_the_card_why_claude_
         // when: Claude's safety check asks anyway
         let events = effect_events(driver.handle(&safety_check_ask(kind, reason)));
 
-        // then: the card names the check and its reason
+        // then: the card names the check and its reason, and so does the
+        // transcript, just before it, for clients that title a command
+        // card themselves
+        let why = format!("Claude's safety check asks even in Bypass Permissions: {reason}");
         let request = requests(&events)[0];
         assert_eq!(request.kind, RequestKind::Command);
-        assert_eq!(
-            request.title,
-            format!(
-                "Run a command — Claude's safety check asks even in Bypass Permissions: {reason}"
-            )
-        );
+        assert_eq!(request.title, format!("Run a command — {why}"));
         assert_eq!(request.detail, "rm -rf $(cat stale.txt)");
+        assert_eq!(notices(&events), [(NoticeLevel::Warning, why)]);
+        let notice = events
+            .iter()
+            .position(|e| matches!(e, Event::Item { .. }))
+            .unwrap();
+        let card = events
+            .iter()
+            .position(|e| matches!(e, Event::Request { .. }))
+            .unwrap();
+        assert!(notice < card);
     }
 }
 
@@ -1977,15 +1985,23 @@ fn given_a_reason_outside_bypass_permissions_should_show_it_without_escape_codes
     request.remove("classifier_approvable");
     let ruled = effect_events(driver.handle(&rule));
 
-    // then
+    // then: only the safety check is a warning in the transcript
     assert_eq!(
         requests(&checked)[0].title,
         "Run a command — Claude's safety check: Dangerous rm operation"
     );
     assert_eq!(
+        notices(&checked),
+        [(
+            NoticeLevel::Warning,
+            "Claude's safety check: Dangerous rm operation".to_owned()
+        )]
+    );
+    assert_eq!(
         requests(&ruled)[0].title,
         "Run a command — Permission rule 'Bash(rm:*)' requires approval"
     );
+    assert!(notices(&ruled).is_empty());
 }
 
 #[test]

@@ -1640,7 +1640,25 @@ impl ClaudeDriver {
             }
         };
         let title = match self.ask_reason(body) {
-            Some(reason) => format!("{title} — {reason}"),
+            Some((reason, safety_check)) => {
+                if safety_check {
+                    // The clients title a command card themselves: say it
+                    // in the transcript too, where every client shows it.
+                    let id = self.id(&format!("{request_id}-why"));
+                    out.push(Effect::event(Event::Item {
+                        item: Item::new(
+                            id,
+                            self.turn(),
+                            ItemStatus::Completed,
+                            ItemBody::Notice {
+                                level: NoticeLevel::Warning,
+                                text: reason.clone(),
+                            },
+                        ),
+                    }));
+                }
+                format!("{title} — {reason}")
+            }
             None => title,
         };
         let tool_use_id = str_at(body, "tool_use_id");
@@ -1678,7 +1696,7 @@ impl ClaudeDriver {
     /// line of the host's dialog". A safety check asks even in bypass
     /// permissions (`classifier_approvable` is set whenever one is
     /// involved, nested in a compound command too), so the card says so.
-    fn ask_reason(&self, body: &Value) -> Option<String> {
+    fn ask_reason(&self, body: &Value) -> Option<(String, bool)> {
         let reason = without_escapes(str_at(body, "decision_reason"));
         let reason = reason.trim();
         if reason.is_empty() {
@@ -1686,7 +1704,7 @@ impl ClaudeDriver {
         }
         let safety_check = body.get("classifier_approvable").is_some()
             || str_at(body, "decision_reason_type") == "safetyCheck";
-        Some(if !safety_check {
+        let text = if !safety_check {
             reason.to_owned()
         } else if self.mode.as_deref() == Some("bypassPermissions") {
             format!(
@@ -1695,7 +1713,8 @@ impl ClaudeDriver {
             )
         } else {
             format!("Claude's safety check: {reason}")
-        })
+        };
+        Some((text, safety_check))
     }
 
     fn result(&mut self, frame: &Value, out: &mut Vec<Effect>) {
