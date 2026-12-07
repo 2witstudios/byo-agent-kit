@@ -103,7 +103,7 @@
 - OpenCode: sessions made through a symlinked folder reopen, subagent sessions stay out of the chat's anchors and turns, and a compaction with an unknown status shows as running.
 - OpenCode: a subagent's usage, title, commands and settings never reach the chat's own session. A form's `_custom` text field pairs only with a choice field. A title lookup due while another is out is sent when that one answers. An effort asked for while opening waits for the model asked for with it. A failed second session listing keeps the sessions already found and says why in a notice.
 - OpenCode: a newer effort choice replaces one held for the startup model.
-- OpenCode: an effort chosen while a model change is out is held in place of an older one and applied once the change is confirmed.
+- OpenCode: an effort chosen while a model change is out is held in place of an older one. Once the change is confirmed it is applied if the new model offers effort levels; otherwise it is dropped and a notice says the effort was not changed.
 - Codex: a rewind is refused while paged history is still loading, so it cannot remove older messages that arrive afterwards.
 - Codex: an approval's `reason` is no longer shown as the card's detail; it is `RuntimeRequest::reason`.
 - Claude Code: a rewind also removes later turns that aged out of the kept history, by each turn's place among the turns started. A fork before a handed message leaves that message's own reply out.
