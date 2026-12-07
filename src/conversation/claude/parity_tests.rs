@@ -2245,6 +2245,51 @@ fn given_claude_confirms_a_rewind_should_fork_from_the_record_it_names() {
 }
 
 #[test]
+fn given_a_rewind_removed_a_reply_should_refuse_to_fork_at_it_and_keep_earlier_replies() {
+    // given: two turns of `claude-rewind`, with a reply in each
+    let (mut replay, reply) = rewind_ready();
+    let replies = |replay: &Replay| -> Vec<String> {
+        replay
+            .snapshot()
+            .items
+            .iter()
+            .filter(|i| matches!(i.body, ItemBody::AssistantMessage { .. }))
+            .map(|i| i.id.clone())
+            .collect()
+    };
+    let before = replies(&replay);
+
+    // when: the conversation is rewound to the second message (169)
+    replay.act(
+        "rewind",
+        ConversationAction::Rewind {
+            item_id: FIRST_MESSAGE.into(),
+            option_id: REWIND_CONVERSATION.into(),
+        },
+    );
+    let id = replay.written("rewind_conversation")[0]["request_id"].clone();
+    let effects = replay.driver.handle(&reply(169, &id));
+    replay.absorb(effects);
+    assert_eq!(replay.outcomes("rewind"), [ok()]);
+    let kept = replies(&replay);
+    let removed: Vec<&String> = before.iter().filter(|id| !kept.contains(id)).collect();
+    assert!(
+        !removed.is_empty() && !kept.is_empty(),
+        "{before:?} -> {kept:?}"
+    );
+
+    // then: a reply Claude no longer has cannot be forked at, nor its
+    // message by the message-ID fallback
+    for gone in &removed {
+        assert!(fork(&mut replay, Some(gone)).is_err(), "{gone}");
+        let message = gone.rsplit_once(':').map_or(gone.as_str(), |(m, _)| m);
+        assert!(fork(&mut replay, Some(message)).is_err(), "{message}");
+    }
+    // and: a reply before the cutoff still can
+    assert!(fork(&mut replay, Some(&kept[0])).is_ok(), "{}", kept[0]);
+}
+
+#[test]
 fn given_a_message_sent_while_a_rewind_runs_should_keep_it() {
     // given: a conversation rewind asked for, then a new message at once.
     let (mut replay, reply) = rewind_ready();

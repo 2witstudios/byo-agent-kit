@@ -31,6 +31,8 @@ impl ClaudeDriver {
         response: &Value,
         out: &mut Vec<Effect>,
     ) {
+        // The reply says it all, a failure the bridge already reported too.
+        self.bridge_failed = None;
         let (level, text) = if str_at(response, "subtype") == "success" {
             let url = str_at(&response["response"], "session_url");
             (
@@ -60,19 +62,20 @@ impl ClaudeDriver {
 
     /// `system/bridge_state`: a bridge that fails is a warning; the states
     /// of one that works are not news. A failure while our request waits is
-    /// left to Claude's reply, which follows it and says the same.
+    /// held for Claude's reply, which follows it and says the same, and is
+    /// reported if Claude exits before replying.
     pub(super) fn bridge_state(&mut self, frame: &Value, out: &mut Vec<Effect>) {
-        let asking = self
-            .controls
-            .values()
-            .any(|request| request["subtype"] == "remote_control");
-        if str_at(frame, "state") != "failed" || asking {
+        if str_at(frame, "state") != "failed" {
             return;
         }
         let why = remote_control_why(
             str_at(frame, "detail"),
             str_at(frame, "failure_kind") == "auth",
         );
+        if self.remote_control_asking() {
+            self.bridge_failed = Some(why);
+            return;
+        }
         let text = match why {
             Some(why) => format!("Remote Control stopped: {why}"),
             None => "Remote Control stopped.".to_owned(),
@@ -84,6 +87,29 @@ impl ClaudeDriver {
             self.id(uuid)
         };
         out.push(remote_notice(id, NoticeLevel::Warning, text));
+    }
+}
+
+impl ClaudeDriver {
+    fn remote_control_asking(&self) -> bool {
+        self.controls
+            .values()
+            .any(|request| request["subtype"] == "remote_control")
+    }
+
+    /// Claude exits with our request unanswered: the bridge failure it
+    /// reported meanwhile, if any, is all the person will hear of it.
+    pub(super) fn remote_control_unanswered(&mut self) -> Option<Effect> {
+        let why = self.bridge_failed.take()?;
+        if !self.remote_control_asking() {
+            return None;
+        }
+        let text = match why {
+            Some(why) => format!("Remote Control didn't start: {why}"),
+            None => "Remote Control didn't start.".to_owned(),
+        };
+        let id = self.id(&format!("bridge-{}", self.control_seq));
+        Some(remote_notice(id, NoticeLevel::Warning, text))
     }
 }
 

@@ -1102,9 +1102,11 @@ fn given_the_live_captures_should_fold_through_todays_drivers_to_a_reply() {
         fold(&mut conversation, started);
 
         // when
+        let mut sent = false;
         for line in text.lines() {
             let value: Value = serde_json::from_str(line).unwrap();
             if value["call"] == "send" {
+                sent = true;
                 let n = conversation.snapshot().items.len();
                 let ids = SendIds {
                     message_id: format!("user-{n}"),
@@ -1121,10 +1123,7 @@ fn given_the_live_captures_should_fold_through_todays_drivers_to_a_reply() {
         }
 
         // then
-        if !text
-            .lines()
-            .any(|line| line.starts_with(r#"{"call":"send""#))
-        {
+        if !sent {
             continue; // a capture of controls only, with no turn
         }
         // An API failure Claude reports in place of a reply is an error

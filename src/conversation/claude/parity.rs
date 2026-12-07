@@ -942,6 +942,7 @@ impl ClaudeDriver {
         self.parity.order.retain(|id| !removed.contains(id));
         self.parity.shown.retain(|(id, _, _)| !removed.contains(id));
         self.parity.shown_ids.retain(|id| !removed.contains(id));
+        self.forget_records(&item_ids);
         out.push(Effect::event(Event::ItemsRemoved { item_ids }));
         let files = if option == REWIND_BOTH {
             " and restored the files Claude edited"
@@ -957,6 +958,25 @@ impl ClaudeDriver {
                  longer sees that message or anything after it."
             ),
         ));
+    }
+
+    /// Forget where removed items' records are, so a fork cannot cut at a
+    /// record Claude discarded: each item's own record, and its message's
+    /// latest one (at or after any block of it that went). Earlier blocks of
+    /// a message keep their own records.
+    fn forget_records(&mut self, item_ids: &[String]) {
+        let scope = format!("{}:", self.options.id_scope);
+        let mut gone: HashSet<String> = HashSet::new();
+        for id in item_ids {
+            let native = id.strip_prefix(&scope).unwrap_or(id);
+            gone.insert(native.to_owned());
+            if let Some((message, _)) = native.rsplit_once(':') {
+                gone.insert(message.to_owned());
+            }
+        }
+        let parity = &mut self.parity;
+        parity.native_uuid.retain(|key, _| !gone.contains(key));
+        parity.native_order.retain(|key| !gone.contains(key));
     }
 
     /// Note the items and turns these effects show, in order.
@@ -1285,10 +1305,14 @@ impl ClaudeDriver {
         }
     }
 
-    /// A follow-up that joined a running turn belongs to that turn.
+    /// A follow-up that joined a running turn belongs to that turn, its
+    /// place in the turn order included: once the turn ages out of the turn
+    /// list, the place is what a rewind to the follow-up removes after.
     pub(super) fn sent_joined(&mut self, id: &str, turn_id: &str) {
+        let place = self.parity.turn_place(turn_id);
         if let Some(sent) = self.parity.sent.get_mut(id) {
             sent.item.turn_id = Some(turn_id.to_owned());
+            sent.turn = place;
         }
     }
 

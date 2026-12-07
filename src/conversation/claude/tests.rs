@@ -1412,6 +1412,112 @@ fn given_claude_records_more_before_starting_a_handed_message_should_fork_before
 }
 
 #[test]
+fn given_a_status_frame_starts_a_follow_up_after_more_records_should_fork_before_it_there() {
+    // given: a follow-up handed after A; the running turn records B
+    let b = "0c6ad1a3-3f43-4d3e-9a4e-6f4f0f1d2b7e";
+    let mut record = frame(STEER, 25);
+    record["uuid"] = json!(b);
+    record["message"]["id"] = json!("msg_previous_prompt_next");
+    let mut driver = handed_after_a(true);
+    driver.handle(&record);
+
+    // when: Claude's `requesting` status names it first (`claude-steer:38`),
+    // then its lifecycle says started
+    let mut requesting = frame(STEER, 38);
+    requesting["user_message_uuids"] = json!(["user-2"]);
+    driver.handle(&requesting);
+    driver.handle(&follow_up_lifecycle("user-2", "started"));
+
+    // then: a fork before it keeps B
+    let origin = fork_point(&mut driver);
+    assert!(
+        matches!(&origin, Some(SessionOrigin::Fork { native_at: Some(at), .. }) if at == b),
+        "{origin:?}, not {RECORD_A}"
+    );
+}
+
+#[test]
+fn given_a_follow_up_that_joined_a_turn_that_aged_out_should_rewind_the_later_turns_too() {
+    // given: `user-2` handed as a follow-up and joined to the running turn
+    let mut driver = handed_after_a(true);
+    driver.handle(&follow_up_lifecycle("user-2", "started"));
+    // and: the turn ends (`claude-steer:110`)
+    driver.handle(&frame(STEER, 110));
+    // and: more turns since than the transcript keeps, so that turn left
+    // the turn list while `user-2` is still shown
+    let quiet: Vec<Effect> = (0..crate::conversation::MAX_TRANSCRIPT_ITEMS)
+        .map(|n| {
+            Effect::event(Event::TurnStarted {
+                turn_id: format!("quiet-{n}"),
+                started_at_ms: None,
+            })
+        })
+        .collect();
+    driver.note_shown(&quiet);
+    // and: a later prompt, still shown
+    let later = Item::new(
+        "later",
+        Some("t-later".into()),
+        ItemStatus::Completed,
+        ItemBody::UserMessage {
+            text: "later".into(),
+            attachments: None,
+            mentions: None,
+            rewind: None,
+            review: None,
+        },
+    );
+    driver.note_sent(&later);
+    driver.note_shown(&[
+        Effect::event(Event::TurnStarted {
+            turn_id: "t-later".into(),
+            started_at_ms: None,
+        }),
+        Effect::event(Event::Item { item: later }),
+    ]);
+
+    // when: Claude rewinds to `user-2`
+    let asked = driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Rewind {
+                item_id: "user-2".into(),
+                option_id: super::parity::REWIND_CONVERSATION.into(),
+            },
+        )
+        .unwrap();
+    let request_id = writes(&asked)[0]["request_id"].clone();
+    let removed: Vec<String> = driver
+        .handle(&json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": request_id,
+            "response": {"rewound": true, "targetMessageUuid": "user-2"}}}))
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Event(event) => match *event {
+                Event::ItemsRemoved { item_ids } => Some(item_ids),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect();
+
+    // then: the later prompt goes with it, and is no longer a rewind target
+    assert!(removed.iter().any(|id| id == "later"), "{removed:?}");
+    assert!(
+        driver
+            .action(
+                ActionToken(2),
+                &ConversationAction::Rewind {
+                    item_id: "later".into(),
+                    option_id: super::parity::REWIND_CONVERSATION.into(),
+                },
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn given_the_captured_order_should_leave_the_handed_messages_own_reply_out_of_a_fork_before_it() {
     // given: Claude starts the message (`claude-steer:36`), then records
     // its reply (46, `user_message_uuid` = the message's)
@@ -2281,4 +2387,131 @@ fn given_remote_control_refused_for_the_sign_in_should_warn_once_and_say_how_to_
             "Remote Control stopped: sign in to Claude Code again (/login).".to_owned()
         )]
     );
+}
+
+#[test]
+fn given_a_bridge_failure_while_remote_control_waits_should_report_it_if_claude_exits() {
+    // given: the bridge fails while the launch request waits
+    let (mut driver, _) = remote_control_driver(None);
+    let failed = effect_events(driver.handle(&json!({
+        "type": "system", "subtype": "bridge_state", "state": "failed", "detail": "/login",
+        "failure_kind": "auth", "uuid": "b744f8bf-b134-414e-9555-826f44964b13", "session_id": "s-1"
+    })));
+    assert!(notices(&failed).is_empty(), "the reply would say it");
+
+    // when: Claude exits before replying
+    let closed = effect_events(driver.closed(Some(1)));
+
+    // then: the failure is reported, once
+    let remote: Vec<_> = notices(&closed)
+        .into_iter()
+        .filter(|(_, text)| text.starts_with("Remote Control"))
+        .collect();
+    assert_eq!(
+        remote,
+        [(
+            NoticeLevel::Warning,
+            "Remote Control didn't start: sign in to Claude Code again (/login).".to_owned()
+        )]
+    );
+}
+
+/// A driver opened with `allow_safety_checks`, launched as Claude reports in
+/// `mode` (`system/init.permissionMode`).
+fn safety_checked(allow_safety_checks: bool, mode: &str) -> ClaudeDriver {
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        permission: PermissionMode::Auto,
+        allow_safety_checks,
+        ..options()
+    });
+    driver.start();
+    let mut init = frame(CONTROLS, 13);
+    init["permissionMode"] = json!(mode);
+    driver.handle(&init);
+    driver
+}
+
+const CHECKED: &str =
+    "Dangerous rm operation on statically-unresolvable target: command substitution output";
+
+#[test]
+fn given_allow_safety_checks_in_bypass_should_allow_a_safety_check_at_once_and_say_so() {
+    // given: a chat launched to allow Claude's safety checks, in bypass
+    let mut driver = safety_checked(true, "bypassPermissions");
+
+    // when: Claude's safety check asks (the live capture's frame)
+    let ask = safety_check_ask("safetyCheck", CHECKED);
+    let effects = driver.handle(&ask);
+
+    // then: it is allowed at once, unchanged, with no card to answer
+    let answered = writes(&effects);
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(
+        *answered[0],
+        json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "7ba5d769-10f2-46e4-bd21-d83d8ec0eb93",
+                "response": {"behavior": "allow", "updatedInput": ask["request"]["input"]},
+            },
+        })
+    );
+    let events = effect_events(effects);
+    assert!(requests(&events).is_empty(), "{events:?}");
+    assert!(driver.pending.is_empty());
+
+    // and: the transcript says what was allowed and why
+    assert_eq!(
+        notices(&events),
+        [(
+            NoticeLevel::Warning,
+            format!("Allowed in Bypass Permissions: {CHECKED}\nrm -rf $(cat stale.txt)")
+        )]
+    );
+}
+
+#[test]
+fn given_allow_safety_checks_should_still_ask_for_anything_but_a_safety_check_in_bypass() {
+    // another reason type in bypass (a safety check nested in a compound
+    // command is reported as subcommandResults)
+    let mut driver = safety_checked(true, "bypassPermissions");
+    let nested = effect_events(driver.handle(&safety_check_ask("subcommandResults", CHECKED)));
+    assert_eq!(requests(&nested).len(), 1, "subcommandResults asks");
+
+    // a safety check in any mode but bypass
+    for mode in ["plan", "acceptEdits", "default", "auto"] {
+        let mut driver = safety_checked(true, mode);
+        let asked = effect_events(driver.handle(&safety_check_ask("safetyCheck", CHECKED)));
+        assert_eq!(requests(&asked).len(), 1, "{mode} asks");
+    }
+
+    // the option off
+    let mut driver = safety_checked(false, "bypassPermissions");
+    let asked = effect_events(driver.handle(&safety_check_ask("safetyCheck", CHECKED)));
+    assert_eq!(requests(&asked).len(), 1, "off asks");
+}
+
+#[test]
+fn given_allow_safety_checks_should_follow_the_current_mode_not_the_launch_mode() {
+    // given: launched in bypass, then Claude reports Plan
+    let mut driver = safety_checked(true, "bypassPermissions");
+    driver.handle(&json!({
+        "type": "system", "subtype": "status", "status": null, "permissionMode": "plan",
+        "session_id": "s", "uuid": "u-plan"
+    }));
+
+    // then: a safety check asks
+    let asked = effect_events(driver.handle(&safety_check_ask("safetyCheck", CHECKED)));
+    assert_eq!(requests(&asked).len(), 1);
+
+    // and: back in bypass, it is allowed again
+    driver.handle(&json!({
+        "type": "system", "subtype": "status", "status": null,
+        "permissionMode": "bypassPermissions", "session_id": "s", "uuid": "u-bypass"
+    }));
+    let mut again = safety_check_ask("safetyCheck", CHECKED);
+    again["request_id"] = json!("again");
+    let allowed = effect_events(driver.handle(&again));
+    assert!(requests(&allowed).is_empty());
 }
