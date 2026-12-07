@@ -207,7 +207,18 @@ pub struct SendIds {
 pub struct NativeSession {
     pub id: String,
     pub cwd: String,
+    /// Its title, or its first message when it has none.
     pub label: String,
+    /// When the session last changed, in Unix milliseconds, when the agent
+    /// reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub updated_at_ms: Option<i64>,
+    /// When the session started, in Unix milliseconds, when the agent
+    /// reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub created_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

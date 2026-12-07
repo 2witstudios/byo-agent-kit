@@ -1842,6 +1842,21 @@ fn given_a_reverted_thread_listed_twice_should_list_it_once_with_its_latest_stat
         .map(|session| &session.id[session.id.len() - 6..])
         .collect();
     assert_eq!(ids, ["9ee52b", "85e22e", "b41f4b"]);
+    // Codex reports seconds; the session carries milliseconds.
+    let first = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|thread| thread["id"] == sessions[0].id.as_str())
+        .unwrap();
+    assert_eq!(
+        sessions[0].updated_at_ms,
+        Some(first["updatedAt"].as_i64().unwrap() * 1000)
+    );
+    assert_eq!(
+        sessions[0].created_at_ms,
+        Some(first["createdAt"].as_i64().unwrap() * 1000)
+    );
 }
 
 #[test]

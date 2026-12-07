@@ -1524,6 +1524,13 @@ impl CodexDriver {
                                     .find(|label| !label.is_empty())
                                     .unwrap_or_default()
                                     .to_owned(),
+                                // Codex reports Unix seconds.
+                                updated_at_ms: thread["updatedAt"]
+                                    .as_i64()
+                                    .map(|at| at.saturating_mul(1000)),
+                                created_at_ms: thread["createdAt"]
+                                    .as_i64()
+                                    .map(|at| at.saturating_mul(1000)),
                             })
                         })
                         .collect())
