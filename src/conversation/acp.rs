@@ -21,12 +21,12 @@ use super::driver::{
 /// protocol always accepts a cancelled outcome, so every request can be declined.
 const DECLINE: &str = "pu:decline";
 use super::{
-    Capabilities, CommandKind, Cost, Decision, Driver, DriverError, DriverKind, Effect,
-    EffortOption, Event, FailureKind, FileChange, FileChangeKind, Item, ItemBody, ItemStatus,
-    ModeOption, ModelOption, NoticeLevel, OpenOptions, OptionKind, PermissionMode, PlanEntry,
-    PlanStatus, RequestKind, RequestOption, RequestStatus, RuntimeRequest, SendIds, SessionCommand,
-    SessionInfoUpdate, SubagentProgress, Thread, TokenCounts, ToolCategory, TurnStatus, Usage,
-    UserMessage,
+    Activity, ActivityKind, Capabilities, CommandKind, Cost, Decision, Driver, DriverError,
+    DriverKind, Effect, EffortOption, Event, FailureKind, FileChange, FileChangeKind, Item,
+    ItemBody, ItemStatus, ModeOption, ModelOption, NoticeLevel, OpenOptions, OptionKind,
+    PermissionMode, PlanEntry, PlanStatus, RequestKind, RequestOption, RequestStatus,
+    RuntimeRequest, SendIds, SessionCommand, SessionInfoUpdate, SubagentProgress, Thread,
+    TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage,
 };
 
 /// The agent's own name for its compaction metadata (OpenCode).
@@ -42,6 +42,10 @@ const CHILD_UPDATES_OPT_IN: &str = "opencode/child-session-updates";
 /// `{rootSessionId, childSessionId, parentSessionId, depth, title, type}`,
 /// with `status` or a session `update` (`opencode-subagent` lines 15–22).
 const CHILD_UPDATE: &str = "opencode/session/child_update";
+/// OpenCode's retry status on `session_info_update._meta`:
+/// `{attempt, nextRetryAt, error: {type, message, status}}` while a retry
+/// waits, `null` when the next try starts (`opencode-retry` lines 13–16).
+const RETRY_META: &str = "opencode/retry";
 
 /// Errors that mean the agent's service is still starting, not that the
 /// session cannot be opened. OpenCode 2.1.3 waits 5 seconds for its plugins
@@ -752,6 +756,16 @@ impl AcpDriver {
                     out.push(session(SessionInfoUpdate {
                         title: Some(title.to_owned()),
                         ..Default::default()
+                    }));
+                }
+                if !self.replaying
+                    && update["_meta"]["opencode/child-session"].is_null()
+                    && let Some(retry) = update["_meta"].get(RETRY_META)
+                {
+                    // Retrying shows the agent took the prompt.
+                    self.acknowledge(out);
+                    out.push(Effect::event(Event::Activity {
+                        activity: retry_activity(retry),
                     }));
                 }
                 if update["_meta"].get(COMPACTION_META).is_none() {
@@ -1929,13 +1943,31 @@ impl AcpDriver {
                 let interrupted = self.turns.interrupting;
                 // -32000 is the protocol's "authentication required"; OpenCode
                 // also says so when the model's provider is not signed in.
+                let error_name = str_at(&frame["error"]["data"], "errorName");
                 let failure = error.as_ref().map(|message| {
                     if frame["error"]["code"].as_i64() == Some(-32000)
                         || message.starts_with("Authentication required")
+                        || error_name == "provider.auth"
                     {
                         FailureKind::Auth
+                    } else if matches!(
+                        error_name,
+                        "provider.free-limit" | "provider.quota" | "provider.rate-limit"
+                    ) {
+                        FailureKind::UsageLimit
                     } else {
                         FailureKind::Other
+                    }
+                });
+                // OpenCode wraps a provider's own message as an internal error.
+                let error = error.map(|message| {
+                    if error_name.starts_with("provider.") {
+                        message
+                            .strip_prefix("Internal error: ")
+                            .unwrap_or(&message)
+                            .to_owned()
+                    } else {
+                        message
                     }
                 });
                 if self.options.require_exact_resume
@@ -2793,6 +2825,41 @@ fn is_web_search(tool: &Tool) -> bool {
     matches!(tool.kind.as_str(), "search" | "fetch" | "other" | "")
         && name.ends_with("websearch")
         && !first(&tool.raw_input, &["query", "q"]).is_empty()
+}
+
+/// What OpenCode's `_meta["opencode/retry"]` says the agent is doing:
+/// waiting to retry, or (`null`) nothing any more.
+fn retry_activity(retry: &Value) -> Option<Activity> {
+    if !retry.is_object() {
+        return None;
+    }
+    let error = &retry["error"];
+    let message = str_at(error, "message");
+    let kind = match error["status"].as_u64() {
+        Some(429) => ActivityKind::RateLimited,
+        Some(529) => ActivityKind::Overloaded,
+        _ if message.to_ascii_lowercase().contains("overloaded") => ActivityKind::Overloaded,
+        _ => ActivityKind::Retrying,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default();
+    Some(Activity {
+        kind,
+        message: if message.is_empty() {
+            "Retrying".to_owned()
+        } else {
+            message.to_owned()
+        },
+        attempt: retry["attempt"].as_u64().map(|attempt| attempt as u32),
+        max_attempts: None,
+        next_retry_at_ms: retry["nextRetryAt"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.timestamp_millis()),
+        since_ms: now,
+    })
 }
 
 /// A tool that hands work to a subagent: OpenCode's `subagent` (its task

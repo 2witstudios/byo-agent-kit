@@ -2039,8 +2039,13 @@ const SUBAGENT_NO_OPT_IN: &str =
 /// calls. What the driver writes is not compared: those captures were made
 /// by a client that sends requests in its own order.
 fn fold(fixture: &str) -> Harness {
+    fold_to(fixture, usize::MAX)
+}
+
+/// [`fold`] up to and including this 1-based line.
+fn fold_to(fixture: &str, last: usize) -> Harness {
     let mut h = Harness::new(options());
-    for line in fixture.lines() {
+    for line in fixture.lines().take(last) {
         let line: Value = serde_json::from_str(line).unwrap();
         match line["call"].as_str() {
             Some("send") => h.send(UserMessage {
@@ -2203,4 +2208,97 @@ fn given_a_subagent_inside_a_subagent_should_nest_it_under_the_inner_tool_call()
         Some("c1:inner")
     );
     assert!(top_level_replies(&h).is_empty());
+}
+
+const RETRY: &str = include_str!("../../tests/fixtures/conversation/live/opencode-retry.ndjson");
+const ERRORS: &str = include_str!("../../tests/fixtures/conversation/live/opencode-errors.ndjson");
+
+#[test]
+fn given_opencode_retrying_an_overloaded_provider_should_show_it_until_the_next_try() {
+    // given / when: opencode-retry 13, `_meta["opencode/retry"]` after a 503.
+    let h = fold_to(RETRY, 13);
+
+    // then
+    let activity = h.snapshot().session.activity.clone().expect("retrying");
+    assert_eq!(activity.kind, crate::conversation::ActivityKind::Overloaded);
+    assert_eq!(
+        activity.message,
+        "The server is overloaded. Please try again later."
+    );
+    assert_eq!(activity.attempt, Some(2));
+    assert_eq!(
+        activity.next_retry_at_ms,
+        Some(
+            chrono::DateTime::parse_from_rfc3339("2026-12-07T04:41:44.546Z")
+                .unwrap()
+                .timestamp_millis()
+        )
+    );
+    assert!(activity.since_ms > 0);
+    assert!(h.snapshot().turn.as_ref().unwrap().acknowledged);
+
+    // when: line 14 clears it when the next step starts.
+    let h = fold_to(RETRY, 14);
+
+    // then
+    assert_eq!(h.snapshot().session.activity, None);
+}
+
+#[test]
+fn given_opencode_retries_then_a_reply_should_end_the_turn_with_no_activity_left() {
+    let h = fold_to(RETRY, 19);
+    assert_eq!(h.snapshot().session.activity, None);
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.status, TurnStatus::Completed);
+    assert_eq!(top_level_replies(&h), vec!["ok".to_owned()]);
+}
+
+#[test]
+fn given_a_provider_that_refuses_the_key_should_fail_the_turn_as_not_signed_in() {
+    // given / when: opencode-retry 22, a 401 from the provider.
+    let h = fold(RETRY);
+
+    // then
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert_eq!(turn.failure, Some(FailureKind::Auth));
+}
+
+#[test]
+fn given_a_provider_error_should_fail_the_turn_with_the_providers_own_message() {
+    // given / when: opencode-errors 14, errorName provider.invalid-request.
+    let h = fold_to(ERRORS, 14);
+
+    // then
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert_eq!(turn.failure, Some(FailureKind::Other));
+    assert_eq!(
+        turn.error.as_deref(),
+        Some("This model's maximum context length is 100 tokens.")
+    );
+}
+
+#[test]
+fn given_a_provider_quota_error_should_fail_the_turn_as_a_usage_limit() {
+    // given
+    let mut h = Harness::open(options(), opencode_agent(), json!({}));
+    h.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+    let prompt = h.last_write()["id"].clone();
+
+    // when: error names from the 2.1.3 adapter (`provider.free-limit`,
+    // `provider.quota`, `provider.rate-limit`).
+    h.feed(
+        json!({"jsonrpc": "2.0", "id": prompt, "error": {"code": -32603,
+        "message": "Internal error: Free usage exceeded",
+        "data": {"service": "session", "errorName": "provider.free-limit"}}}),
+    );
+
+    // then
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.failure, Some(FailureKind::UsageLimit));
+    assert_eq!(turn.error.as_deref(), Some("Free usage exceeded"));
 }
