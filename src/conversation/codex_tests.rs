@@ -206,7 +206,24 @@ impl Replay {
     }
 
     fn play(&mut self, recording: &str) {
-        for (index, line) in frames(recording).enumerate() {
+        self.play_lines(recording, usize::MAX);
+        assert!(
+            self.writes.is_empty(),
+            "unmatched writes: {:?}",
+            self.writes
+        );
+        // The tools capture ends with the child complete and its parent still running.
+        assert_eq!(self.driver.busy(), recording == TOOLS);
+    }
+
+    /// Play the first `count` lines of a capture, with no checks at the end.
+    fn play_lines(&mut self, recording: &str, count: usize) {
+        self.play_lines_from(recording, 0, count);
+    }
+
+    /// Play lines `from + 1` to `to` (1-based) of a capture.
+    fn play_lines_from(&mut self, recording: &str, from: usize, to: usize) {
+        for (index, line) in frames(recording).enumerate().take(to).skip(from) {
             let number = index + 1;
             let mut frame = line["frame"].clone();
             match line["call"].as_str() {
@@ -316,13 +333,6 @@ impl Replay {
                 Some(call) => panic!("unexpected call {call} at line {number}"),
             }
         }
-        assert!(
-            self.writes.is_empty(),
-            "unmatched writes: {:?}",
-            self.writes
-        );
-        // The tools capture ends with the child complete and its parent still running.
-        assert_eq!(self.driver.busy(), recording == TOOLS);
     }
 }
 
@@ -2607,4 +2617,126 @@ fn given_the_recorded_patch_turn_should_show_its_diff_once_and_keep_a_late_updat
     let again = diffs(&replay);
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].turn_id, shown[0].turn_id);
+}
+
+fn line_of(recording: &str, matches: impl Fn(&Value) -> bool) -> usize {
+    frames(recording).position(|line| matches(&line)).unwrap() + 1
+}
+
+#[test]
+fn given_both_codex_windows_should_show_each_and_warn_from_eighty_percent() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    let first = line_of(STATUS, |l| {
+        l["frame"]["method"] == "account/rateLimits/updated"
+    });
+    replay.play_lines(STATUS, first);
+    let session = replay.snapshot().session;
+    let recorded = &incoming(STATUS, "account/rateLimits/updated")
+        .next()
+        .unwrap()["params"]["rateLimits"];
+    let window = |id: &str, label: &str, status, used: f64, minutes: u64, key: &str| {
+        let mut window = RateLimitWindow::new(id, label, Some(status), Some(used));
+        window.window_minutes = Some(minutes);
+        window.resets_at_ms = recorded[key]["resetsAt"].as_i64().map(|s| s * 1000);
+        window
+    };
+    assert_eq!(
+        session.rate_limits,
+        [
+            window(
+                "primary",
+                "5-hour limit",
+                RateLimitStatus::Warning,
+                0.93,
+                300,
+                "primary"
+            ),
+            window(
+                "secondary",
+                "Weekly limit",
+                RateLimitStatus::Ok,
+                0.41,
+                10080,
+                "secondary"
+            ),
+        ]
+    );
+    // The single rate limit older clients read mirrors the fullest window.
+    assert_eq!(session.rate_limit.unwrap().status, RateLimitStatus::Warning);
+
+    // 80% is the line: a window at 85% warns, as Claude's do.
+    let mut eighty_five = incoming(STATUS, "account/rateLimits/updated")
+        .next()
+        .unwrap();
+    eighty_five["params"]["rateLimits"]["secondary"]["usedPercent"] = json!(85);
+    replay.feed(eighty_five);
+    assert_eq!(
+        replay.snapshot().session.rate_limits[1].status,
+        RateLimitStatus::Warning
+    );
+
+    // The 429 fills the five-hour window and marks it limited.
+    let limited = line_of(STATUS, |l| {
+        l["frame"]["params"]["rateLimits"]["rateLimitReachedType"] == "rate_limit_reached"
+    });
+    let mut rest = Replay::new(PermissionMode::AgentDefault, None);
+    rest.play_lines(STATUS, limited);
+    let windows = rest.snapshot().session.rate_limits;
+    assert_eq!(windows[0].status, RateLimitStatus::Limited);
+    assert_eq!(windows[0].utilization, Some(1.0));
+    assert_eq!(windows[1].status, RateLimitStatus::Ok);
+    assert_eq!(
+        rest.snapshot().session.rate_limit.unwrap().status,
+        RateLimitStatus::Limited
+    );
+}
+
+#[test]
+fn given_a_reconnect_should_show_a_retrying_activity_until_output_resumes() {
+    let retry = line_of(STATUS, |l| l["frame"]["params"]["willRetry"] == true);
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play_lines(STATUS, retry);
+    let activity = replay.snapshot().session.activity.expect("retrying");
+    assert_eq!(activity.kind, ActivityKind::Retrying);
+    assert_eq!(
+        (activity.attempt, activity.max_attempts),
+        (Some(1), Some(2))
+    );
+    assert!(
+        activity.message.contains("Reconnecting"),
+        "{}",
+        activity.message
+    );
+    let emitted = frames(STATUS).nth(retry - 1).unwrap()["frame"]["emittedAtMs"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(activity.since_ms, emitted);
+
+    // The next item from Codex means the retry worked.
+    let resumed = retry
+        + frames(STATUS)
+            .skip(retry)
+            .position(|l| l["frame"]["method"] == "item/started")
+            .unwrap()
+        + 1;
+    replay.play_lines_from(STATUS, retry, resumed);
+    assert_eq!(replay.snapshot().session.activity, None);
+}
+
+#[test]
+fn given_a_compaction_should_show_a_compacting_activity_while_it_runs() {
+    let started = line_of(STATUS, |l| {
+        l["frame"]["method"] == "item/started"
+            && l["frame"]["params"]["item"]["type"] == "contextCompaction"
+    });
+    let completed = line_of(STATUS, |l| {
+        l["frame"]["method"] == "item/completed"
+            && l["frame"]["params"]["item"]["type"] == "contextCompaction"
+    });
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play_lines(STATUS, started);
+    let activity = replay.snapshot().session.activity.expect("compacting");
+    assert_eq!(activity.kind, ActivityKind::Compacting);
+    replay.play_lines_from(STATUS, started, completed);
+    assert_eq!(replay.snapshot().session.activity, None);
 }

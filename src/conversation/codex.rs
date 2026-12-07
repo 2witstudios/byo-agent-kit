@@ -50,8 +50,8 @@ use super::{
     Usage, UserMessage, WebResult,
 };
 use super::{
-    ActionReply, ActionResult, ActionToken, ConversationAction, RewindOption, SessionSetting,
-    SettingApplies, SettingChoice, SettingKind,
+    ActionReply, ActionResult, ActionToken, Activity, ActivityKind, ConversationAction,
+    RateLimitWindow, RewindOption, SessionSetting, SettingApplies, SettingChoice, SettingKind,
 };
 
 /// What the driver asks Codex about the session once its thread is open,
@@ -64,8 +64,6 @@ const SESSION_READS: [&str; 5] = [
     "mcpServerStatus/list",
 ];
 
-/// The share of a usage limit past which it is shown as close.
-const RATE_LIMIT_WARNING_PERCENT: f64 = 90.0;
 const MAX_NATIVE_HISTORY_TURNS: usize = 1000;
 // Leave one transcript slot for the notice when older history is omitted.
 const MAX_NATIVE_HISTORY_ITEMS: usize = super::MAX_TRANSCRIPT_ITEMS - 1;
@@ -272,6 +270,10 @@ pub struct CodexDriver {
     limits_reported: bool,
     /// What a rewind can go back to and what it removes.
     ledger: Ledger,
+    /// What Codex is doing besides its work (retrying, compacting), if shown.
+    activity: Option<ActivityKind>,
+    /// When Codex sent the frame being handled (`emittedAtMs`).
+    frame_at_ms: Option<i64>,
     /// The mode the chat works in outside Plan: where Plan returns to.
     work_mode: Option<Mode>,
     /// Plan proposals shown, which `implement_plan` can approve.
@@ -353,6 +355,8 @@ impl CodexDriver {
             limits_reported: false,
             ledger: Ledger::default(),
             work_mode: None,
+            activity: None,
+            frame_at_ms: None,
             proposals: HashSet::new(),
             service_tier: None,
             summary: None,
@@ -2192,6 +2196,55 @@ impl CodexDriver {
     }
 
     /// Merge a usage-limit snapshot and report the limit when it changed.
+    /// Show or clear what Codex is doing between replies: a reconnect
+    /// (`error` with `willRetry`) until the next item, a compaction while
+    /// its `contextCompaction` item runs.
+    fn activity_from(&mut self, method: &str, params: &Value, out: &mut Vec<Effect>) {
+        let compaction = params["item"]["type"] == "contextCompaction";
+        let next = match method {
+            "error" if params["willRetry"] == true => {
+                let message = str_at(&params["error"], "message");
+                let (attempt, max_attempts) = retry_count(message);
+                Some(Activity {
+                    kind: ActivityKind::Retrying,
+                    message: if message.is_empty() {
+                        "Reconnecting to the model…".into()
+                    } else {
+                        message.to_owned()
+                    },
+                    attempt,
+                    max_attempts,
+                    next_retry_at_ms: None,
+                    since_ms: self.frame_at_ms.unwrap_or(0),
+                })
+            }
+            "item/started" if compaction => Some(Activity {
+                kind: ActivityKind::Compacting,
+                message: "Compacting the conversation…".into(),
+                attempt: None,
+                max_attempts: None,
+                next_retry_at_ms: None,
+                since_ms: self.frame_at_ms.unwrap_or(0),
+            }),
+            "item/completed" if compaction && self.activity == Some(ActivityKind::Compacting) => {
+                None
+            }
+            "item/started" | "item/agentMessage/delta"
+                if self.activity == Some(ActivityKind::Retrying) =>
+            {
+                None
+            }
+            "turn/completed" => {
+                // Every turn end clears it on the client too.
+                self.activity = None;
+                return;
+            }
+            _ => return,
+        };
+        self.activity = next.as_ref().map(|activity| activity.kind);
+        out.push(Effect::event(Event::Activity { activity: next }));
+    }
+
     fn merge_limits(&mut self, snapshot: &Value, out: &mut Vec<Effect>) {
         let before = self.limits.clone();
         if !self.limits.merge(snapshot) || (self.limits == before && self.limits_reported) {
@@ -2203,6 +2256,7 @@ impl CodexDriver {
         self.limits_reported = true;
         self.limit_reset_at_ms = limit.resets_at_ms;
         out.push(self.session(SessionInfoUpdate {
+            rate_limits: Some(self.limits.windows()),
             rate_limit: Some(limit),
             ..Default::default()
         }));
@@ -2355,6 +2409,9 @@ impl CodexDriver {
             Origin::Main => None,
             Origin::Child(item) => Some(item),
         };
+        if parent.is_none() {
+            self.activity_from(method, params, out);
+        }
         let scope = self.options.id_scope.clone();
         let scope = scope.as_str();
         let delta = |out: &mut Vec<Effect>| {
@@ -3028,6 +3085,7 @@ impl Driver for CodexDriver {
 
     fn handle(&mut self, frame: &Value) -> Vec<Effect> {
         let mut out = Vec::new();
+        self.frame_at_ms = frame["emittedAtMs"].as_i64();
         match (frame.get("method").and_then(Value::as_str), frame.get("id")) {
             (Some(method), Some(_)) => self.server_request(method, frame, &mut out),
             (Some(method), None) => self.notification(method, &frame["params"], &mut out),
@@ -3562,18 +3620,66 @@ impl Limits {
         if fullest.is_none() && !self.reached {
             return None;
         }
-        let used = fullest.map(|w| w.used_percent);
-        let status = match used {
-            _ if self.reached => RateLimitStatus::Limited,
-            Some(used) if used >= 100.0 => RateLimitStatus::Limited,
-            Some(used) if used >= RATE_LIMIT_WARNING_PERCENT => RateLimitStatus::Warning,
-            _ => RateLimitStatus::Ok,
-        };
+        let utilization = fullest.map(|w| (w.used_percent / 100.0).clamp(0.0, 1.0));
         Some(RateLimit {
-            status,
-            utilization: used.map(|u| (u / 100.0).clamp(0.0, 1.0)),
+            status: RateLimitStatus::derive(
+                self.reached.then_some(RateLimitStatus::Limited),
+                utilization,
+            ),
+            utilization,
             resets_at_ms: fullest.and_then(|w| w.resets_at_ms),
         })
+    }
+
+    /// Both windows, each with its own status. A reached limit marks the
+    /// fullest window limited.
+    fn windows(&self) -> Vec<RateLimitWindow> {
+        let fullest = [self.primary, self.secondary]
+            .into_iter()
+            .flatten()
+            .map(|w| w.used_percent)
+            .max_by(f64::total_cmp);
+        [("primary", self.primary), ("secondary", self.secondary)]
+            .into_iter()
+            .filter_map(|(id, window)| {
+                let window = window?;
+                let reported = (self.reached && Some(window.used_percent) == fullest)
+                    .then_some(RateLimitStatus::Limited);
+                let mut shown = RateLimitWindow::new(
+                    id,
+                    window_label(window.window_mins, id),
+                    reported,
+                    Some((window.used_percent / 100.0).clamp(0.0, 1.0)),
+                );
+                shown.resets_at_ms = window.resets_at_ms;
+                shown.window_minutes = window.window_mins.and_then(|m| u64::try_from(m).ok());
+                Some(shown)
+            })
+            .collect()
+    }
+}
+
+/// "5-hour limit", "Weekly limit", … from a window's length.
+fn window_label(minutes: Option<i64>, id: &str) -> String {
+    match minutes {
+        Some(10080) => "Weekly limit".into(),
+        Some(m) if m > 0 && m % 1440 == 0 => format!("{}-day limit", m / 1440),
+        Some(m) if m > 0 && m % 60 == 0 => format!("{}-hour limit", m / 60),
+        Some(m) if m > 0 => format!("{m}-minute limit"),
+        _ if id == "primary" => "Usage limit".into(),
+        _ => "Secondary usage limit".into(),
+    }
+}
+
+/// The attempt and the most attempts in Codex's "Reconnecting... 2/5".
+fn retry_count(message: &str) -> (Option<u32>, Option<u32>) {
+    let counts = message.split_whitespace().rev().find_map(|word| {
+        let (attempt, max) = word.split_once('/')?;
+        Some((attempt.parse().ok()?, max.parse().ok()?))
+    });
+    match counts {
+        Some((attempt, max)) => (Some(attempt), Some(max)),
+        None => (None, None),
     }
 }
 
