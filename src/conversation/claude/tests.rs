@@ -1312,9 +1312,13 @@ fn given_a_steer_claude_hands_back_should_not_offer_rewind_to_it_when_the_turn_e
         .unwrap()
         .unwrap();
     let returned = driver.handle(&follow_up_lifecycle("user-2", "cancelled"));
-    assert!(returned.iter().any(|effect| matches!(effect, Effect::Steer {
+    assert!(
+        returned
+            .iter()
+            .any(|effect| matches!(effect, Effect::Steer {
         message_id, outcome: SteerOutcome::QueuedForNextTurn, fallback: true
-    } if message_id == "user-2")));
+    } if message_id == "user-2"))
+    );
 
     // when: the running turn ends before the host sends it again
     let ended = effect_events(driver.handle(&json!({
@@ -1322,11 +1326,19 @@ fn given_a_steer_claude_hands_back_should_not_offer_rewind_to_it_when_the_turn_e
     })));
 
     // then: only messages Claude ran can be rewound to
-    assert!(!ended.iter().any(|event| matches!(event, Event::Item { item }
-        if item.id == "user-2")));
-    assert!(ended.iter().any(|event| matches!(event, Event::Item { item }
+    assert!(
+        !ended
+            .iter()
+            .any(|event| matches!(event, Event::Item { item }
+        if item.id == "user-2"))
+    );
+    assert!(
+        ended
+            .iter()
+            .any(|event| matches!(event, Event::Item { item }
         if item.id == "user-1"
-            && matches!(&item.body, ItemBody::UserMessage { rewind: Some(_), .. }))));
+            && matches!(&item.body, ItemBody::UserMessage { rewind: Some(_), .. })))
+    );
 }
 
 // ----- Messages: images and mentions
