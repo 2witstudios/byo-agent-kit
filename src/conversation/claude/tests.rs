@@ -1298,6 +1298,49 @@ fn given_an_unverified_claude_version_should_keep_follow_up_disabled_and_send_no
     assert_eq!(writes(&explicit)[0]["priority"], "now");
 }
 
+#[test]
+fn given_a_steer_claude_hands_back_should_not_offer_rewind_to_it_when_the_turn_ends() {
+    use crate::conversation::SteerOutcome;
+    // given: a steer Claude cancelled that the person did not
+    let mut driver = running();
+    let message = UserMessage {
+        text: "also this".into(),
+        ..Default::default()
+    };
+    driver
+        .steer_prepared(ids("2"), &message, &[])
+        .unwrap()
+        .unwrap();
+    let returned = driver.handle(&follow_up_lifecycle("user-2", "cancelled"));
+    assert!(
+        returned
+            .iter()
+            .any(|effect| matches!(effect, Effect::Steer {
+        message_id, outcome: SteerOutcome::QueuedForNextTurn, fallback: true
+    } if message_id == "user-2"))
+    );
+
+    // when: the running turn ends before the host sends it again
+    let ended = effect_events(driver.handle(&json!({
+        "type": "result", "subtype": "success", "stop_reason": "end_turn"
+    })));
+
+    // then: only messages Claude ran can be rewound to
+    assert!(
+        !ended
+            .iter()
+            .any(|event| matches!(event, Event::Item { item }
+        if item.id == "user-2"))
+    );
+    assert!(
+        ended
+            .iter()
+            .any(|event| matches!(event, Event::Item { item }
+        if item.id == "user-1"
+            && matches!(&item.body, ItemBody::UserMessage { rewind: Some(_), .. })))
+    );
+}
+
 // ----- Messages: images and mentions
 
 #[test]

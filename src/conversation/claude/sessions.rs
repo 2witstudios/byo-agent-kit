@@ -98,9 +98,19 @@ pub fn list_sessions(config_dir: &Path, cwd: &str) -> std::io::Result<Vec<Native
             Ok(file) => file,
             Err(_) => continue,
         };
-        if let Some(mut session) = read_session(id, &real, BufReader::new(file))
-            && (!shared || session.cwd == real || session.cwd == cwd)
-        {
+        let Some((recorded, mut session)) = scan(id, BufReader::new(file)) else {
+            continue;
+        };
+        // Folder names are not unique (`/w/a-b` and `/w/a/b` share one, and
+        // long names share a prefix): a working directory the transcript
+        // records must be this one. A shared folder needs that evidence; in
+        // this cwd's own folder, the folder is the evidence.
+        let verified = match recorded.as_deref() {
+            Some(recorded) => recorded == real || recorded == cwd,
+            None => !shared,
+        };
+        if verified {
+            session.cwd = recorded.unwrap_or_else(|| real.clone());
             session.updated_at_ms = modified
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .ok()
@@ -113,7 +123,16 @@ pub fn list_sessions(config_dir: &Path, cwd: &str) -> std::io::Result<Vec<Native
 }
 
 /// One transcript's session, or none when nobody ever typed into it.
+/// `cwd` stands in when the transcript records no working directory.
 pub fn read_session(id: &str, cwd: &str, transcript: impl BufRead) -> Option<NativeSession> {
+    let (recorded, mut session) = scan(id, transcript)?;
+    session.cwd = recorded.unwrap_or_else(|| cwd.to_owned());
+    Some(session)
+}
+
+/// One transcript's session and the working directory it records, if any.
+/// The session's `cwd` is left empty.
+fn scan(id: &str, transcript: impl BufRead) -> Option<(Option<String>, NativeSession)> {
     let mut custom = None;
     let mut ai = None;
     let mut last_prompt = None;
@@ -147,14 +166,17 @@ pub fn read_session(id: &str, cwd: &str, transcript: impl BufRead) -> Option<Nat
         }
     }
     let label = custom.or(ai).or(last_prompt).or(first_prompt)?;
-    Some(NativeSession {
-        id: id.to_owned(),
-        cwd: session_cwd.unwrap_or_else(|| cwd.to_owned()),
-        label: one_line(&label),
-        // The listing fills this in from the transcript file.
-        updated_at_ms: None,
-        created_at_ms: created,
-    })
+    Some((
+        session_cwd,
+        NativeSession {
+            id: id.to_owned(),
+            cwd: String::new(),
+            label: one_line(&label),
+            // The listing fills this in from the transcript file.
+            updated_at_ms: None,
+            created_at_ms: created,
+        },
+    ))
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -341,6 +363,54 @@ mod tests {
         // Its ages come with it: the first prompt and the transcript's mtime.
         assert_eq!(sessions[0].created_at_ms, Some(1_796_618_781_159));
         assert!(sessions[0].updated_at_ms.is_some_and(|at| at > 0));
+    }
+
+    #[test]
+    fn given_two_cwds_with_the_same_short_folder_should_list_only_this_ones_sessions() {
+        // given: `/work/a-b` and `/work/a/b` both name the folder `-work-a-b`
+        let config = tempfile::tempdir().unwrap();
+        let dir = config
+            .path()
+            .join("projects")
+            .join(project_folder("/work/a-b"));
+        assert_eq!(project_folder("/work/a/b"), project_folder("/work/a-b"));
+        fs::create_dir_all(&dir).unwrap();
+        for (id, cwd, said) in [
+            ("theirs", "/work/a/b", "Theirs"),
+            ("mine", "/work/a-b", "Mine"),
+        ] {
+            fs::write(
+                dir.join(format!("{id}.jsonl")),
+                format!(r#"{{"type":"user","cwd":"{cwd}","message":{{"content":"{said}"}}}}"#),
+            )
+            .unwrap();
+        }
+
+        // when
+        let sessions = list_sessions(config.path(), "/work/a-b").unwrap();
+
+        // then
+        let labels: Vec<&str> = sessions.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["Mine"]);
+    }
+
+    #[test]
+    fn given_a_shared_long_folder_should_not_list_a_transcript_that_names_no_cwd() {
+        // given: a long name's shared folder, and a transcript with a title
+        // but no recorded working directory
+        let config = tempfile::tempdir().unwrap();
+        let cwd = format!("/w/{}/one", "a".repeat(220));
+        let prefix = &project_folder(&cwd)[..LONGEST_NAME];
+        let dir = config.path().join("projects").join(format!("{prefix}-h1"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("unknown.jsonl"),
+            r#"{"type":"custom-title","customTitle":"Whose?"}"#,
+        )
+        .unwrap();
+
+        // then: nothing shows it belongs to this cwd
+        assert!(list_sessions(config.path(), &cwd).unwrap().is_empty());
     }
 
     #[test]
