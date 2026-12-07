@@ -61,6 +61,9 @@
 - Codex: a rewind forgets the plan proposals it removed, so `implement_plan` refuses them.
 - Codex: decode git's quoted file paths (and the tab after a name with a space) in the turn diff.
 - Codex: a retry is cleared only by output from its own turn.
+- Codex: a rewind forgets the plan proposals it removed, so `implement_plan` refuses them.
+- Codex: decode git's quoted file paths (and the tab after a name with a space) in the turn diff.
+- Codex: a retry is cleared only by output from its own turn.
 
 ## [0.1.0-alpha.2] · 2026-12-04
 
