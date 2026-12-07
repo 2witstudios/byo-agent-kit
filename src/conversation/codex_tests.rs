@@ -3642,3 +3642,75 @@ fn given_a_retry_should_clear_only_when_its_own_turn_resumes() {
     }}));
     assert_eq!(replay.snapshot().session.activity, None);
 }
+
+#[test]
+fn given_a_recorded_review_should_end_its_turn_and_leave_nothing_running() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Review {
+                target: ReviewTarget::BaseBranch {
+                    branch: "main".into(),
+                },
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let start = replay.writes.pop_front().unwrap();
+    // codex-review 10-24: the answer, the review's own inner turn (whose
+    // rootTurnId is the review turn), then turn/completed for the review turn.
+    let lines: Vec<Value> = frames(REVIEW).collect();
+    let old_thread = lines[13]["frame"]["params"]["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for line in &lines[9..24] {
+        let text = line["frame"].to_string().replace(&old_thread, &thread);
+        let mut frame: Value = serde_json::from_str(&text).unwrap();
+        if frame["method"].is_null() {
+            frame["id"] = start["id"].clone();
+        }
+        replay.feed(frame);
+    }
+    let snapshot = replay.snapshot();
+    assert_eq!(
+        snapshot.turn.as_ref().map(|turn| turn.status),
+        Some(TurnStatus::Completed),
+        "{:?}",
+        snapshot.turn
+    );
+    let running: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter(|item| item.status == ItemStatus::Running)
+        .map(|item| (&item.id, &item.body))
+        .collect();
+    assert!(running.is_empty(), "{running:?}");
+    // As Codex's TUI: the two banners and the review as the reply. The raw
+    // review JSON (the inner `rv` message, never completed) is not shown.
+    let shown: Vec<String> = snapshot
+        .items
+        .iter()
+        .filter_map(|item| match &item.body {
+            ItemBody::Notice { text, .. } => Some(format!("notice: {text}")),
+            ItemBody::AssistantMessage { text } => Some(format!("reply: {text}")),
+            _ => None,
+        })
+        .collect();
+    // After the startup capture's own reply.
+    let review = &shown[shown.len() - 3..];
+    assert_eq!(shown.len(), 4, "{shown:?}");
+    assert_eq!(
+        review[0],
+        "notice: Code review started: changes against 'main'"
+    );
+    assert_eq!(review[1], "notice: Code review finished");
+    assert!(
+        review[2].starts_with("reply: add() is broken."),
+        "{shown:?}"
+    );
+}
