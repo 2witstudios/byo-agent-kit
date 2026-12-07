@@ -712,7 +712,11 @@ impl CodexDriver {
             )));
         }
         let (mut command, mut rest) = slash_command(&msg.text);
-        let skill = command.is_some_and(|name| self.skills.iter().any(|(skill, _)| skill == name));
+        // A Codex command wins over a skill of the same name; `$name` still
+        // sends the skill.
+        let skill = command.is_some_and(|name| {
+            !self.is_codex_command(name) && self.skills.iter().any(|(skill, _)| skill == name)
+        });
         let mut before = Vec::new();
         let planned;
         let mut msg = msg;
@@ -2734,6 +2738,16 @@ impl CodexDriver {
             .map(|choice| (choice.label.to_lowercase(), choice))
             .filter(|(name, _)| !name.contains(char::is_whitespace))
             .collect()
+    }
+
+    /// A Codex TUI command the driver runs or refuses (not a skill's name).
+    fn is_codex_command(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "plan" | "rename" | "model" | "goal" | "compact" | "review"
+        ) || NATIVE_EQUIVALENTS.iter().any(|(native, _)| *native == name)
+            || NOT_IN_PUREPOINT.iter().any(|(native, _)| *native == name)
+            || self.tier_commands().iter().any(|(tier, _)| tier == name)
     }
 
     /// Run a native slash command that maps to a driver control. `None`

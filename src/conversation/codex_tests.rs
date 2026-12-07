@@ -4868,3 +4868,44 @@ fn given_a_late_diff_for_an_earlier_turn_should_keep_it_when_rewinding_a_later_t
         "the first turn lost its diff"
     );
 }
+
+#[test]
+fn given_a_skill_named_like_a_codex_command_should_run_or_refuse_the_command() {
+    // given: skills that share names with Codex TUI commands
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    for name in ["diff", "plan"] {
+        replay
+            .driver
+            .skills
+            .push((name.to_owned(), format!("/skills/{name}/SKILL.md")));
+    }
+
+    // when / then: /diff is refused as the terminal command, nothing sent
+    let error = replay
+        .driver
+        .send_message(&UserMessage {
+            text: "/diff".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("/diff is a Codex terminal command."),
+        "{error}"
+    );
+    assert!(replay.writes.is_empty(), "{:?}", replay.writes);
+    // and /plan switches to Plan mode, as the command does
+    replay.text("/plan");
+    assert!(replay.writes.is_empty(), "{:?}", replay.writes);
+    assert_eq!(
+        replay.snapshot().session.current_mode.as_deref(),
+        Some("plan")
+    );
+    // while `$diff` still sends the skill
+    replay.text("$diff");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["input"][0]["text"], "$diff");
+}
