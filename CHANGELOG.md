@@ -12,7 +12,7 @@
 - `NativeSession` is now serializable, and a `list_sessions` action returns what `Driver::list_sessions` reports. The ACP and Codex drivers report `Capabilities::list_sessions`.
 - Add transcript items for hooks, denied permissions, turn diffs, generated images and plan proposals. Subagent progress, reasoning summaries, per-message rewind choices, file diagnostics, web result snippets and the MCP server behind an elicitation are new fields.
 - Add `SessionInfo::rewind_options` and `background_tasks`.
-- Claude Code: change the reasoning effort for the next turn. The driver shows the levels the current model offers and the effort Claude Code actually applied, including when Claude Code lowers it for a model.
+- Claude Code: change the reasoning effort for the next turn, or go back to the default from Claude Code's settings. The driver shows the levels the current model offers and the effort Claude Code actually applied, including when Claude Code lowers it for a model.
 - Claude Code: change the output style, and turn fast mode on or off on models that have it. When fast mode is unavailable, its description says why.
 - Claude Code: `SessionInfo::mode_cycle` follows Claude Code's Shift+Tab order. Bypass permissions is included only when the session was launched with it, and auto only when Claude Code reports auto mode.
 - Claude Code: rewind restores the files Claude edited, rewinds the conversation, or does both. Each message offers rewind once its turn ends. Fork opens a copy of the session, cut before a message of yours or after one of Claude's. File checkpoints are turned on at launch.

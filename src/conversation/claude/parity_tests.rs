@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde_json::{Value, json};
 
 use super::parity::{
-    FAST_MODE, HANDLED_REQUESTS, HANDLED_SYSTEM, HANDLED_TYPES, IGNORED_SYSTEM, OUTPUT_STYLE,
-    REWIND_BOTH, REWIND_CONVERSATION, REWIND_FILES,
+    EFFORT_DEFAULT, FAST_MODE, HANDLED_REQUESTS, HANDLED_SYSTEM, HANDLED_TYPES, IGNORED_SYSTEM,
+    OUTPUT_STYLE, REWIND_BOTH, REWIND_CONVERSATION, REWIND_FILES,
 };
 use super::*;
 use crate::conversation::{
@@ -287,11 +287,9 @@ impl Replay {
             "set_model" => self.driver.set_model(&text("model")).unwrap(),
             "apply_flag_settings" => {
                 let result = if let Some(effort) = line.get("effortLevel") {
-                    match effort.as_str() {
-                        Some(effort) => self.driver.set_effort(effort),
-                        // Back to the settings default: no control for it.
-                        None => return,
-                    }
+                    // `null` is back to the settings default.
+                    self.driver
+                        .set_effort(effort.as_str().unwrap_or(EFFORT_DEFAULT))
                 } else if let Some(style) = line["outputStyle"].as_str() {
                     self.driver.set_setting(OUTPUT_STYLE, style)
                 } else if let Some(fast) = line["fastMode"].as_bool() {
@@ -567,8 +565,8 @@ fn given_the_effort_capture_should_offer_the_models_levels_and_show_what_claude_
             Some("medium".into()),
             Some("low".into()),
             Some("max".into()),
-            // The probe's reset to the settings default (line 60) has no
-            // control of its own; the next change is.
+            // Back to the settings default (line 60), which is medium here.
+            Some("default".into()),
             Some("xhigh".into()),
             // Opus 4.6 has no xhigh: Claude ran it at high.
             Some("high".into()),
@@ -586,6 +584,7 @@ fn given_the_effort_capture_should_offer_the_models_levels_and_show_what_claude_
     assert_eq!(
         levels,
         [
+            ("default", "Default"),
             ("low", "Low"),
             ("medium", "Medium"),
             ("high", "High"),
@@ -594,10 +593,14 @@ fn given_the_effort_capture_should_offer_the_models_levels_and_show_what_claude_
         ]
     );
     // Every change was read back.
-    // Every change was read back: at start, after each of three effort
+    // Every change was read back: at start, after each of four effort
     // changes and after each of three model changes.
-    assert_eq!(replay.written("apply_flag_settings").len(), 3);
-    assert_eq!(replay.written("get_settings").len(), 7);
+    assert_eq!(replay.written("apply_flag_settings").len(), 4);
+    assert_eq!(
+        replay.written("apply_flag_settings")[2]["request"]["settings"],
+        json!({"effortLevel": null})
+    );
+    assert_eq!(replay.written("get_settings").len(), 8);
 }
 
 #[test]
@@ -627,7 +630,7 @@ fn given_opus_4_6_should_offer_its_levels_without_extra_high() {
     }
     let session = &replay.snapshot().session;
     let ids: Vec<&str> = session.efforts.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids, ["low", "medium", "high", "max"]);
+    assert_eq!(ids, ["default", "low", "medium", "high", "max"]);
     assert_eq!(session.current_effort.as_deref(), Some("high"));
 }
 
@@ -1684,4 +1687,28 @@ fn writes(effects: &[Effect]) -> Vec<&Value> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn given_the_default_effort_should_send_null_and_keep_default_selected() {
+    // given: the effort capture through the reset (lines 59–63), where
+    // Claude applies the settings' medium
+    let mut replay = Replay::new(EFFORT, options());
+    for _ in 0..63 {
+        replay.step();
+    }
+
+    // then
+    let session = &replay.snapshot().session;
+    assert_eq!(session.current_effort.as_deref(), Some(EFFORT_DEFAULT));
+    assert_eq!(session.efforts[0].label, "Default");
+
+    // when: a level is chosen again (64–68)
+    for _ in 63..68 {
+        replay.step();
+    }
+    assert_eq!(
+        replay.snapshot().session.current_effort.as_deref(),
+        Some("xhigh")
+    );
 }

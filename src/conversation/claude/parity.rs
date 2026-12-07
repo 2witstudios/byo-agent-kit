@@ -36,6 +36,8 @@ pub(super) const CHECKPOINTING: &str =
     r#"{"env":{"CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING":"1"}}"#;
 
 pub(super) const OUTPUT_STYLE: &str = "output_style";
+/// The effort option that clears the session's own choice.
+pub(super) const EFFORT_DEFAULT: &str = "default";
 pub(super) const FAST_MODE: &str = "fast_mode";
 
 /// Top-level frame types this driver reads.
@@ -112,6 +114,8 @@ pub(super) enum Ask {
     Settings,
     /// `apply_flag_settings`; re-read the settings once it is in.
     Flags,
+    /// `apply_flag_settings {effortLevel}`: true when back to the default.
+    Effort(bool),
     /// `generate_session_title` after the first turn.
     Title,
     /// `mcp_status` after an MCP action.
@@ -154,6 +158,8 @@ pub(super) struct Parity {
     models: HashMap<String, Value>,
     /// `get_settings.applied.effort`: what the next turn runs at.
     effort: Option<String>,
+    /// The person chose the default effort, whatever level it is.
+    effort_default: bool,
     output_styles: Vec<String>,
     output_style: Option<String>,
     /// The SDK opt-in sent with `apply_flag_settings {fastMode}`.
@@ -287,7 +293,7 @@ impl ClaudeDriver {
         let Some(model) = self.model_value() else {
             return Vec::new();
         };
-        model["supportedEffortLevels"]
+        let levels: Vec<EffortOption> = model["supportedEffortLevels"]
             .as_array()
             .into_iter()
             .flatten()
@@ -297,7 +303,19 @@ impl ClaudeDriver {
                 label: effort_label(id),
                 description: None,
             })
-            .collect()
+            .collect();
+        if levels.is_empty() {
+            return levels;
+        }
+        // Back to what the settings say: `effortLevel: null`
+        // (`claude-effort:60–63`).
+        let mut efforts = vec![EffortOption {
+            id: EFFORT_DEFAULT.into(),
+            label: "Default".into(),
+            description: Some("The effort your Claude Code settings choose for this model.".into()),
+        }];
+        efforts.extend(levels);
+        efforts
     }
 
     fn model_value(&self) -> Option<&Value> {
@@ -490,10 +508,15 @@ impl ClaudeDriver {
                 "this model has no effort level {effort:?}"
             )));
         }
+        let level = if effort == EFFORT_DEFAULT {
+            Value::Null
+        } else {
+            json!(effort)
+        };
         Ok(vec![self.ask(
             "apply_flag_settings",
-            json!({"settings": {"effortLevel": effort}}),
-            Ask::Flags,
+            json!({"settings": {"effortLevel": level}}),
+            Ask::Effort(effort == EFFORT_DEFAULT),
         )])
     }
 
@@ -560,7 +583,15 @@ impl ClaudeDriver {
                     self.publish(update, out);
                 }
                 if applied.get("effort").is_some() {
-                    self.parity.effort = applied["effort"].as_str().map(str::to_owned);
+                    self.parity.effort = applied["effort"].as_str().map(|level| {
+                        // Chosen as the default, it stays the default
+                        // whatever level that is for this model.
+                        if self.parity.effort_default {
+                            EFFORT_DEFAULT.to_owned()
+                        } else {
+                            level.to_owned()
+                        }
+                    });
                 }
                 let effective = &reply["effective"];
                 if let Some(style) = effective["outputStyle"].as_str() {
@@ -580,7 +611,11 @@ impl ClaudeDriver {
                 self.publish_parity(out);
             }
             Ask::Flags if ok => out.push(self.read_settings()),
-            Ask::Flags => out.push(notice_effect(
+            Ask::Effort(default) if ok => {
+                self.parity.effort_default = default;
+                out.push(self.read_settings());
+            }
+            Ask::Flags | Ask::Effort(_) => out.push(notice_effect(
                 self.id(&format!("{id}:error")),
                 self.turn(),
                 format!("Claude Code did not change the setting: {}", error()),
