@@ -15,7 +15,7 @@
 - Claude Code: change the reasoning effort for the next turn, or go back to the default from Claude Code's settings. The driver shows the levels the current model offers and the effort Claude Code actually applied, including when Claude Code lowers it for a model.
 - Claude Code: change the output style, and turn fast mode on or off on models that have it. When fast mode is unavailable, its description says why.
 - Claude Code: `SessionInfo::mode_cycle` follows Claude Code's Shift+Tab order. Bypass permissions is included only when the session was launched with it, and auto only when Claude Code reports auto mode.
-- Claude Code: rewind restores the files Claude edited, rewinds the conversation, or does both. Each message offers rewind once its turn ends. Fork opens a copy of the session, cut before a message of yours or after one of Claude's. File checkpoints are turned on at launch.
+- Claude Code: rewind restores the files Claude edited, rewinds the conversation (removing the rewound items with `Event::ItemsRemoved`), or does both. Each message offers rewind once its turn ends. Fork opens a copy of the session, cut before a message of yours or after one of Claude's. File checkpoints are turned on at launch.
 - Claude Code: list, stop and inspect background tasks. Show the context breakdown, subagent progress, hook output, denied tool calls and every rate-limit window Claude Code reports.
 - Claude Code: show API retries, overload and compaction as activity. An API error Claude Code reports in place of a reply is shown as an error notice instead of an agent message.
 - Claude Code: show the session title Claude Code generates, ask for one after the first turn when there is none, and rename the session.

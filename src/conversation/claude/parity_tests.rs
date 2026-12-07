@@ -1068,7 +1068,27 @@ fn given_the_rewind_capture_should_restore_files_then_rewind_the_conversation() 
         REWIND_CONVERSATION.to_owned(),
         REWIND_BOTH.to_owned(),
     ]);
-    assert_eq!(rewind(second), None);
+    // The rewound message and everything its turn showed are gone.
+    let removed = replay
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::ItemsRemoved { item_ids } => Some(item_ids.clone()),
+            _ => None,
+        })
+        .expect("the cut items are removed");
+    assert_eq!(removed[0], second);
+    assert!(removed.len() > 1, "its turn's items go too: {removed:?}");
+    let items = &replay.snapshot().items;
+    assert!(items.iter().all(|i| !removed.contains(&i.id)));
+    assert!(items.iter().any(|i| i.id == first));
+    assert!(
+        items
+            .iter()
+            .filter(|i| i.turn_id.as_deref() == replay.item(first).turn_id.as_deref())
+            .any(|i| matches!(i.body, ItemBody::AssistantMessage { .. })),
+        "the first turn's reply is kept"
+    );
     assert_eq!(rewind(first), all);
     let last = replay
         .snapshot()

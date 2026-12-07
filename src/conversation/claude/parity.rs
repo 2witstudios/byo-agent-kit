@@ -185,6 +185,11 @@ pub(super) struct Parity {
     denied: HashSet<String>,
     hooks: HashMap<String, (String, String)>,
     title_asked: bool,
+    /// Turns in the order they started, and every item shown with its turn:
+    /// what a conversation rewind takes away.
+    turn_order: Vec<String>,
+    shown: Vec<(String, Option<String>)>,
+    shown_ids: HashSet<String>,
     /// The action a files-then-conversation rewind answers once both are done.
     carry: Option<ActionToken>,
     pub elicitations: HashMap<String, Elicitation>,
@@ -773,36 +778,80 @@ impl ClaudeDriver {
     }
 
     fn conversation_rewound(&mut self, item_id: &str, option: &str, out: &mut Vec<Effect>) {
-        let Some(at) = self.parity.order.iter().position(|id| id == item_id) else {
+        let Some(sent) = self.parity.sent.get(item_id) else {
             return;
         };
-        let cut: Vec<String> = self.parity.order[at..].to_vec();
-        for id in &cut {
-            if let Some(sent) = self.parity.sent.get_mut(id) {
+        let text = match &sent.item.body {
+            ItemBody::UserMessage { text, .. } => text.clone(),
+            _ => String::new(),
+        };
+        // The message, its turn and every turn after it: Claude no longer
+        // has them (`claude-rewind:169`).
+        let from = sent
+            .item
+            .turn_id
+            .as_ref()
+            .and_then(|turn| self.parity.turn_order.iter().position(|t| t == turn));
+        let cut_turns: HashSet<&String> = from
+            .map(|at| self.parity.turn_order[at..].iter().collect())
+            .unwrap_or_default();
+        let item_ids: Vec<String> = self
+            .parity
+            .shown
+            .iter()
+            .filter(|(id, turn)| {
+                id == item_id || turn.as_ref().is_some_and(|t| cut_turns.contains(t))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let removed: HashSet<&String> = item_ids.iter().collect();
+        for id in &self.parity.order {
+            if removed.contains(id)
+                && let Some(sent) = self.parity.sent.get_mut(id)
+            {
                 sent.live = false;
-                let mut item = sent.item.clone();
-                if let ItemBody::UserMessage { rewind, .. } = &mut item.body {
-                    *rewind = None;
-                }
-                out.push(Effect::event(Event::Item { item }));
             }
         }
+        if let Some(sent) = self.parity.sent.get(item_id) {
+            // A fork after this point resumes from what Claude still has.
+            self.parity.last_assistant_uuid = sent.before.clone();
+        }
+        self.parity.shown.retain(|(id, _)| !removed.contains(id));
+        self.parity.shown_ids.retain(|id| !removed.contains(id));
+        out.push(Effect::event(Event::ItemsRemoved { item_ids }));
         let files = if option == REWIND_BOTH {
             " and restored the files Claude edited"
         } else {
             ""
         };
+        let quoted = one_line(&text, 80);
         out.push(notice_effect(
             self.id(&format!("rewind:{item_id}:conversation")),
             None,
             format!(
-                "Rewound the conversation to before this message{files}. Claude no longer \
-                 sees it or anything after it."
+                "Rewound the conversation to before \u{201c}{quoted}\u{201d}{files}. Claude no \
+                 longer sees that message or anything after it."
             ),
         ));
-        // A fork after this point resumes from what Claude still has.
-        if let Some(sent) = self.parity.sent.get(item_id) {
-            self.parity.last_assistant_uuid = sent.before.clone();
+    }
+
+    /// Note the items and turns these effects show, in order.
+    pub(super) fn note_shown(&mut self, effects: &[Effect]) {
+        for effect in effects {
+            let Effect::Event(event) = effect else {
+                continue;
+            };
+            match event.as_ref() {
+                Event::TurnStarted { turn_id, .. } if !self.parity.turn_order.contains(turn_id) => {
+                    self.parity.turn_order.push(turn_id.clone());
+                }
+                Event::Item { item } if self.parity.shown_ids.insert(item.id.clone()) => {
+                    self.parity
+                        .shown
+                        .push((item.id.clone(), item.turn_id.clone()));
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1513,6 +1562,16 @@ impl ClaudeDriver {
 
     pub(super) fn forget_elicitation(&mut self, request_id: &str) {
         self.parity.elicitations.remove(request_id);
+    }
+}
+
+fn one_line(text: &str, most: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > most {
+        let cut: String = line.chars().take(most - 1).collect();
+        format!("{cut}…")
+    } else {
+        line
     }
 }
 
