@@ -51,7 +51,8 @@ use super::{
 };
 use super::{
     ActionReply, ActionResult, ActionToken, Activity, ActivityKind, ConversationAction,
-    RateLimitWindow, RewindOption, SessionSetting, SettingApplies, SettingChoice, SettingKind,
+    RateLimitWindow, ReviewTarget, RewindOption, SessionOrigin, SessionSetting, SettingApplies,
+    SettingChoice, SettingKind,
 };
 
 /// What the driver asks Codex about the session once its thread is open,
@@ -94,6 +95,10 @@ enum Call {
     },
     Compact,
     Read(Read),
+    /// `thread/name/set` for a rename action.
+    Rename {
+        token: ActionToken,
+    },
     /// `thread/revert` for a rewind: the items it removes once Codex agrees.
     Revert {
         token: ActionToken,
@@ -207,7 +212,8 @@ enum Work {
         paths: Vec<String>,
     },
     Review {
-        instructions: Option<String>,
+        /// The `review/start` target.
+        target: Value,
         message: UserMessage,
     },
     Compact(UserMessage),
@@ -699,7 +705,7 @@ impl CodexDriver {
             }
             Some("review") if msg.attachments.is_empty() && msg.mentions.is_empty() => {
                 Work::Review {
-                    instructions: (!rest.is_empty()).then(|| rest.to_owned()),
+                    target: review_target((!rest.is_empty()).then_some(rest)),
                     message: msg.clone(),
                 }
             }
@@ -887,6 +893,107 @@ impl CodexDriver {
     /// Shift+Tab in Codex toggles Default and Plan.
     fn mode_cycle(&self) -> Vec<String> {
         vec![self.work_mode().id().to_owned(), Mode::Plan.id().to_owned()]
+    }
+
+    /// Start a review of `target` (`review/start`), shown as the person's
+    /// request. Answered once it is queued; the review is the next turn.
+    fn review(
+        &mut self,
+        token: ActionToken,
+        target: &ReviewTarget,
+    ) -> Result<Vec<Effect>, DriverError> {
+        let (native, text) = match target {
+            ReviewTarget::Uncommitted => (
+                json!({"type": "uncommittedChanges"}),
+                "Review the uncommitted changes".to_owned(),
+            ),
+            ReviewTarget::BaseBranch { branch } => (
+                json!({"type": "baseBranch", "branch": branch}),
+                format!("Review the changes against {branch}"),
+            ),
+            ReviewTarget::Commit { sha, title } => {
+                let mut native = json!({"type": "commit", "sha": sha});
+                if let Some(title) = title {
+                    native["title"] = title.clone().into();
+                }
+                (native, format!("Review commit {sha}"))
+            }
+            ReviewTarget::Custom { instructions } => (
+                json!({"type": "custom", "instructions": instructions}),
+                format!("Review: {instructions}"),
+            ),
+        };
+        self.own_sends += 1;
+        let n = self.own_sends;
+        let ids = SendIds {
+            message_id: scoped(&self.options.id_scope, &format!("user-{n}")),
+            turn_id: scoped(&self.options.id_scope, &format!("turn-{n}")),
+        };
+        self.waiting.push_back(Waiting {
+            ids,
+            work: Work::Review {
+                target: native,
+                message: UserMessage {
+                    text,
+                    ..Default::default()
+                },
+            },
+            tracked: false,
+        });
+        let mut out = Vec::new();
+        self.pump(&mut out);
+        self.track(&mut out);
+        out.push(Effect::ActionResult {
+            token,
+            result: Ok(ActionReply::Result(ActionResult::Ok)),
+        });
+        Ok(out)
+    }
+
+    /// Name the thread (`thread/name/set`); Codex's `thread/name/updated`
+    /// then shows it as the title.
+    fn rename(&mut self, token: ActionToken, title: &str) -> Result<Vec<Effect>, DriverError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(DriverError::InvalidDecision(
+                "A session needs a name.".into(),
+            ));
+        }
+        let thread_id = self
+            .thread_id
+            .clone()
+            .ok_or_else(|| DriverError::InvalidDecision("Codex has no thread yet.".into()))?;
+        Ok(vec![self.call(
+            Call::Rename { token },
+            "thread/name/set",
+            json!({"threadId": thread_id, "name": title}),
+        )])
+    }
+
+    /// Copy this thread into a new chat: whole, or kept through the turn of
+    /// `at_item_id` (`thread/fork` `lastTurnId`, opened by the new chat).
+    fn fork(
+        &mut self,
+        token: ActionToken,
+        at_item_id: Option<&str>,
+    ) -> Result<Vec<Effect>, DriverError> {
+        let session_id = self
+            .thread_id
+            .clone()
+            .ok_or_else(|| DriverError::InvalidDecision("Codex has no thread yet.".into()))?;
+        let native_at = match at_item_id {
+            None => None,
+            Some(item_id) => Some(self.ledger.native_turn_of_item(item_id).ok_or_else(|| {
+                DriverError::InvalidDecision("Codex cannot fork from this item.".into())
+            })?),
+        };
+        Ok(vec![Effect::ActionResult {
+            token,
+            result: Ok(ActionReply::Spawn(SessionOrigin::Fork {
+                session_id,
+                native_at,
+            })),
+        }])
     }
 
     /// Approve a plan proposal: back to the working mode, and the message
@@ -1315,8 +1422,7 @@ impl CodexDriver {
                 }
                 out.push(self.call(Call::StartTurn(settings), "turn/start", params));
             }
-            Some(Work::Review { instructions, .. }) => {
-                let target = review_target(instructions.as_deref());
+            Some(Work::Review { target, .. }) => {
                 let params = json!({"threadId": thread_id, "target": target, "delivery": "inline"});
                 out.push(self.call(Call::StartTurn(Settings::default()), "review/start", params));
             }
@@ -1484,6 +1590,11 @@ impl CodexDriver {
                     self.open_failed("Codex returned no session id".into(), out);
                     return;
                 }
+                if self.options.fork.take().is_some() {
+                    // The copy is this chat's own thread now; show its history.
+                    self.options.resume = Some(id.clone());
+                    self.options.import_history = true;
+                }
                 self.opened(id, result, out);
             }
             Call::VerifyResumeScope => {
@@ -1609,6 +1720,13 @@ impl CodexDriver {
                     out.push(Effect::ControlComplete { message_id, error });
                 }
                 self.pump(out);
+            }
+            Call::Rename { token } => {
+                let result = match error {
+                    Some(error) => Err(format!("Codex did not rename the session: {error}")),
+                    None => Ok(ActionReply::Result(ActionResult::Ok)),
+                };
+                out.push(Effect::ActionResult { token, result });
             }
             Call::Revert { token, from } => {
                 let result = match error {
@@ -1762,6 +1880,19 @@ impl CodexDriver {
     }
 
     fn open_thread(&mut self) -> Effect {
+        // A chat made by a fork opens Codex's copy (codex-sessions:68).
+        if let Some(SessionOrigin::Fork {
+            session_id,
+            native_at,
+        }) = self.options.fork.clone()
+        {
+            let mut params = json!({"threadId": session_id});
+            if let Some(turn) = native_at {
+                params["lastTurnId"] = turn.into();
+            }
+            params["excludeTurns"] = true.into();
+            return self.call(Call::OpenThread, "thread/fork", params);
+        }
         let mut params = json!({"cwd": self.options.cwd});
         if let Some(note) = &self.options.workspace_instructions {
             params["developerInstructions"] = note.clone().into();
@@ -3032,6 +3163,9 @@ impl Driver for CodexDriver {
             // thread/revert; Codex has no way back from it (no redo).
             rewind: true,
             implement_plan: true,
+            review_targets: true,
+            rename: true,
+            fork: true,
             ..Default::default()
         }
     }
@@ -3223,6 +3357,9 @@ impl Driver for CodexDriver {
                 self.rewind(token, item_id, option_id)
             }
             ConversationAction::ImplementPlan { item_id } => self.implement_plan(token, item_id),
+            ConversationAction::Review { target } => self.review(token, target),
+            ConversationAction::Rename { title } => self.rename(token, title),
+            ConversationAction::Fork { at_item_id } => self.fork(token, at_item_id.as_deref()),
             _ => Err(DriverError::Unsupported("this action")),
         }
     }
@@ -4189,6 +4326,8 @@ fn rewind_options() -> Vec<RewindOption> {
 #[derive(Debug, Default)]
 struct Ledger {
     items: Vec<String>,
+    /// The driver's turn of each item shown.
+    item_turns: HashMap<String, String>,
     seen: HashSet<String>,
     /// Codex's turn ID for each of the driver's turns.
     native: HashMap<String, String>,
@@ -4200,6 +4339,9 @@ impl Ledger {
     fn note(&mut self, item: &Item) {
         if self.seen.insert(item.id.clone()) {
             self.items.push(item.id.clone());
+        }
+        if let Some(turn) = &item.turn_id {
+            self.item_turns.insert(item.id.clone(), turn.clone());
         }
         if let (ItemBody::UserMessage { .. }, Some(turn)) = (&item.body, &item.turn_id) {
             // A message steered into a running turn is not where it starts.
@@ -4247,6 +4389,11 @@ impl Ledger {
         }
     }
 
+    /// The Codex turn an item belongs to.
+    fn native_turn_of_item(&self, item_id: &str) -> Option<String> {
+        self.native.get(self.item_turns.get(item_id)?).cloned()
+    }
+
     /// The driver's turn for a Codex turn ID.
     fn turn_of(&self, native: &str) -> Option<String> {
         (!native.is_empty())
@@ -4271,6 +4418,7 @@ impl Ledger {
         let removed: Vec<String> = self.items.drain(from.min(self.items.len())..).collect();
         for id in &removed {
             self.seen.remove(id);
+            self.item_turns.remove(id);
         }
         self.openers
             .retain(|_, opener| !removed.contains(&opener.id));
