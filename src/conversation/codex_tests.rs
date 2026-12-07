@@ -9,6 +9,7 @@ const PATCH: &str = include_str!("../../tests/fixtures/conversation/live/codex-p
 const STATUS: &str = include_str!("../../tests/fixtures/conversation/live/codex-status.ndjson");
 const USAGE_LIMIT: &str =
     include_str!("../../tests/fixtures/conversation/live/codex-usage-limit.ndjson");
+const WEB: &str = include_str!("../../tests/fixtures/conversation/live/codex-web.ndjson");
 
 /// The frames Codex sent in a capture, for one method.
 fn incoming<'a>(recording: &'a str, method: &'a str) -> impl Iterator<Item = Value> + 'a {
@@ -1513,4 +1514,44 @@ fn given_sparse_rate_limit_updates_should_keep_both_windows_and_warn_before_the_
     let limited = replay.snapshot().session.rate_limit.unwrap();
     assert_eq!(limited.status, RateLimitStatus::Limited);
     assert_eq!(limited.utilization, Some(1.0));
+}
+
+#[test]
+fn given_web_search_results_should_list_each_hit_and_fall_back_to_the_opened_page() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    for mut frame in incoming(WEB, "item/completed") {
+        frame["params"]["threadId"] = json!(thread);
+        replay.feed(frame);
+    }
+    let searches: Vec<(String, Vec<WebResult>)> = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .filter_map(|item| match item.body {
+            ItemBody::WebSearch { query, results } => Some((query, results)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(searches.len(), 4);
+    assert_eq!(searches[0].0, "codex app-server docs");
+    assert_eq!(
+        searches[0].1,
+        [
+            WebResult {
+                title: "Codex app-server docs".into(),
+                url: "https://example.com/docs".into(),
+            },
+            WebResult {
+                title: "Guide".into(),
+                url: "https://example.org/guide".into(),
+            },
+        ]
+    );
+    // Opening a page: the page is the result.
+    assert_eq!(searches[1].1[0].url, "https://example.com/docs");
+    assert_eq!(searches[2].0, "'JSON-RPC' in https://example.com/docs");
+    // A hosted search returns no hits.
+    assert!(searches[3].1.is_empty());
 }

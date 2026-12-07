@@ -3127,18 +3127,32 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
             .find(|q| !q.is_empty())
             .unwrap_or("")
             .to_owned();
+            // Standalone search returns its hits as opaque objects with a
+            // `url` (and usually a `title`); a hosted search or page visit
+            // has none, so the page it opened stands in.
+            let mut results: Vec<WebResult> = native["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|hit| {
+                    let url = str_at(hit, "url");
+                    (!url.is_empty()).then(|| {
+                        let title = str_at(hit, "title").trim();
+                        WebResult {
+                            title: if title.is_empty() { url } else { title }.to_owned(),
+                            url: url.to_owned(),
+                        }
+                    })
+                })
+                .collect();
             let url = str_at(action, "url");
-            ItemBody::WebSearch {
-                query,
-                results: if url.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![WebResult {
-                        title: url.to_owned(),
-                        url: url.to_owned(),
-                    }]
-                },
+            if results.is_empty() && !url.is_empty() {
+                results.push(WebResult {
+                    title: url.to_owned(),
+                    url: url.to_owned(),
+                });
             }
+            ItemBody::WebSearch { query, results }
         }
         "imageView" => tool(
             "view_image",
