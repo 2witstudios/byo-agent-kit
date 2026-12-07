@@ -34,6 +34,7 @@ use std::collections::{HashMap, VecDeque};
 use serde_json::{Value, json};
 
 use super::PreparedAttachment;
+use super::acp_form::Form;
 use super::driver::{
     ClientInfo, GoalCommand, NativeSession, Turns, content_text, native_goal, pretty, scoped,
     slash_command, str_at,
@@ -215,6 +216,8 @@ struct Pending {
     method: String,
     params: Value,
     request: RuntimeRequest,
+    /// An MCP server's own form, answered as typed content.
+    form: Option<Form>,
 }
 
 /// Where a notification came from.
@@ -250,6 +253,9 @@ pub struct CodexDriver {
     /// Why the turn that is ending failed, from Codex's own error kind.
     failure: Option<FailureKind>,
     limit_reset_at_ms: Option<i64>,
+    /// The account's usage limit, merged from Codex's sparse updates.
+    limits: Limits,
+    limits_reported: bool,
     next_id: u64,
     next_read: u64,
     calls: HashMap<String, Call>,
@@ -320,6 +326,8 @@ impl CodexDriver {
             interrupt_sent: false,
             failure: None,
             limit_reset_at_ms: None,
+            limits: Limits::default(),
+            limits_reported: false,
             next_id: 0,
             next_read: 0,
             calls: HashMap::new(),
@@ -358,10 +366,20 @@ impl CodexDriver {
             .and_then(|settings| settings.model.as_deref())
             .or(self.current_model.as_deref());
         self.held.model = (next_model != Some(model)).then(|| model.to_owned());
+        // A staged effort the new model does not take is dropped (EFF-D):
+        // the turn then carries what the thread and the new model agree on.
+        if let (Some(effort), Some(info)) = (
+            &self.held.effort,
+            self.models.iter().find(|info| info.id == model),
+        ) && !info.efforts.contains(effort)
+        {
+            self.held.effort = None;
+        }
         let mut out = vec![self.session(SessionInfoUpdate {
             current_model: Some(model.to_owned()),
             // The effort list follows the selected model at once.
             efforts: Some(self.effort_options()),
+            current_effort: self.next_effort(Some(model), self.held.effort.as_ref()),
             ..Default::default()
         })];
         self.capabilities_event(&before, &mut out);
@@ -956,11 +974,8 @@ impl CodexDriver {
                 out.push(self.call(Call::StartTurn(settings), "turn/start", params));
             }
             Some(Work::Review { instructions, .. }) => {
-                let target = match instructions {
-                    Some(instructions) => json!({"type": "custom", "instructions": instructions}),
-                    None => json!({"type": "uncommittedChanges"}),
-                };
-                let params = json!({"threadId": thread_id, "target": target});
+                let target = review_target(instructions.as_deref());
+                let params = json!({"threadId": thread_id, "target": target, "delivery": "inline"});
                 out.push(self.call(Call::StartTurn(Settings::default()), "review/start", params));
             }
             Some(Work::Compact(_)) => {
@@ -1154,13 +1169,13 @@ impl CodexDriver {
                 let result = match (error, result["data"].as_array()) {
                     (Some(error), _) => Err(error),
                     (None, None) => Err("Codex returned an invalid thread list.".into()),
-                    (None, Some(threads)) => Ok(threads
-                        .iter()
-                        .filter(|thread| {
+                    (None, Some(threads)) => {
+                        Ok(latest_per_thread(threads.iter().filter(|thread| {
                             thread["parentThreadId"].is_null()
                                 && thread["agentRole"].is_null()
                                 && thread["ephemeral"].as_bool() != Some(true)
-                        })
+                        }))
+                        .into_iter()
                         .filter_map(|thread| {
                             Some(NativeSession {
                                 id: thread["id"].as_str()?.to_owned(),
@@ -1173,7 +1188,8 @@ impl CodexDriver {
                                     .to_owned(),
                             })
                         })
-                        .collect()),
+                        .collect())
+                    }
                 };
                 out.push(Effect::NativeSessions { request_id, result });
             }
@@ -1620,8 +1636,8 @@ impl CodexDriver {
             },
             SessionCommand {
                 name: "review".into(),
-                description: "Review the current changes".into(),
-                argument_hint: Some("[instructions]".into()),
+                description: "Review uncommitted changes, a base branch, a commit, or with your own instructions".into(),
+                argument_hint: Some("[base <branch> | commit <sha> | instructions]".into()),
                 kind: CommandKind::Command,
             },
         ];
@@ -1739,13 +1755,16 @@ impl CodexDriver {
                 }
             }
             Read::RateLimits => {
-                if let Some(limit) = rate_limit(&result["rateLimits"]) {
-                    self.limit_reset_at_ms = limit.resets_at_ms;
-                    out.push(self.session(SessionInfoUpdate {
-                        rate_limit: Some(limit),
-                        ..Default::default()
-                    }));
-                }
+                // The multi-bucket view names the account's own limit; the
+                // single snapshot is its backward-compatible copy.
+                let own = &result["rateLimitsByLimitId"]["codex"];
+                let snapshot = if own.is_object() {
+                    own
+                } else {
+                    &result["rateLimits"]
+                };
+                self.limits = Limits::default();
+                self.merge_limits(snapshot, out);
             }
             Read::Mcp => {
                 for server in result["data"].as_array().into_iter().flatten() {
@@ -1770,6 +1789,23 @@ impl CodexDriver {
                 }));
             }
         }
+    }
+
+    /// Merge a usage-limit snapshot and report the limit when it changed.
+    fn merge_limits(&mut self, snapshot: &Value, out: &mut Vec<Effect>) {
+        let before = self.limits.clone();
+        if !self.limits.merge(snapshot) || (self.limits == before && self.limits_reported) {
+            return;
+        }
+        let Some(limit) = self.limits.rate_limit() else {
+            return;
+        };
+        self.limits_reported = true;
+        self.limit_reset_at_ms = limit.resets_at_ms;
+        out.push(self.session(SessionInfoUpdate {
+            rate_limit: Some(limit),
+            ..Default::default()
+        }));
     }
 
     fn set_mcp(&mut self, name: &str, status: McpServerStatus) {
@@ -2059,15 +2095,7 @@ impl CodexDriver {
                     ..Default::default()
                 }));
             }
-            "account/rateLimits/updated" => {
-                if let Some(limit) = rate_limit(&params["rateLimits"]) {
-                    self.limit_reset_at_ms = limit.resets_at_ms;
-                    out.push(self.session(SessionInfoUpdate {
-                        rate_limit: Some(limit),
-                        ..Default::default()
-                    }));
-                }
-            }
+            "account/rateLimits/updated" => self.merge_limits(&params["rateLimits"], out),
             "account/updated" => {
                 let mode = str_at(params, "authMode");
                 if !mode.is_empty() {
@@ -2246,16 +2274,10 @@ impl CodexDriver {
                 ],
                 Vec::new(),
             ),
-            "mcpServer/elicitation/request" => (
-                RequestKind::Tool,
-                "A connected tool is asking for input".to_owned(),
-                str_at(params, "message").to_owned(),
-                vec![
-                    option("decline", "Decline", OptionKind::Deny),
-                    option("cancel", "Cancel", OptionKind::Cancel),
-                ],
-                Vec::new(),
-            ),
+            "mcpServer/elicitation/request" => {
+                self.elicitation(rpc_id, params, out);
+                return;
+            }
             "execCommandApproval" => (
                 RequestKind::Command,
                 "Run a command".to_owned(),
@@ -2300,6 +2322,18 @@ impl CodexDriver {
             server: None,
             url: None,
         };
+        self.hold_request(rpc_id, method, params, request, None, out);
+    }
+
+    fn hold_request(
+        &mut self,
+        rpc_id: Value,
+        method: &str,
+        params: &Value,
+        request: RuntimeRequest,
+        form: Option<Form>,
+        out: &mut Vec<Effect>,
+    ) {
         out.push(Effect::event(Event::Request {
             request: request.clone(),
         }));
@@ -2310,7 +2344,124 @@ impl CodexDriver {
                 method: method.to_owned(),
                 params: params.clone(),
                 request,
+                form,
             },
+        );
+    }
+
+    /// An MCP elicitation. Codex asks to run an MCP tool this way
+    /// (`_meta.codex_approval_kind: "mcp_tool_call"`, with the scopes it can
+    /// remember in `persist`); a server asks for a form or to open a link.
+    fn elicitation(&mut self, rpc_id: Value, params: &Value, out: &mut Vec<Effect>) {
+        let option = |id: &str, label: &str, kind| RequestOption {
+            id: id.into(),
+            label: label.into(),
+            kind,
+        };
+        let server = str_at(params, "serverName");
+        let message = str_at(params, "message");
+        let meta = &params["_meta"];
+        let mut form = None;
+        let (kind, title, detail, options, questions) =
+            if meta["codex_approval_kind"] == "mcp_tool_call" {
+                let persist: Vec<&str> = meta["persist"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let mut options = vec![option("accept", "Allow once", OptionKind::AllowOnce)];
+                if persist.contains(&"session") {
+                    options.push(option(
+                        "accept-session",
+                        "Allow for this session",
+                        OptionKind::AllowSession,
+                    ));
+                }
+                if persist.contains(&"always") {
+                    options.push(option(
+                        "accept-always",
+                        "Always allow",
+                        OptionKind::AllowAlways,
+                    ));
+                }
+                options.push(option("decline", "Deny", OptionKind::Deny));
+                options.push(option("cancel", "Deny and stop", OptionKind::Cancel));
+                let tool = str_at(meta, "tool_name");
+                let arguments = &meta["tool_params"];
+                let has_arguments = arguments.as_object().is_some_and(|args| !args.is_empty());
+                (
+                    RequestKind::Tool,
+                    if tool.is_empty() {
+                        format!("Run a {server} tool")
+                    } else {
+                        format!("Run the {server} tool {tool}")
+                    },
+                    if has_arguments {
+                        pretty(arguments)
+                    } else {
+                        message.to_owned()
+                    },
+                    options,
+                    Vec::new(),
+                )
+            } else if params["mode"] == "url" {
+                (
+                    RequestKind::Tool,
+                    format!("{server} asks you to open a link"),
+                    message.to_owned(),
+                    vec![
+                        option("accept", "Done", OptionKind::AllowOnce),
+                        option("decline", "Decline", OptionKind::Deny),
+                        option("cancel", "Cancel", OptionKind::Cancel),
+                    ],
+                    Vec::new(),
+                )
+            } else if let Some(parsed) = Form::parse(params) {
+                let questions = parsed.questions();
+                form = Some(parsed);
+                (
+                    RequestKind::Question,
+                    message.to_owned(),
+                    String::new(),
+                    Vec::new(),
+                    questions,
+                )
+            } else {
+                // A form the question cards cannot hold: it can only be declined.
+                (
+                    RequestKind::Tool,
+                    format!("{server} is asking for input"),
+                    message.to_owned(),
+                    vec![
+                        option("decline", "Decline", OptionKind::Deny),
+                        option("cancel", "Cancel", OptionKind::Cancel),
+                    ],
+                    Vec::new(),
+                )
+            };
+        let request = RuntimeRequest {
+            id: scoped(&self.options.id_scope, &request_key(&rpc_id)),
+            turn_id: self.turn(),
+            item_id: None,
+            kind,
+            title,
+            detail,
+            options,
+            questions,
+            status: RequestStatus::Pending,
+            server: (!server.is_empty()).then(|| server.to_owned()),
+            url: Some(str_at(params, "url"))
+                .filter(|url| params["mode"] == "url" && !url.is_empty())
+                .map(str::to_owned),
+        };
+        self.hold_request(
+            rpc_id,
+            "mcpServer/elicitation/request",
+            params,
+            request,
+            form,
+            out,
         );
     }
 }
@@ -2412,12 +2563,12 @@ impl Driver for CodexDriver {
     }
 
     fn start(&mut self) -> Vec<Effect> {
-        let mut params = json!({
+        // `collaborationMode` (Plan) and the per-turn settings this driver
+        // sends are experimental fields: Codex ignores them without this.
+        let params = json!({
             "clientInfo": self.client_info,
+            "capabilities": {"experimentalApi": true},
         });
-        if self.options.permission == PermissionMode::Plan {
-            params["capabilities"] = json!({"experimentalApi": true});
-        }
         vec![
             Effect::event(Event::Thread {
                 thread: self.thread.clone(),
@@ -2636,7 +2787,21 @@ impl Driver for CodexDriver {
                 "decline" => json!({"permissions": {}}),
                 scope => json!({"permissions": pending.params["permissions"], "scope": scope}),
             },
-            "mcpServer/elicitation/request" => json!({"action": option()?}),
+            "mcpServer/elicitation/request" => match (&pending.form, chosen) {
+                (Some(_), Some(action @ ("decline" | "cancel"))) => {
+                    json!({"action": action, "content": null})
+                }
+                (Some(form), _) => form.answer(decision)?,
+                (None, _) => match option()? {
+                    "accept-session" => {
+                        json!({"action": "accept", "content": null, "_meta": {"persist": "session"}})
+                    }
+                    "accept-always" => {
+                        json!({"action": "accept", "content": null, "_meta": {"persist": "always"}})
+                    }
+                    action => json!({"action": action, "content": null}),
+                },
+            },
             "execCommandApproval" | "applyPatchApproval" => match option()? {
                 "denied" => json!({"decision": {"denied": {
                     "rejection": decision.text.clone().unwrap_or_default(),
@@ -2789,6 +2954,56 @@ fn diagnostic_advisory(text: &str) -> bool {
     matches!((bytes.parse::<usize>(), budget.parse::<usize>()), (Ok(bytes), Ok(budget)) if bytes > budget && budget > 0)
 }
 
+/// The `review/start` target for `/review [arguments]`, as the TUI's review
+/// presets choose it: nothing reviews the uncommitted changes, `base
+/// <branch>` the changes against a branch, `commit <sha> [title]` one commit,
+/// and anything else is custom instructions.
+fn review_target(arguments: Option<&str>) -> Value {
+    let arguments = arguments.map(str::trim).unwrap_or("");
+    if arguments.is_empty() {
+        return json!({"type": "uncommittedChanges"});
+    }
+    let (word, rest) = arguments
+        .split_once(char::is_whitespace)
+        .map(|(word, rest)| (word, rest.trim()))
+        .unwrap_or((arguments, ""));
+    let (name, rest_name) = rest
+        .split_once(char::is_whitespace)
+        .map(|(name, rest)| (name, rest.trim()))
+        .unwrap_or((rest, ""));
+    match word.trim_start_matches("--") {
+        "base" | "branch" if !name.is_empty() && rest_name.is_empty() => {
+            json!({"type": "baseBranch", "branch": name})
+        }
+        "commit" if !name.is_empty() && name.chars().all(|c| c.is_ascii_hexdigit()) => {
+            let mut target = json!({"type": "commit", "sha": name});
+            if !rest_name.is_empty() {
+                target["title"] = rest_name.into();
+            }
+            target
+        }
+        "uncommitted" if rest.is_empty() => json!({"type": "uncommittedChanges"}),
+        _ => json!({"type": "custom", "instructions": arguments}),
+    }
+}
+
+/// One entry per thread id, the most recently updated, where it first
+/// appears. After `thread/revert` Codex 0.173 lists both the new rollout and
+/// the stale one under the same id.
+fn latest_per_thread<'a>(threads: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
+    let mut kept: Vec<&Value> = Vec::new();
+    for thread in threads {
+        match kept.iter_mut().find(|seen| seen["id"] == thread["id"]) {
+            Some(seen) if thread["updatedAt"].as_i64() > seen["updatedAt"].as_i64() => {
+                *seen = thread;
+            }
+            Some(_) => {}
+            None => kept.push(thread),
+        }
+    }
+    kept
+}
+
 fn id_key(id: &Value) -> Option<String> {
     match id {
         Value::Number(n) => Some(n.to_string()),
@@ -2840,30 +3055,80 @@ fn usage(token_usage: &Value) -> Usage {
     }
 }
 
-/// Codex reports the primary window for the active account limit.
-fn rate_limit(limits: &Value) -> Option<RateLimit> {
-    if !limits.is_object() {
-        return None;
+/// One Codex usage window as last reported (`RateLimitWindow`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LimitWindow {
+    used_percent: f64,
+    window_mins: Option<i64>,
+    resets_at_ms: Option<i64>,
+}
+
+impl LimitWindow {
+    fn parse(window: &Value) -> Option<Self> {
+        Some(Self {
+            used_percent: window["usedPercent"].as_f64()?,
+            window_mins: window["windowDurationMins"].as_i64(),
+            resets_at_ms: window["resetsAt"]
+                .as_i64()
+                .and_then(|s| s.checked_mul(1000)),
+        })
     }
-    let primary = &limits["primary"];
-    let reached = !limits["rateLimitReachedType"].is_null();
-    let used = primary["usedPercent"].as_f64();
-    if used.is_none() && !reached {
-        return None;
+}
+
+/// The account's own (`codex`) usage limit, merged from Codex's sparse
+/// updates: a window Codex leaves null keeps its last value, and a snapshot
+/// for another bucket (`premium`, …) is not this account's limit.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Limits {
+    primary: Option<LimitWindow>,
+    secondary: Option<LimitWindow>,
+    reached: bool,
+}
+
+impl Limits {
+    /// Merge one `RateLimitSnapshot`; false when it was not this account's.
+    fn merge(&mut self, snapshot: &Value) -> bool {
+        if !snapshot.is_object() {
+            return false;
+        }
+        let id = str_at(snapshot, "limitId");
+        if !id.is_empty() && id != "codex" {
+            return false;
+        }
+        let primary = LimitWindow::parse(&snapshot["primary"]);
+        let secondary = LimitWindow::parse(&snapshot["secondary"]);
+        let reached = !snapshot["rateLimitReachedType"].is_null();
+        if primary.is_some() || secondary.is_some() || reached {
+            // A fresh reading says whether the limit is reached now.
+            self.reached = reached;
+        }
+        self.primary = primary.or(self.primary);
+        self.secondary = secondary.or(self.secondary);
+        true
     }
-    let status = match used {
-        _ if reached => RateLimitStatus::Limited,
-        Some(used) if used >= 100.0 => RateLimitStatus::Limited,
-        Some(used) if used >= RATE_LIMIT_WARNING_PERCENT => RateLimitStatus::Warning,
-        _ => RateLimitStatus::Ok,
-    };
-    Some(RateLimit {
-        status,
-        utilization: used.map(|u| (u / 100.0).clamp(0.0, 1.0)),
-        resets_at_ms: primary["resetsAt"]
-            .as_i64()
-            .and_then(|s| s.checked_mul(1000)),
-    })
+
+    /// The fullest window decides the status and the reset time.
+    fn rate_limit(&self) -> Option<RateLimit> {
+        let fullest = [self.primary, self.secondary]
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
+        if fullest.is_none() && !self.reached {
+            return None;
+        }
+        let used = fullest.map(|w| w.used_percent);
+        let status = match used {
+            _ if self.reached => RateLimitStatus::Limited,
+            Some(used) if used >= 100.0 => RateLimitStatus::Limited,
+            Some(used) if used >= RATE_LIMIT_WARNING_PERCENT => RateLimitStatus::Warning,
+            _ => RateLimitStatus::Ok,
+        };
+        Some(RateLimit {
+            status,
+            utilization: used.map(|u| (u / 100.0).clamp(0.0, 1.0)),
+            resets_at_ms: fullest.and_then(|w| w.resets_at_ms),
+        })
+    }
 }
 
 /// Codex's error kind is a bare name, or an object keyed by the name.
@@ -3195,19 +3460,34 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
             .find(|q| !q.is_empty())
             .unwrap_or("")
             .to_owned();
+            // Standalone search returns its hits as opaque objects with a
+            // `url` (and usually a `title`); a hosted search or page visit
+            // has none, so the page it opened stands in.
+            let mut results: Vec<WebResult> = native["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|hit| {
+                    let url = str_at(hit, "url");
+                    (!url.is_empty()).then(|| {
+                        let title = str_at(hit, "title").trim();
+                        WebResult {
+                            title: if title.is_empty() { url } else { title }.to_owned(),
+                            url: url.to_owned(),
+                            snippet: None,
+                        }
+                    })
+                })
+                .collect();
             let url = str_at(action, "url");
-            ItemBody::WebSearch {
-                query,
-                results: if url.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![WebResult {
-                        title: url.to_owned(),
-                        url: url.to_owned(),
-                        snippet: None,
-                    }]
-                },
+            if results.is_empty() && !url.is_empty() {
+                results.push(WebResult {
+                    title: url.to_owned(),
+                    url: url.to_owned(),
+                    snippet: None,
+                });
             }
+            ItemBody::WebSearch { query, results }
         }
         "imageView" => tool(
             "view_image",
@@ -3229,6 +3509,22 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
                 String::new(),
                 String::new(),
             )
+        }
+        // The image is saved under $CODEX_HOME/generated_images; when that
+        // write fails Codex leaves savedPath null and the inline base64
+        // result is the only copy. An attachment-store `fileId` has neither.
+        "imageGeneration" => {
+            let non_empty = |key| Some(str_at(native, key)).filter(|v| !v.is_empty());
+            let path = non_empty("savedPath").map(str::to_owned);
+            ItemBody::GeneratedImage {
+                data_base64: path
+                    .is_none()
+                    .then(|| non_empty("result").map(|r| r.trim().to_owned()))
+                    .flatten(),
+                path,
+                prompt: None,
+                revised_prompt: non_empty("revisedPrompt").map(str::to_owned),
+            }
         }
         "contextCompaction" => ItemBody::Compaction { summary: None },
         "enteredReviewMode" | "exitedReviewMode" => ItemBody::Notice {

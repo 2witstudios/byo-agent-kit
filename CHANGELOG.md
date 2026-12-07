@@ -12,6 +12,7 @@
 - `NativeSession` is now serializable, and a `list_sessions` action returns what `Driver::list_sessions` reports. The ACP and Codex drivers report `Capabilities::list_sessions`.
 - Add transcript items for hooks, denied permissions, turn diffs, generated images and plan proposals. Subagent progress, reasoning summaries, per-message rewind choices, file diagnostics, web result snippets and the MCP server behind an elicitation are new fields.
 - Add `SessionInfo::rewind_options` and `background_tasks`.
+- Show Codex generated images as `GeneratedImage` items with the saved file and the revised prompt. When Codex could not save the file, `data_base64` carries the image inline; a host should keep it as its own copy and strip it before sharing the snapshot.
 - OpenCode over ACP (tested on 2.1.3):
   - Questions are asked as form questions. The driver declares `elicitation.form`, offers each question's own answer and leaves skipped questions out of the reply.
   - Subagents appear as `Subagent` items with live progress. Their replies and tools nest under the subagent through `parent_item_id`, with or without OpenCode's child-session updates.
