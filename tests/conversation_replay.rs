@@ -151,6 +151,14 @@ impl Replay {
                     "version": env!("CARGO_PKG_VERSION"),
                 });
             }
+            if expected["method"] == "initialize"
+                && let Some(capabilities) = expected.pointer_mut("/params/clientCapabilities")
+                && capabilities.get("terminal").is_some()
+            {
+                // ACP client capabilities declared since the capture: form
+                // questions (OpenCode asks no question without it).
+                capabilities["elicitation"] = json!({"form": {}});
+            }
             assert_eq!(
                 written, expected,
                 "the driver sent a different frame than the recorded client"

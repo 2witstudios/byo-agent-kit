@@ -1980,7 +1980,7 @@ impl Driver for AcpDriver {
             streaming: true,
             interrupt: true,
             approvals: true,
-            questions: self.options.require_exact_resume,
+            questions: true,
             resume: self.can_load,
             set_model: self.model_control.is_some(),
             set_mode: self.mode_control.is_some(),
@@ -1998,17 +1998,18 @@ impl Driver for AcpDriver {
     }
 
     fn start(&mut self) -> Vec<Effect> {
-        let mut params = json!({
+        let params = json!({
             "protocolVersion": 1,
             "clientCapabilities": {
                 "fs": {"readTextFile": false, "writeTextFile": false},
                 "terminal": false,
+                // OpenCode asks its question tool's questions only of a
+                // client that declares form elicitation; otherwise it
+                // cancels them and tells the model to guess.
+                "elicitation": {"form": {}},
             },
             "clientInfo": self.client_info,
         });
-        if self.options.require_exact_resume {
-            params["clientCapabilities"]["elicitation"] = json!({"form": {}});
-        }
         vec![
             Effect::event(Event::Thread {
                 thread: self.thread.clone(),
@@ -2055,9 +2056,7 @@ impl Driver for AcpDriver {
         let mut out = Vec::new();
         match (frame.get("method").and_then(Value::as_str), frame.get("id")) {
             (Some("session/request_permission"), Some(_)) => self.permission(frame, &mut out),
-            (Some("elicitation/create"), Some(_)) if self.options.require_exact_resume => {
-                self.elicit(frame, &mut out)
-            }
+            (Some("elicitation/create"), Some(_)) => self.elicit(frame, &mut out),
             (Some(_), Some(id)) => out.push(Effect::Write(json!({
                 "jsonrpc": "2.0",
                 "id": id,
