@@ -1358,6 +1358,44 @@ fn fork(replay: &mut Replay, at: Option<&str>) -> Result<SessionOrigin, String> 
 }
 
 #[test]
+fn given_a_fork_at_one_block_of_a_reply_should_cut_at_that_blocks_own_record() {
+    // given: one API message Claude recorded as three records
+    // (`claude-background` 72 thinking, 83 and 92 Bash calls)
+    let mut replay = Replay::play(BACKGROUND);
+    let session = replay.snapshot().thread.native_session_id.clone().unwrap();
+    let reasoning = "s:msg_011ChmhhuQBeW4jBMxMfNkv2:0";
+    assert!(
+        replay
+            .snapshot()
+            .items
+            .iter()
+            .any(|item| item.id == reasoning),
+        "the thinking block is shown"
+    );
+    let at = |uuid: &str| {
+        Ok(SessionOrigin::Fork {
+            session_id: session.clone(),
+            native_at: Some(uuid.to_owned()),
+        })
+    };
+
+    // then: the thinking's own record, not the message's last one
+    assert_eq!(
+        fork(&mut replay, Some(reasoning)),
+        at("c060f0ac-4afe-4822-965f-a32f1d5ccd27")
+    );
+    // and a tool call at its own record, as before
+    let first_call = lines(BACKGROUND)[82]["frame"]["uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        fork(&mut replay, Some("s:toolu_018SMDAajCRUXWQnDYpysi4W")),
+        at(&first_call)
+    );
+}
+
+#[test]
 fn given_a_fork_should_cut_where_the_person_asked() {
     // given: two turns of `claude-rewind` (to line 156)
     let mut replay = Replay::new(REWIND, options());
