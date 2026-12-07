@@ -12,6 +12,20 @@
 - `NativeSession` is now serializable, and a `list_sessions` action returns what `Driver::list_sessions` reports. The ACP and Codex drivers report `Capabilities::list_sessions`.
 - Add transcript items for hooks, denied permissions, turn diffs, generated images and plan proposals. Subagent progress, reasoning summaries, per-message rewind choices, file diagnostics, web result snippets and the MCP server behind an elicitation are new fields.
 - Add `SessionInfo::rewind_options` and `background_tasks`.
+- Claude Code: change the reasoning effort for the next turn. The driver shows the levels the current model offers and the effort Claude Code actually applied, including when Claude Code lowers it for a model.
+- Claude Code: change the output style, and turn fast mode on or off on models that have it. When fast mode is unavailable, its description says why.
+- Claude Code: `SessionInfo::mode_cycle` follows Claude Code's Shift+Tab order. Bypass permissions is included only when the session was launched with it, and auto only when Claude Code reports auto mode.
+- Claude Code: rewind restores the files Claude edited, rewinds the conversation, or does both. Each message offers rewind once its turn ends. Fork opens a copy of the session, cut before a message of yours or after one of Claude's. File checkpoints are turned on at launch.
+- Claude Code: list, stop and inspect background tasks. Show the context breakdown, subagent progress, hook output, denied tool calls and every rate-limit window Claude Code reports.
+- Claude Code: show API retries, overload and compaction as activity. An API error Claude Code reports in place of a reply is shown as an error notice instead of an agent message.
+- Claude Code: show the session title Claude Code generates, ask for one after the first turn when there is none, and rename the session.
+- Claude Code: reconnect an MCP server, or start its sign-in and get the URL to open. Answer MCP server questions (elicitation) as forms or pages to open. A form the question card cannot show is declined with a notice.
+- Claude Code: `claude::sessions` lists Claude Code's saved sessions for a folder from its transcripts on disk, newest first, each with its title.
+- Forms answered through the question card accept number and integer fields as typed text, checked against the field's minimum and maximum.
+
+### Changed
+
+- Claude Code: every message carries its ID as `uuid`, so Claude Code keeps it as the record's ID for rewind.
 
 ## [0.1.0-alpha.2] · 2026-12-04
 

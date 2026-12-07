@@ -73,7 +73,25 @@ impl Replay {
                 | Effect::NativeGoalRead { .. }
                 | Effect::NativeHistory { .. }
                 | Effect::ActionResult { .. } => {}
-                Effect::Write(frame) => {
+                Effect::Write(mut frame) => {
+                    if self.driver.kind() == DriverKind::Claude {
+                        // These captures predate the message `uuid` Claude
+                        // now gets with every message (rewind goes back to
+                        // it), and the settings read-backs and AI title the
+                        // driver asks for by itself.
+                        if frame["type"] == "user" && frame.get("priority").is_none() {
+                            frame.as_object_mut().unwrap().remove("uuid");
+                        }
+                        if frame["type"] == "control_request"
+                            && matches!(
+                                frame["request"]["subtype"].as_str(),
+                                Some("get_settings" | "generate_session_title")
+                            )
+                        {
+                            self.writes.push(frame);
+                            continue;
+                        }
+                    }
                     self.writes.push(frame.clone());
                     self.unmatched.push_back(frame);
                 }
@@ -776,7 +794,7 @@ fn given_codex_error_kinds_should_tell_a_usage_limit_from_a_sign_in_failure() {
 /// by a scripted client rather than the drivers: see `live/README.md`. They
 /// hold requests today's drivers do not send yet, so they are checked for
 /// shape and scrubbing and folded through the drivers, not replayed exactly.
-const LIVE: [(&str, DriverKind, &str); 27] = [
+const LIVE: [(&str, DriverKind, &str); 28] = [
     (
         "claude-startup",
         DriverKind::Claude,
@@ -826,6 +844,11 @@ const LIVE: [(&str, DriverKind, &str); 27] = [
         "claude-rewind-off",
         DriverKind::Claude,
         include_str!("fixtures/conversation/live/claude-rewind-off.ndjson"),
+    ),
+    (
+        "claude-rewind-settings",
+        DriverKind::Claude,
+        include_str!("fixtures/conversation/live/claude-rewind-settings.ndjson"),
     ),
     (
         "claude-sessions",
@@ -985,13 +1008,21 @@ fn given_the_live_captures_should_fold_through_todays_drivers_to_a_reply() {
         }
 
         // then
-        if !text.lines().any(|line| line.starts_with(r#"{"call":"send""#)) {
+        if !text
+            .lines()
+            .any(|line| line.starts_with(r#"{"call":"send""#))
+        {
             continue; // a capture of controls only, with no turn
         }
-        let replied =
-            conversation.snapshot().items.iter().any(
-                |i| matches!(&i.body, ItemBody::AssistantMessage { text } if !text.is_empty()),
-            );
+        // An API failure Claude reports in place of a reply is an error
+        // notice (`claude-errors`).
+        let replied = conversation.snapshot().items.iter().any(|i| match &i.body {
+            ItemBody::AssistantMessage { text } => !text.is_empty(),
+            ItemBody::Notice { level, text } => {
+                *level == byo_agent_kit::NoticeLevel::Error && text.starts_with("API Error")
+            }
+            _ => false,
+        });
         assert!(replied, "{name} folds to no reply from the agent");
     }
 }

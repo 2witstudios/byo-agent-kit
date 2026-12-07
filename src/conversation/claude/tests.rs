@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::conversation::{Attachment, Conversation, Mention, Snapshot};
+use crate::conversation::{Attachment, Conversation, Mention, Snapshot, SubagentProgress};
 
 const STARTUP: &str =
     include_str!("../../../tests/fixtures/conversation/live/claude-startup.ndjson");
@@ -73,6 +73,7 @@ struct Live {
     script: VecDeque<Value>,
     sends: usize,
     now_ms: i64,
+    housekeeping: Vec<Value>,
 }
 
 impl Live {
@@ -99,6 +100,7 @@ impl Live {
             script: lines(fixture).into(),
             sends: 0,
             now_ms: 1_000,
+            housekeeping: Vec::new(),
         };
         live.absorb(started);
         live
@@ -114,7 +116,23 @@ impl Live {
                 | Effect::NativeGoalRead { .. }
                 | Effect::NativeHistory { .. }
                 | Effect::ActionResult { .. } => {}
-                Effect::Write(frame) => {
+                Effect::Write(mut frame) => {
+                    // The recorded client sent a message's `uuid` only with
+                    // a `priority`; this driver always sends it.
+                    if frame["type"] == "user" && frame.get("priority").is_none() {
+                        frame.as_object_mut().unwrap().remove("uuid");
+                    }
+                    // Settings read-backs and the AI title, which the
+                    // recorded client did not ask for (`parity_tests`).
+                    if frame["type"] == "control_request"
+                        && matches!(
+                            frame["request"]["subtype"].as_str(),
+                            Some("get_settings" | "generate_session_title")
+                        )
+                    {
+                        self.housekeeping.push(frame);
+                        continue;
+                    }
                     self.writes.push(frame.clone());
                     if let Some(at) = self.deferred.iter().position(|d| *d == frame) {
                         assert!(
@@ -353,14 +371,24 @@ fn decode64(text: &str) -> Vec<u8> {
     out
 }
 
+/// Frames written, leaving out the settings read-backs and the AI title the
+/// driver asks for by itself (see `asks`).
 fn writes(effects: &[Effect]) -> Vec<&Value> {
     effects
         .iter()
         .filter_map(|e| match e {
-            Effect::Write(frame) => Some(frame),
+            Effect::Write(frame) if !housekeeping(frame) => Some(frame),
             _ => None,
         })
         .collect()
+}
+
+fn housekeeping(frame: &Value) -> bool {
+    frame["type"] == "control_request"
+        && matches!(
+            frame["request"]["subtype"].as_str(),
+            Some("get_settings" | "generate_session_title")
+        )
 }
 
 fn session_updates(events: &[Event]) -> Vec<&SessionInfoUpdate> {
@@ -840,11 +868,14 @@ fn given_a_compact_request_should_send_claudes_own_command_as_a_turn_and_show_a_
     let effects = driver.compact().unwrap();
 
     // then
+    let written = writes(&effects);
+    assert_eq!(written.len(), 1);
+    let mut sent = written[0].clone();
+    assert!(sent["uuid"].is_string(), "every message carries its own ID");
+    sent.as_object_mut().unwrap().remove("uuid");
     assert_eq!(
-        writes(&effects),
-        [
-            &json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "/compact"}]}})
-        ]
+        sent,
+        json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "/compact"}]}})
     );
     let events = effect_events(effects);
     assert!(matches!(&events[0], Event::TurnStarted { .. }));
@@ -1440,8 +1471,14 @@ fn given_the_tools_capture_should_show_hunks_a_nested_subagent_and_the_agents_ow
         ItemBody::Subagent {
             title: "Count functions in src/app.py".into(),
             agent: Some("general-purpose".into()),
-            progress: None,
-            duration_ms: None,
+            // CL-C: the latest `task_progress` (`claude-tools:232`).
+            progress: Some(SubagentProgress {
+                tokens: Some(29_869),
+                tool_uses: Some(1),
+                last_tool: Some("Read".into()),
+                summary: None,
+            }),
+            duration_ms: Some(3_355),
         }
     );
     assert_eq!(agent.status, ItemStatus::Completed);
