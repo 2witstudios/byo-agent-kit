@@ -2401,6 +2401,21 @@ impl CodexDriver {
                     out.push(self.notice(id, NoticeLevel::Warning, text, parent));
                 }
             }
+            "turn/diff/updated" if parent.is_none() => {
+                // The turn's whole diff so far; it may arrive after the turn.
+                let native = str_at(params, "turnId");
+                if let Some(turn) = self.ledger.turn_of(native).or_else(|| self.turn()) {
+                    let item = Item::new(
+                        format!("turn-diff:{turn}"),
+                        Some(turn),
+                        ItemStatus::Completed,
+                        ItemBody::TurnDiff {
+                            changes: turn_diff(str_at(params, "diff")),
+                        },
+                    );
+                    out.push(Effect::event(Event::Item { item }));
+                }
+            }
             "thread/settings/updated" if parent.is_none() => {
                 self.thread_settings(&params["threadSettings"], out);
             }
@@ -3710,6 +3725,65 @@ fn whole_file(content: &str, mark: char) -> Vec<Hunk> {
     }]
 }
 
+/// Each file of a turn's git diff (`turn/diff/updated`), split at its
+/// `diff --git` header so one file's headers stay out of another's hunks.
+fn turn_diff(diff: &str) -> Vec<FileChange> {
+    let mut sections: Vec<Vec<&str>> = Vec::new();
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") || sections.is_empty() {
+            sections.push(Vec::new());
+        }
+        sections.last_mut().expect("pushed above").push(line);
+    }
+    sections
+        .into_iter()
+        .filter_map(|lines| {
+            let body_at = lines
+                .iter()
+                .position(|line| line.starts_with("@@ "))
+                .unwrap_or(lines.len());
+            let header = &lines[..body_at];
+            let path_after = |prefix: &str| {
+                header.iter().find_map(|line| {
+                    let path = line.strip_prefix(prefix)?;
+                    (path != "/dev/null").then(|| {
+                        path.strip_prefix("a/")
+                            .or_else(|| path.strip_prefix("b/"))
+                            .unwrap_or(path)
+                            .to_owned()
+                    })
+                })
+            };
+            let path = path_after("+++ ")
+                .or_else(|| path_after("--- "))
+                .or_else(|| {
+                    let names = header.first()?.strip_prefix("diff --git a/")?;
+                    Some(names.split_once(" b/")?.1.to_owned())
+                })?;
+            let kind = if header.iter().any(|l| l.starts_with("new file mode")) {
+                FileChangeKind::Add
+            } else if header.iter().any(|l| l.starts_with("deleted file mode")) {
+                FileChangeKind::Delete
+            } else {
+                FileChangeKind::Modify
+            };
+            let hunks = parse_hunks(&lines[body_at..].join("\n"));
+            let diff = hunks
+                .iter()
+                .flat_map(|h| h.lines.iter())
+                .map(|l| format!("{l}\n"))
+                .collect();
+            Some(FileChange {
+                path,
+                kind,
+                diff,
+                hunks,
+                diagnostics: Vec::new(),
+            })
+        })
+        .collect()
+}
+
 /// The hunks of a unified diff, from each `@@ -a,b +c,d @@` header.
 fn parse_hunks(diff: &str) -> Vec<Hunk> {
     let mut hunks: Vec<Hunk> = Vec::new();
@@ -4065,6 +4139,14 @@ impl Ledger {
             }
             self.note(item);
         }
+    }
+
+    /// The driver's turn for a Codex turn ID.
+    fn turn_of(&self, native: &str) -> Option<String> {
+        (!native.is_empty())
+            .then(|| self.native.iter().find(|(_, id)| *id == native))
+            .flatten()
+            .map(|(turn, _)| turn.clone())
     }
 
     /// Where `item_id` sits among the items shown, and the Codex turn it opened.

@@ -28,6 +28,7 @@
 - Rewind a Codex conversation to before a sent message with the `rewind` action (option `conversation`), which runs `thread/revert`. The message and everything after it leave the transcript through `Event::ItemsRemoved`. Messages in a resumed chat's history offer it too. Files are not restored, and Codex has no redo.
 - Codex offers `sandbox`, `service_tier` (the model's catalog tiers, plus Standard and Flex) and `reasoning_summary` as `SessionInfo::settings`. A change rides the next turn as `sandboxPolicy`, `serviceTier` or `summary`. The current values follow Codex's `thread/settings/updated`.
 - Codex offers Plan mode in every chat, switched only between turns, with `mode_cycle` toggling the working mode and `plan`. A `<proposed_plan>` arrives as a `PlanProposal` item, and the `implement_plan` action approves it: the chat returns to its working mode and sends "Implement the plan.", as Codex's TUI does.
+- Codex's `turn/diff/updated` shows as one `TurnDiff` item per turn (`turn-diff:{turn_id}`), with each file's kind and hunks. Each update replaces it, including an update that arrives after the turn ended.
 - OpenCode over ACP (tested on 2.1.3):
   - Questions are asked as form questions. The driver declares `elicitation.form`, offers each question's own answer and leaves skipped questions out of the reply.
   - Subagents appear as `Subagent` items with live progress. Their replies and tools nest under the subagent through `parent_item_id`, with or without OpenCode's child-session updates.
