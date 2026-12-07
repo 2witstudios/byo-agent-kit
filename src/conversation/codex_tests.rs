@@ -1520,6 +1520,106 @@ fn given_a_compact_slash_submission_should_keep_its_assigned_turn_for_the_native
     );
 }
 
+fn reasoning(replay: &Replay) -> (String, bool, ItemStatus) {
+    replay
+        .snapshot()
+        .items
+        .iter()
+        .find_map(|item| match &item.body {
+            ItemBody::Reasoning { text, summary } => Some((text.clone(), *summary, item.status)),
+            _ => None,
+        })
+        .expect("a reasoning item")
+}
+
+#[test]
+fn given_a_streamed_reasoning_summary_should_mark_it_as_a_summary() {
+    // given: a turn running, then codex-summary 18-23, a summary streamed
+    // and completed
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    replay.text("explain");
+    let start = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": start["id"], "result": {"turn": {"id": "t"}}}));
+    let feed = |replay: &mut Replay, line: usize| {
+        let mut frame = frames(SUMMARY).nth(line - 1).unwrap()["frame"].clone();
+        frame["params"]["threadId"] = json!(thread);
+        replay.feed(frame);
+    };
+    feed(&mut replay, 18);
+
+    // then: streaming
+    let (_, summary, _) = reasoning(&replay);
+    assert!(summary);
+
+    // when
+    for line in 19..=23 {
+        feed(&mut replay, line);
+    }
+
+    // then
+    let (text, summary, status) = reasoning(&replay);
+    assert_eq!(
+        text,
+        "**Checking the file**\n\nI read app.py.\n\nThen I answer."
+    );
+    assert!(summary);
+    assert_eq!(status, ItemStatus::Completed);
+}
+
+#[test]
+fn given_raw_reasoning_should_not_call_it_a_summary() {
+    let item = item(
+        "",
+        &json!({"type": "reasoning", "id": "rs", "summary": [], "content": ["thinking"]}),
+        true,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        item.body,
+        ItemBody::Reasoning { summary: false, .. }
+    ));
+}
+
+#[test]
+fn given_a_model_chosen_while_a_turn_starts_should_offer_that_models_efforts() {
+    // given: "reasoning" rides a turn/start still unanswered
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let effects = replay.driver.read(Read::Models, "model/list", json!({}));
+    let Effect::Write(request) = effects else {
+        panic!("model list request")
+    };
+    replay.feed(json!({"id": request["id"], "result": {"data": [
+        {"id": "reasoning", "supportedReasoningEfforts": [
+            {"reasoningEffort": "low"}, {"reasoningEffort": "high"}
+        ]},
+        {"id": "deep", "supportedReasoningEfforts": [{"reasoningEffort": "xhigh"}]},
+    ]}}));
+    let effects = replay.driver.set_model("reasoning").unwrap();
+    replay.apply(effects);
+    replay.text("first");
+    assert_eq!(replay.writes.pop_front().unwrap()["method"], "turn/start");
+
+    // when: the next turn's model is chosen before Codex answers
+    let effects = replay.driver.set_model("deep").unwrap();
+    replay.apply(effects);
+
+    // then
+    let efforts: Vec<String> = replay
+        .snapshot()
+        .session
+        .efforts
+        .iter()
+        .map(|e| e.id.clone())
+        .collect();
+    assert_eq!(efforts, ["xhigh"]);
+    assert!(replay.driver.set_effort("xhigh").is_ok());
+    assert!(replay.driver.set_effort("low").is_err());
+}
+
 #[test]
 fn given_every_session_should_ask_codex_for_the_experimental_api() {
     for permission in [PermissionMode::AgentDefault, PermissionMode::Plan] {

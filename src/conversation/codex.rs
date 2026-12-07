@@ -458,11 +458,7 @@ impl CodexDriver {
     /// model that will run next; the staged selection shows at once
     /// (CONV-029) and the agent's own effort list follows that model.
     pub fn set_effort(&mut self, effort: &str) -> Result<Vec<Effect>, DriverError> {
-        let model = self
-            .in_flight_settings()
-            .and_then(|settings| settings.model.clone())
-            .or_else(|| self.held.model.clone())
-            .or_else(|| self.current_model.clone());
+        let model = self.next_model().map(str::to_owned);
         let info = model
             .as_deref()
             .and_then(|model| self.models.iter().find(|info| info.id == model));
@@ -492,11 +488,8 @@ impl CodexDriver {
     /// The effort options for the model that runs next, as the canonical
     /// choice list; empty when that model takes no efforts.
     fn effort_options(&self) -> Vec<EffortOption> {
-        let model = self
-            .in_flight_settings()
-            .and_then(|settings| settings.model.clone())
-            .or_else(|| self.held.model.clone())
-            .or_else(|| self.current_model.clone());
+        // A held choice is newer than the one a starting turn carries.
+        let model = self.next_model().map(str::to_owned);
         let info = model
             .as_deref()
             .and_then(|model| self.models.iter().find(|info| info.id == model));
@@ -4363,13 +4356,13 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
         },
         "reasoning" => {
             let summary = lines(&native["summary"]);
+            let content = lines(&native["content"]);
+            // Codex streams its reasoning summary unless raw reasoning is
+            // turned on, so an item with neither yet is a summary to come.
+            let is_summary = !summary.is_empty() || content.is_empty();
             ItemBody::Reasoning {
-                text: if summary.is_empty() {
-                    lines(&native["content"])
-                } else {
-                    summary
-                },
-                summary: false,
+                text: if summary.is_empty() { content } else { summary },
+                summary: is_summary,
             }
         }
         "commandExecution" => ItemBody::Command {
