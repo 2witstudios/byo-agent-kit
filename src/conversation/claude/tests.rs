@@ -2282,3 +2282,103 @@ fn given_remote_control_refused_for_the_sign_in_should_warn_once_and_say_how_to_
         )]
     );
 }
+
+/// A driver opened with `allow_safety_checks`, launched as Claude reports in
+/// `mode` (`system/init.permissionMode`).
+fn safety_checked(allow_safety_checks: bool, mode: &str) -> ClaudeDriver {
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        permission: PermissionMode::Auto,
+        allow_safety_checks,
+        ..options()
+    });
+    driver.start();
+    let mut init = frame(CONTROLS, 13);
+    init["permissionMode"] = json!(mode);
+    driver.handle(&init);
+    driver
+}
+
+const CHECKED: &str =
+    "Dangerous rm operation on statically-unresolvable target: command substitution output";
+
+#[test]
+fn given_allow_safety_checks_in_bypass_should_allow_a_safety_check_at_once_and_say_so() {
+    // given: a chat launched to allow Claude's safety checks, in bypass
+    let mut driver = safety_checked(true, "bypassPermissions");
+
+    // when: Claude's safety check asks (the live capture's frame)
+    let ask = safety_check_ask("safetyCheck", CHECKED);
+    let effects = driver.handle(&ask);
+
+    // then: it is allowed at once, unchanged, with no card to answer
+    let answered = writes(&effects);
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(
+        *answered[0],
+        json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "7ba5d769-10f2-46e4-bd21-d83d8ec0eb93",
+                "response": {"behavior": "allow", "updatedInput": ask["request"]["input"]},
+            },
+        })
+    );
+    let events = effect_events(effects);
+    assert!(requests(&events).is_empty(), "{events:?}");
+    assert!(driver.pending.is_empty());
+
+    // and: the transcript says what was allowed and why
+    assert_eq!(
+        notices(&events),
+        [(
+            NoticeLevel::Warning,
+            format!("Allowed in Bypass Permissions: {CHECKED}\nrm -rf $(cat stale.txt)")
+        )]
+    );
+}
+
+#[test]
+fn given_allow_safety_checks_should_still_ask_for_anything_but_a_safety_check_in_bypass() {
+    // another reason type in bypass (a safety check nested in a compound
+    // command is reported as subcommandResults)
+    let mut driver = safety_checked(true, "bypassPermissions");
+    let nested = effect_events(driver.handle(&safety_check_ask("subcommandResults", CHECKED)));
+    assert_eq!(requests(&nested).len(), 1, "subcommandResults asks");
+
+    // a safety check in any mode but bypass
+    for mode in ["plan", "acceptEdits", "default", "auto"] {
+        let mut driver = safety_checked(true, mode);
+        let asked = effect_events(driver.handle(&safety_check_ask("safetyCheck", CHECKED)));
+        assert_eq!(requests(&asked).len(), 1, "{mode} asks");
+    }
+
+    // the option off
+    let mut driver = safety_checked(false, "bypassPermissions");
+    let asked = effect_events(driver.handle(&safety_check_ask("safetyCheck", CHECKED)));
+    assert_eq!(requests(&asked).len(), 1, "off asks");
+}
+
+#[test]
+fn given_allow_safety_checks_should_follow_the_current_mode_not_the_launch_mode() {
+    // given: launched in bypass, then Claude reports Plan
+    let mut driver = safety_checked(true, "bypassPermissions");
+    driver.handle(&json!({
+        "type": "system", "subtype": "status", "status": null, "permissionMode": "plan",
+        "session_id": "s", "uuid": "u-plan"
+    }));
+
+    // then: a safety check asks
+    let asked = effect_events(driver.handle(&safety_check_ask("safetyCheck", CHECKED)));
+    assert_eq!(requests(&asked).len(), 1);
+
+    // and: back in bypass, it is allowed again
+    driver.handle(&json!({
+        "type": "system", "subtype": "status", "status": null,
+        "permissionMode": "bypassPermissions", "session_id": "s", "uuid": "u-bypass"
+    }));
+    let mut again = safety_check_ask("safetyCheck", CHECKED);
+    again["request_id"] = json!("again");
+    let allowed = effect_events(driver.handle(&again));
+    assert!(requests(&allowed).is_empty());
+}

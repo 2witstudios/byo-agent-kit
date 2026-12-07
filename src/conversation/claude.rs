@@ -1639,6 +1639,16 @@ impl ClaudeDriver {
                 )
             }
         };
+        if self.options.allow_safety_checks
+            && self.mode.as_deref() == Some("bypassPermissions")
+            && str_at(body, "decision_reason_type") == "safetyCheck"
+        {
+            self.allow_safety_check(&request_id, input, &detail, body, out);
+            if stop_held {
+                out.extend(self.interrupt());
+            }
+            return;
+        }
         let reason = match self.ask_reason(body) {
             Some((reason, safety_check)) => {
                 if safety_check {
@@ -1692,6 +1702,50 @@ impl ClaudeDriver {
         if stop_held {
             out.extend(self.interrupt());
         }
+    }
+
+    /// Allow a safety check the host asked to allow in bypass permissions
+    /// (`OpenOptions::allow_safety_checks`): answered at once, unchanged, and
+    /// recorded in the transcript as a warning with Claude's reason and what
+    /// it allowed.
+    fn allow_safety_check(
+        &mut self,
+        request_id: &str,
+        input: Value,
+        detail: &str,
+        body: &Value,
+        out: &mut Vec<Effect>,
+    ) {
+        let reason = without_escapes(str_at(body, "decision_reason"));
+        let reason = reason.trim();
+        let mut text = format!("Allowed in {}", mode_label("bypassPermissions"));
+        if !reason.is_empty() {
+            text.push_str(&format!(": {reason}"));
+        }
+        if !detail.is_empty() {
+            text.push('\n');
+            text.push_str(detail);
+        }
+        let id = self.id(&format!("{request_id}-why"));
+        out.push(Effect::event(Event::Item {
+            item: Item::new(
+                id,
+                self.turn(),
+                ItemStatus::Completed,
+                ItemBody::Notice {
+                    level: NoticeLevel::Warning,
+                    text,
+                },
+            ),
+        }));
+        out.push(Effect::Write(json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": {"behavior": "allow", "updatedInput": input},
+            },
+        })));
     }
 
     /// Why Claude asks, for the card: the reason it gives "for the consent
