@@ -1656,6 +1656,13 @@ pub enum Event {
     Delivery {
         delivery: Box<Delivery>,
     },
+    /// Take items out of the transcript: the conversation was rewound or
+    /// undone. Items nested under them, and requests raised from them, go
+    /// too. Unknown IDs are ignored. A redo restores items by sending them
+    /// again as [`Event::Item`].
+    ItemsRemoved {
+        item_ids: Vec<String>,
+    },
     /// Set `SessionInfo::activity`, or clear it when absent. Every turn end
     /// clears it too.
     Activity {
