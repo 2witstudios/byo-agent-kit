@@ -41,12 +41,12 @@ use super::driver::{
 use super::input::SENDER_CONTEXT_PREFIX;
 use super::{
     Account, Capabilities, CodexSandbox, CommandKind, Decision, Driver, DriverError, DriverKind,
-    Effect, Event, FailureKind, FileChange, FileChangeKind, GoalState, Hunk, Item, ItemBody,
-    ItemStatus, McpServer, McpServerStatus, ModeOption, ModelOption, NoticeLevel, OpenOptions,
-    OptionKind, PermissionMode, PlanEntry, PlanStatus, Question, QuestionOption, RateLimit,
-    RateLimitStatus, RequestKind, RequestOption, RequestStatus, RuntimeRequest, SendIds, Sender,
-    SessionCommand, SessionInfoUpdate, Thread, TokenCounts, ToolCategory, TurnStatus, Usage,
-    UserMessage, WebResult,
+    Effect, EffortOption, Event, FailureKind, FileChange, FileChangeKind, GoalState, Hunk, Item,
+    ItemBody, ItemStatus, McpServer, McpServerStatus, ModeOption, ModelOption, NoticeLevel,
+    OpenOptions, OptionKind, PermissionMode, PlanEntry, PlanStatus, Question, QuestionOption,
+    RateLimit, RateLimitStatus, RequestKind, RequestOption, RequestStatus, RuntimeRequest, SendIds,
+    Sender, SessionCommand, SessionInfoUpdate, Thread, TokenCounts, ToolCategory, TurnStatus,
+    Usage, UserMessage, WebResult,
 };
 
 /// What the driver asks Codex about the session once its thread is open,
@@ -108,6 +108,7 @@ enum Read {
 struct Settings {
     model: Option<String>,
     mode: Option<Mode>,
+    effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,7 +352,7 @@ impl CodexDriver {
     }
 
     fn select_model(&mut self, model: &str) -> Vec<Effect> {
-        let images = self.takes_images();
+        let before = self.capabilities();
         let next_model = self
             .in_flight_settings()
             .and_then(|settings| settings.model.as_deref())
@@ -359,9 +360,11 @@ impl CodexDriver {
         self.held.model = (next_model != Some(model)).then(|| model.to_owned());
         let mut out = vec![self.session(SessionInfoUpdate {
             current_model: Some(model.to_owned()),
+            // The effort list follows the selected model at once.
+            efforts: Some(self.effort_options()),
             ..Default::default()
         })];
-        self.capabilities_event(images, &mut out);
+        self.capabilities_event(&before, &mut out);
         out
     }
 
@@ -378,6 +381,65 @@ impl CodexDriver {
             current_mode: Some(mode.id().to_owned()),
             ..Default::default()
         })])
+    }
+
+    /// Hold a reasoning effort for the next turn. Validated against the
+    /// model that will run next; the staged selection shows at once
+    /// (CONV-029) and the agent's own effort list follows that model.
+    pub fn set_effort(&mut self, effort: &str) -> Result<Vec<Effect>, DriverError> {
+        let model = self
+            .in_flight_settings()
+            .and_then(|settings| settings.model.clone())
+            .or_else(|| self.held.model.clone())
+            .or_else(|| self.current_model.clone());
+        let info = model
+            .as_deref()
+            .and_then(|model| self.models.iter().find(|info| info.id == model));
+        if let Some(info) = info {
+            if info.efforts.is_empty() {
+                return Err(DriverError::InvalidDecision(format!(
+                    "the model {model:?} takes no reasoning effort"
+                )));
+            }
+            if !info.efforts.iter().any(|listed| listed == effort) {
+                return Err(DriverError::InvalidDecision(format!(
+                    "Codex does not offer the effort {effort}"
+                )));
+            }
+        }
+        let next = self
+            .in_flight_settings()
+            .and_then(|settings| settings.effort.clone())
+            .or_else(|| self.effort.clone());
+        self.held.effort = (next.as_deref() != Some(effort)).then(|| effort.to_owned());
+        Ok(vec![self.session(SessionInfoUpdate {
+            current_effort: Some(effort.to_owned()),
+            ..Default::default()
+        })])
+    }
+
+    /// The effort options for the model that runs next, as the canonical
+    /// choice list; empty when that model takes no efforts.
+    fn effort_options(&self) -> Vec<EffortOption> {
+        let model = self
+            .in_flight_settings()
+            .and_then(|settings| settings.model.clone())
+            .or_else(|| self.held.model.clone())
+            .or_else(|| self.current_model.clone());
+        let info = model
+            .as_deref()
+            .and_then(|model| self.models.iter().find(|info| info.id == model));
+        info.map(|info| {
+            info.efforts
+                .iter()
+                .map(|id| EffortOption {
+                    id: id.clone(),
+                    label: effort_label(id),
+                    description: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     fn in_flight_settings(&self) -> Option<&Settings> {
@@ -647,11 +709,13 @@ impl CodexDriver {
         })
     }
 
-    fn capabilities_event(&self, before: bool, out: &mut Vec<Effect>) {
-        if self.takes_images() != before {
-            out.push(Effect::event(Event::Capabilities {
-                capabilities: self.capabilities(),
-            }));
+    /// A capabilities event when anything the client sees has changed. The
+    /// images flag alone decided this before; the effort capability follows
+    /// the selected model too, so the whole set is compared.
+    fn capabilities_event(&self, before: &Capabilities, out: &mut Vec<Effect>) {
+        let now = self.capabilities();
+        if now != *before {
+            out.push(Effect::event(Event::Capabilities { capabilities: now }));
         }
     }
 
@@ -660,10 +724,15 @@ impl CodexDriver {
         if self.current_model.as_deref() == Some(model.as_str()) {
             return;
         }
-        let images = self.takes_images();
+        let before = self.capabilities();
         self.current_model = Some(model.clone());
+        // The new model's effort list replaces the old one; the current
+        // effort is what the thread and the new model agree on.
+        let efforts = self.effort_options();
         out.push(self.session(SessionInfoUpdate {
             current_model: self.selected_model().map(str::to_owned),
+            efforts: Some(efforts),
+            current_effort: self.effort_for(&model).or_else(|| self.effort.clone()),
             ..Default::default()
         }));
         if self.thread.model.as_deref() != Some(model.as_str()) {
@@ -672,7 +741,7 @@ impl CodexDriver {
                 thread: self.thread.clone(),
             }));
         }
-        self.capabilities_event(images, out);
+        self.capabilities_event(&before, out);
     }
 
     /// Codex's input items for a message: the text, each image as a
@@ -847,9 +916,13 @@ impl CodexDriver {
                 let settings = std::mem::take(&mut self.held);
                 if let Some(model) = &settings.model {
                     params["model"] = model.clone().into();
-                    if let Some(effort) = self.effort_for(model) {
-                        params["effort"] = effort.into();
-                    }
+                }
+                // The effort rides the turn that takes it: a staged effort,
+                // or what the staged model pairs with.
+                if let Some(effort) =
+                    self.next_effort(settings.model.as_deref(), settings.effort.as_ref())
+                {
+                    params["effort"] = effort.into();
                 }
                 let mode = settings.mode.or(self.current_mode);
                 let approval_mode = if self.options.codex_sandbox.is_some() {
@@ -875,7 +948,8 @@ impl CodexDriver {
                         "mode": collaboration,
                         "settings": {
                             "model": model,
-                            "reasoning_effort": self.effort_for(model),
+                            "reasoning_effort": self
+                                .next_effort(Some(model), settings.effort.as_ref()),
                         },
                     });
                 }
@@ -942,6 +1016,14 @@ impl CodexDriver {
             (_, Some(info)) => info.default_effort.clone(),
             (None, None) => None,
         }
+    }
+
+    /// The effort to send with the next turn: the staged selection when one
+    /// exists, else what the model and thread agree on.
+    fn next_effort(&self, model: Option<&str>, staged: Option<&String>) -> Option<String> {
+        staged
+            .cloned()
+            .or_else(|| model.and_then(|model| self.effort_for(model)))
     }
 
     fn finish_queued_start(&mut self, out: &mut Vec<Effect>) {
@@ -1368,6 +1450,14 @@ impl CodexDriver {
         if !model.is_empty() {
             self.current_model = Some(model.to_owned());
         }
+        let efforts = self.effort_options();
+        if !efforts.is_empty() || self.effort.is_some() {
+            out.push(self.session(SessionInfoUpdate {
+                efforts: (!efforts.is_empty()).then_some(efforts),
+                current_effort: self.effort.clone(),
+                ..Default::default()
+            }));
+        }
         let thread = Thread {
             agent_version: self.options.agent_version.clone(),
             driver: DriverKind::Codex,
@@ -1500,6 +1590,15 @@ impl CodexDriver {
             }
             self.model_changed(model, out);
         }
+        if let Some(effort) = settings.effort
+            && self.effort.as_deref() != Some(effort.as_str())
+        {
+            self.effort = Some(effort.clone());
+            out.push(self.session(SessionInfoUpdate {
+                current_effort: Some(effort),
+                ..Default::default()
+            }));
+        }
         if let Some(mode) = settings.mode
             && self.current_mode != Some(mode)
         {
@@ -1556,8 +1655,8 @@ impl CodexDriver {
     fn read_result(&mut self, read: Read, result: &Value, out: &mut Vec<Effect>) {
         match read {
             Read::Models => {
-                let images = self.takes_images();
                 let list = result["data"].as_array().cloned().unwrap_or_default();
+                let before = self.capabilities();
                 let shown: Vec<&Value> = list
                     .iter()
                     .filter(|m| !m["hidden"].as_bool().unwrap_or(false))
@@ -1595,12 +1694,15 @@ impl CodexDriver {
                         }
                     })
                     .collect();
+                let efforts = self.effort_options();
                 out.push(self.session(SessionInfoUpdate {
                     models: Some(models),
                     current_model: self.selected_model().map(str::to_owned),
+                    efforts: (!efforts.is_empty()).then_some(efforts),
+                    current_effort: self.effort.clone(),
                     ..Default::default()
                 }));
-                self.capabilities_event(images, out);
+                self.capabilities_event(&before, out);
             }
             Read::Skills => {
                 self.skills.clear();
@@ -1717,6 +1819,8 @@ impl CodexDriver {
             ItemBody::Subagent {
                 title: "Subagent".into(),
                 agent: None,
+                progress: None,
+                duration_ms: None,
             },
         );
         item.started_at_ms = None;
@@ -1745,6 +1849,8 @@ impl CodexDriver {
                     ItemBody::Subagent {
                         title: if name.is_empty() { "Subagent" } else { name }.to_owned(),
                         agent: None,
+                        progress: None,
+                        duration_ms: None,
                     },
                 );
                 item.started_at_ms = at;
@@ -2191,6 +2297,8 @@ impl CodexDriver {
             options,
             questions,
             status: RequestStatus::Pending,
+            server: None,
+            url: None,
         };
         out.push(Effect::event(Event::Request {
             request: request.clone(),
@@ -2253,6 +2361,7 @@ fn user_item(id: &str, turn_id: Option<String>, msg: &UserMessage) -> Item {
             text,
             attachments: (!msg.attachments.is_empty()).then(|| msg.attachments.clone()),
             mentions: (!msg.mentions.is_empty()).then(|| msg.mentions.clone()),
+            rewind: None,
         },
     );
     item.sender.clone_from(&msg.sender);
@@ -2284,13 +2393,17 @@ impl Driver for CodexDriver {
             approvals: true,
             questions: true,
             resume: true,
+            list_sessions: true,
             set_model: true,
             set_mode: true,
+            // The effort control is the current model's own list.
+            set_effort: !self.effort_options().is_empty(),
             attachments: self.takes_images(),
             steer: true,
             native_follow_up: true,
             compact: true,
             cost: false,
+            ..Default::default()
         }
     }
 
@@ -2445,6 +2558,9 @@ impl Driver for CodexDriver {
     }
     fn set_mode(&mut self, mode: &str) -> Result<Vec<Effect>, DriverError> {
         CodexDriver::set_mode(self, mode)
+    }
+    fn set_effort(&mut self, effort: &str) -> Result<Vec<Effect>, DriverError> {
+        CodexDriver::set_effort(self, effort)
     }
     fn send_now(&mut self, id: &str) -> Result<Vec<Effect>, DriverError> {
         CodexDriver::send_now(self, id)
@@ -2610,6 +2726,22 @@ impl Driver for CodexDriver {
             }),
         )])
     }
+}
+
+/// A reasoning effort's label: the agent's token, capitalised per segment
+/// (`xhigh` → "Xhigh"), the way OpenCode names its own options.
+fn effort_label(id: &str) -> String {
+    id.split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn private_paths(
@@ -2857,6 +2989,7 @@ fn file_change(change: &Value) -> FileChange {
         kind,
         diff,
         hunks,
+        diagnostics: Vec::new(),
     }
 }
 
@@ -2963,6 +3096,7 @@ fn history_items<'a>(scope: &str, turns: impl IntoIterator<Item = &'a Value>) ->
                         text,
                         attachments: None,
                         mentions: None,
+                        rewind: None,
                     },
                 ));
             } else if let Some(item) = item(scope, native, true, Some(turn_id.clone())) {
@@ -3015,6 +3149,7 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
                 } else {
                     summary
                 },
+                summary: false,
             }
         }
         "commandExecution" => ItemBody::Command {
@@ -3069,6 +3204,7 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
                     vec![WebResult {
                         title: url.to_owned(),
                         url: url.to_owned(),
+                        snippet: None,
                     }]
                 },
             }
