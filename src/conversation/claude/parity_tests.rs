@@ -738,19 +738,24 @@ fn given_a_model_with_fast_mode_should_offer_the_toggle_and_say_why_it_is_unavai
         json!({"subtype": "apply_flag_settings", "settings": {"fastMode": true}})
     );
     let id = writes(&sent)[0]["request_id"].clone();
-    let effects = replay.driver.handle(&json!({"type": "control_response",
+    let acknowledged = replay.driver.handle(&json!({"type": "control_response",
         "response": {"subtype": "success", "request_id": id}}));
+    let read = writes(&acknowledged)[0]["request_id"].clone();
+    assert_eq!(
+        writes(&acknowledged)[0]["request"]["subtype"],
+        "get_settings"
+    );
+    replay.absorb(acknowledged);
     assert_eq!(
         fast(&replay).current.as_deref(),
         Some("false"),
-        "not until Claude confirms"
+        "not on the acknowledgement: only once Claude's settings say so"
     );
-    let read = writes(&effects)[0]["request_id"].clone();
     let mut reply = lines(BACKGROUND)[149]["frame"].clone();
     reply["response"]["request_id"] = read;
     // Recorded on Haiku; here the session is on Opus.
     reply["response"]["response"]["applied"]["model"] = json!("claude-opus-5-5");
-    let effects = [effects, replay.driver.handle(&reply)].concat();
+    let effects = replay.driver.handle(&reply);
     replay.absorb(effects);
 
     // then
