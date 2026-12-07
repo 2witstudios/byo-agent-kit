@@ -20,8 +20,8 @@ use super::parity::{
 use super::*;
 use crate::conversation::{
     ActionReply, ActionResult, ActionToken, ActivityKind, BackgroundTaskKind, Conversation,
-    ConversationAction, HookOutcome, QuestionOutcome, SessionOrigin, SettingApplies, SettingKind,
-    Snapshot,
+    ConversationAction, HookOutcome, QuestionOutcome, RemoteControl, SessionOrigin, SettingApplies,
+    SettingKind, Snapshot,
 };
 
 macro_rules! fixture {
@@ -286,6 +286,7 @@ impl Replay {
                 self.driver.send(ids, &text("text")).expect("send accepted")
             }
             "set_model" => self.driver.set_model(&text("model")).unwrap(),
+            "set_mode" => self.driver.set_mode(&text("mode")).unwrap(),
             "apply_flag_settings" => {
                 let result = if let Some(effort) = line.get("effortLevel") {
                     // `null` is back to the settings default.
@@ -383,6 +384,8 @@ impl Replay {
             | "list_models"
             | "file_suggestions"
             | "get_session_cost" => return,
+            // How the daemon launched Claude: the options say it here.
+            "launch" => return,
             other => panic!("unknown probe call: {other}"),
         };
         self.absorb(effects);
@@ -863,6 +866,158 @@ fn given_auto_mode_on_for_the_model_should_step_through_auto_as_claudes_tui_does
             assert_eq!(cycle[(at + 1) % cycle.len()], to, "{flags:?}: from {from}");
         }
     }
+}
+
+/// The picker's modes as (id, label).
+fn picker(replay: &Replay) -> Vec<(String, String)> {
+    replay
+        .snapshot()
+        .session
+        .modes
+        .iter()
+        .map(|m| (m.id.clone(), m.label.clone()))
+        .collect()
+}
+
+#[test]
+fn given_a_bypass_launch_should_offer_bypass_and_claudes_auto_under_the_titles_claudes_tui_gives_them()
+ {
+    // given: `claude-permissions`, whose models say `supportsAutoMode: true`,
+    // launched with bypass permissions and without
+    let bypass = Replay::new(
+        fixture!("claude-permissions"),
+        OpenOptions {
+            permission: PermissionMode::Auto,
+            ..options()
+        },
+    )
+    .finish();
+    let plain = Replay::play(fixture!("claude-permissions"));
+
+    // then: the picker offers what Shift+Tab steps through, each under
+    // the title Claude Code 2.1.335's own mode table gives it
+    let titled = |ids: &[&str]| -> Vec<(String, String)> {
+        ids.iter()
+            .map(|id| {
+                let title = match *id {
+                    "default" => "Manual",
+                    "acceptEdits" => "Accept edits",
+                    "plan" => "Plan",
+                    "bypassPermissions" => "Bypass Permissions",
+                    "auto" => "Auto",
+                    other => panic!("{other}"),
+                };
+                ((*id).to_owned(), title.to_owned())
+            })
+            .collect()
+    };
+    assert_eq!(
+        picker(&bypass),
+        titled(&[
+            "default",
+            "acceptEdits",
+            "plan",
+            "bypassPermissions",
+            "auto"
+        ])
+    );
+    assert_eq!(
+        picker(&plain),
+        titled(&["default", "acceptEdits", "plan", "auto"])
+    );
+    for replay in [&bypass, &plain] {
+        let ids: Vec<String> = picker(replay).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, replay.snapshot().session.mode_cycle);
+    }
+}
+
+#[test]
+fn given_the_live_bypass_launch_should_show_the_real_mode_why_claude_asked_and_the_remote_control_link()
+ {
+    // given: `claude-modes`, a chat agent the daemon launched from the
+    // launchArgs `--dangerously-skip-permissions --chrome --rc`
+    let replay = Replay::new(
+        fixture!("claude-modes"),
+        OpenOptions {
+            permission: PermissionMode::Auto,
+            remote_control: Some(RemoteControl { name: None }),
+            ..options()
+        },
+    )
+    .finish();
+    let notices = replay.notices();
+
+    // then: Remote Control went on through Claude's request, and the chat
+    // shows its link
+    assert!(
+        notices.contains(&(
+            NoticeLevel::Info,
+            "Remote Control is on: https://claude.ai/code/session_01Scrubbed".to_owned()
+        )),
+        "{notices:?}"
+    );
+
+    // and: the plain command asked nothing; the one Claude's safety check
+    // stopped asked in bypass, and both the card and the chat say why
+    let why = "Claude's safety check asks even in Bypass Permissions: ";
+    let asked: Vec<&RuntimeRequest> = replay
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Request { request } if request.status == RequestStatus::Pending => Some(request),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 2, "the safety check, then the plan");
+    assert_eq!(asked[0].kind, RequestKind::Command);
+    assert!(asked[0].detail.starts_with("rm -rf $(cat stale.txt)"));
+    assert!(
+        asked[0]
+            .title
+            .starts_with(&format!("Run a command — {why}"))
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|(level, text)| *level == NoticeLevel::Warning && text.starts_with(why))
+    );
+    assert_eq!(asked[1].kind, RequestKind::Plan);
+
+    // and: the person chose only Plan; approving the plan put Claude back in
+    // bypass by itself, and the header followed it
+    let ours: Vec<&str> = replay
+        .writes
+        .iter()
+        .filter(|w| w["request"]["subtype"] == "set_permission_mode")
+        .filter_map(|w| w["request"]["mode"].as_str())
+        .collect();
+    assert_eq!(ours, ["plan"]);
+    let shown: Vec<&str> = replay
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::SessionInfo { session } => session.current_mode.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, ["bypassPermissions", "plan", "bypassPermissions"]);
+    assert_eq!(
+        picker(&replay),
+        [
+            ("default", "Manual"),
+            ("acceptEdits", "Accept edits"),
+            ("plan", "Plan"),
+            ("bypassPermissions", "Bypass Permissions"),
+            ("auto", "Auto"),
+        ]
+        .map(|(id, label)| (id.to_owned(), label.to_owned()))
+    );
+}
+
+#[test]
+fn given_claudes_other_modes_should_label_them_as_claudes_tui_does() {
+    assert_eq!(mode_label("dontAsk"), "Don't Ask");
+    assert_eq!(mode_label("someNewMode"), "someNewMode");
 }
 
 #[test]

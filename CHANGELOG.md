@@ -26,6 +26,7 @@
 - Claude Code: show the session title Claude Code generates, ask for one after the first turn when there is none, and rename the session.
 - Claude Code: reconnect an MCP server, or start its sign-in and get the URL to open. Answer MCP server questions (elicitation) as forms or pages to open. A form the question card cannot show is declined with a notice.
 - Claude Code: `claude::sessions` lists Claude Code's saved sessions for a folder from its transcripts on disk, newest first, each with its title.
+- Claude Code: `OpenOptions::remote_control` (a `RemoteControl` with an optional name) turns on Remote Control when the session starts, as the terminal's `--remote-control [name]` does. Claude Code ignores that flag in stream-json mode, so the driver sends Claude's `remote_control` request instead. The chat shows the session link in a notice. If Claude refuses or the bridge fails later, it shows a warning. The connect link is never shown.
 - Forms answered through the question card accept number and integer fields as typed text, checked against the field's minimum and maximum.
 - A question (an MCP form included) or a page to open leaves an `ItemBody::Question` item once it ends, with its `QuestionOutcome` (answered, declined or cancelled) and a short summary of the answers. It is an ordinary transcript item, so it is saved and replayed with the rest. `RuntimeRequest::end` gives the events for a request ending, and every driver uses it.
 - `ItemBody::UserMessage::review` marks a message that asked for a code review with its `ReviewTarget`, so a client can show what is being reviewed while that turn runs, also after a reload. The Codex driver sets it for `/review` and the `review` action.
@@ -57,9 +58,12 @@
 ### Changed
 
 - Claude Code: every message carries its ID as `uuid`, so Claude Code keeps it as the record's ID for rewind.
+- Claude Code: modes carry the titles Claude Code's own mode table gives them: Manual, Accept edits, Plan, Bypass Permissions, Auto and Don't Ask. Bypass permissions and Claude's classifier-run auto mode were both labelled "Auto". The picker now offers the modes Shift+Tab steps through, auto included when the model supports it.
+- Claude Code: an approval card's title says why Claude asks, using the reason Claude gives. A safety check that asks even in bypass permissions (such as an `rm` whose target Claude cannot resolve) says so, both in the title and in a warning notice placed just before the card.
 
 ### Fixed
 
+- Claude Code: the current mode follows the mode Claude reports on `system/status`, so an approved plan or a change made through Remote Control shows at once, not at the next turn.
 - Codex: a review's message no longer offers a rewind. Codex keeps no start boundary for a review turn, so `thread/revert` always refused it.
 - Codex: a review turn ends. Its inner turn (`rootTurnId` = the review turn) no longer replaces the turn that `turn/completed` names, which left the review running forever and blocked every later message, compaction and rewind. Review mode shows Codex's TUI banners and the review as the reply, not the reviewer's raw findings JSON.
 - Codex: a rewind forgets the plan proposals it removed, so `implement_plan` refuses them.

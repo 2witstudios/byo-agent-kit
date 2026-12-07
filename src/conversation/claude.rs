@@ -456,7 +456,10 @@ impl ClaudeDriver {
         self.control_seq += 1;
         let id = format!("pu-{subtype}-{}", self.control_seq);
         request["subtype"] = json!(subtype);
-        if matches!(subtype, "set_model" | "set_permission_mode") {
+        if matches!(
+            subtype,
+            "set_model" | "set_permission_mode" | "remote_control"
+        ) {
             self.controls.insert(id.clone(), request.clone());
         }
         Effect::Write(json!({
@@ -669,18 +672,15 @@ impl ClaudeDriver {
         commands
     }
 
-    /// The modes `set_permission_mode` takes, labelled as the design does,
-    /// plus the current one if Claude runs in a mode of its own (`auto`).
+    /// The modes Shift+Tab steps through, as Claude Code titles them, plus
+    /// the current one if Claude runs in a mode of its own.
     fn session_modes(&self) -> Vec<ModeOption> {
-        let mut ids = vec!["default", "acceptEdits", "plan"];
-        if self.options.permission == PermissionMode::Auto {
-            ids.push("bypassPermissions");
-        }
-        let mut modes: Vec<ModeOption> = ids
+        let mut modes: Vec<ModeOption> = self
+            .mode_cycle()
             .into_iter()
             .map(|id| ModeOption {
-                id: id.to_owned(),
-                label: mode_label(id),
+                label: mode_label(&id),
+                id,
                 description: None,
             })
             .collect();
@@ -886,6 +886,14 @@ impl ClaudeDriver {
             return;
         }
         let ours = self.controls.remove(id);
+        if ours
+            .as_ref()
+            .is_some_and(|request| request["subtype"] == "remote_control")
+        {
+            self.remote_control_answered(id, response, out);
+            self.pump(out);
+            return;
+        }
         if str_at(response, "subtype") != "success" {
             self.pump(out);
             return;
@@ -931,6 +939,22 @@ impl ClaudeDriver {
             _ => {}
         }
         self.pump(out);
+    }
+
+    /// A mode Claude reports on `system/status`, whoever changed it: a
+    /// confirmed `set_permission_mode`, an approved plan, or Remote Control.
+    fn mode_reported(&mut self, frame: &Value, out: &mut Vec<Effect>) {
+        let mode = str_at(frame, "permissionMode");
+        if mode.is_empty() {
+            return;
+        }
+        self.mode = Some(mode.to_owned());
+        let update = SessionInfoUpdate {
+            modes: Some(self.session_modes()),
+            current_mode: Some(mode.to_owned()),
+            ..self.parity_frame(&Value::Null)
+        };
+        self.publish(update, out);
     }
 
     /// Claude's report on a message sent with a `uuid` (`claude-controls:113`).
@@ -1615,6 +1639,28 @@ impl ClaudeDriver {
                 )
             }
         };
+        let title = match self.ask_reason(body) {
+            Some((reason, safety_check)) => {
+                if safety_check {
+                    // The clients title a command card themselves: say it
+                    // in the transcript too, where every client shows it.
+                    let id = self.id(&format!("{request_id}-why"));
+                    out.push(Effect::event(Event::Item {
+                        item: Item::new(
+                            id,
+                            self.turn(),
+                            ItemStatus::Completed,
+                            ItemBody::Notice {
+                                level: NoticeLevel::Warning,
+                                text: reason.clone(),
+                            },
+                        ),
+                    }));
+                }
+                format!("{title} — {reason}")
+            }
+            None => title,
+        };
         let tool_use_id = str_at(body, "tool_use_id");
         let request = RuntimeRequest {
             id: self.id(&request_id),
@@ -1644,6 +1690,31 @@ impl ClaudeDriver {
         if stop_held {
             out.extend(self.interrupt());
         }
+    }
+
+    /// Why Claude asks, for the card: the reason it gives "for the consent
+    /// line of the host's dialog". A safety check asks even in bypass
+    /// permissions (`classifier_approvable` is set whenever one is
+    /// involved, nested in a compound command too), so the card says so.
+    fn ask_reason(&self, body: &Value) -> Option<(String, bool)> {
+        let reason = without_escapes(str_at(body, "decision_reason"));
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return None;
+        }
+        let safety_check = body.get("classifier_approvable").is_some()
+            || str_at(body, "decision_reason_type") == "safetyCheck";
+        let text = if !safety_check {
+            reason.to_owned()
+        } else if self.mode.as_deref() == Some("bypassPermissions") {
+            format!(
+                "Claude's safety check asks even in {}: {reason}",
+                mode_label("bypassPermissions")
+            )
+        } else {
+            format!("Claude's safety check: {reason}")
+        };
+        Some((text, safety_check))
     }
 
     fn result(&mut self, frame: &Value, out: &mut Vec<Effect>) {
@@ -1870,6 +1941,7 @@ impl Driver for ClaudeDriver {
         if self.options.permission == PermissionMode::Plan {
             effects.push(self.control("set_permission_mode", json!({"mode": "plan"})));
         }
+        effects.extend(self.remote_control_request());
         effects
     }
 
@@ -1915,6 +1987,9 @@ impl Driver for ClaudeDriver {
                 }
             }
         }
+        if kind == "system" && subtype == "status" {
+            self.mode_reported(frame, &mut out);
+        }
         let working = root
             && (matches!(kind, "stream_event" | "assistant")
                 || (kind == "system" && subtype == "status"));
@@ -1937,6 +2012,7 @@ impl Driver for ClaudeDriver {
                 "init" => self.init(frame, &mut out),
                 "compact_boundary" => self.compacted(frame, &mut out),
                 "task_started" | "task_updated" | "task_notification" => self.task(frame, &mut out),
+                "bridge_state" => self.bridge_state(frame, &mut out),
                 _ => self.parity_system(frame, &mut out),
             },
             "rate_limit_event" => self.rate_limit(frame, &mut out),
@@ -2416,13 +2492,40 @@ fn names(list: &Value) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-fn mode_label(id: &str) -> String {
+/// Text without the terminal escape sequences Claude may put in it.
+fn without_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.next_if_eq(&'[').is_some() {
+            // CSI: parameters and intermediates up to a final byte.
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            chars.next();
+        }
+    }
+    out
+}
+
+/// A mode's title in Claude Code's own mode table (2.1.335). Bypass
+/// permissions and Claude's classifier-run auto mode are different modes:
+/// only the first skips Claude's prompts.
+pub(super) fn mode_label(id: &str) -> String {
     match id {
-        "default" => "Ask first",
+        "default" => "Manual",
         "acceptEdits" => "Accept edits",
         "plan" => "Plan",
-        "bypassPermissions" | "auto" => "Auto",
-        "dontAsk" => "Don't ask",
+        "bypassPermissions" => "Bypass Permissions",
+        "auto" => "Auto",
+        "dontAsk" => "Don't Ask",
         other => other,
     }
     .to_owned()
@@ -2705,6 +2808,7 @@ fn tool_item(id: &str, call: &ToolCall, status: ItemStatus, output: &str, detail
 mod parity;
 #[cfg(test)]
 mod parity_tests;
+mod remote;
 pub mod sessions;
 #[cfg(test)]
 mod tests;
