@@ -49,8 +49,11 @@ pub enum ConversationAction {
     OpenSession {
         session_id: String,
     },
-    /// Copy this session into a new chat agent, whole or up to a message.
-    /// Answers `spawned`.
+    /// Copy this session into a new chat agent, whole or cut at an item.
+    /// Answers `spawned`. From a person's message the copy holds only the
+    /// conversation before it, and the host puts that message's text in the
+    /// new chat's composer. Before the first message there is nothing to
+    /// copy, so drivers refuse it (`Unsupported`) and UIs hide it.
     Fork {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]

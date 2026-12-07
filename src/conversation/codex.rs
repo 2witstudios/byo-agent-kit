@@ -995,8 +995,12 @@ impl CodexDriver {
         )])
     }
 
-    /// Copy this thread into a new chat: whole, or kept through the turn of
-    /// `at_item_id` (`thread/fork` `lastTurnId`, opened by the new chat).
+    /// Copy this thread into a new chat: whole, or cut at `at_item_id`
+    /// (`thread/fork` `lastTurnId`, opened by the new chat). From a
+    /// person's message the copy holds only what came before it, ending at
+    /// the turn before, and the host puts the message in the new chat's
+    /// composer; before the first message there is nothing to fork. From
+    /// any other item, the copy keeps that item's turn.
     fn fork(
         &mut self,
         token: ActionToken,
@@ -1008,9 +1012,7 @@ impl CodexDriver {
             .ok_or_else(|| DriverError::InvalidDecision("Codex has no thread yet.".into()))?;
         let native_at = match at_item_id {
             None => None,
-            Some(item_id) => Some(self.ledger.native_turn_of_item(item_id).ok_or_else(|| {
-                DriverError::InvalidDecision("Codex cannot fork from this item.".into())
-            })?),
+            Some(item_id) => Some(self.ledger.fork_point(item_id)?),
         };
         Ok(vec![Effect::ActionResult {
             token,
@@ -4965,6 +4967,9 @@ struct Ledger {
     /// Review turns: Codex keeps no start boundary for them, so
     /// `thread/revert` cannot go back to before one.
     reviews: HashSet<String>,
+    /// The person's messages among `items`, where a fork keeps only what
+    /// came before.
+    asked: HashSet<String>,
 }
 
 impl Ledger {
@@ -4974,6 +4979,9 @@ impl Ledger {
         }
         if let Some(turn) = &item.turn_id {
             self.item_turns.insert(item.id.clone(), turn.clone());
+        }
+        if matches!(item.body, ItemBody::UserMessage { .. }) {
+            self.asked.insert(item.id.clone());
         }
         if let (ItemBody::UserMessage { .. }, Some(turn)) = (&item.body, &item.turn_id) {
             // A message steered into a running turn is not where it starts.
@@ -5044,6 +5052,31 @@ impl Ledger {
         self.native.get(self.item_turns.get(item_id)?).cloned()
     }
 
+    /// The Codex turn a fork from `item_id` ends at: that item's own turn,
+    /// or for a person's message the turn before it. Codex cuts only
+    /// between turns, so a message steered into a running turn also forks
+    /// at the turn before the one it joined.
+    fn fork_point(&self, item_id: &str) -> Result<String, DriverError> {
+        let unknown = || DriverError::InvalidDecision("Codex cannot fork from this item.".into());
+        let own = self.native_turn_of_item(item_id).ok_or_else(unknown)?;
+        if !self.asked.contains(item_id) {
+            return Ok(own);
+        }
+        let at = self
+            .items
+            .iter()
+            .position(|id| id == item_id)
+            .ok_or_else(unknown)?;
+        self.items[..at]
+            .iter()
+            .rev()
+            .filter_map(|id| self.native_turn_of_item(id))
+            .find(|native| *native != own)
+            .ok_or(DriverError::Unsupported(
+                "forking before the first message: nothing comes before it",
+            ))
+    }
+
     /// The driver's turn for a Codex turn ID.
     fn turn_of(&self, native: &str) -> Option<String> {
         (!native.is_empty())
@@ -5072,6 +5105,7 @@ impl Ledger {
         for id in &removed {
             self.seen.remove(id);
             self.item_turns.remove(id);
+            self.asked.remove(id);
         }
         self.openers
             .retain(|_, opener| !removed.contains(&opener.id));

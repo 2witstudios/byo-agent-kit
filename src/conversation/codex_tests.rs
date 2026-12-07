@@ -3227,6 +3227,71 @@ fn given_a_rename_should_set_codexs_thread_name_and_show_it_as_the_title() {
 }
 
 #[test]
+fn given_a_fork_from_a_users_message_should_keep_only_what_came_before_it() {
+    // given: three turns, each a person's message and a reply
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let items = replay.snapshot().items;
+    let of = |kind: fn(&ItemBody) -> bool| -> Vec<String> {
+        items
+            .iter()
+            .filter(|item| kind(&item.body))
+            .map(|item| item.id.clone())
+            .collect()
+    };
+    let asked = of(|body| matches!(body, ItemBody::UserMessage { .. }));
+    let replies = of(|body| matches!(body, ItemBody::AssistantMessage { .. }));
+    assert_eq!((asked.len(), replies.len()), (3, 3));
+    let mut fork = |at: &str| {
+        let effects = replay
+            .driver
+            .action(
+                ActionToken(1),
+                &ConversationAction::Fork {
+                    at_item_id: Some(at.to_owned()),
+                },
+            )
+            .unwrap();
+        action_results(&effects).pop().unwrap()
+    };
+
+    // then: from a reply, the copy keeps that reply's turn
+    let through = |reply: &str, fork: &mut dyn FnMut(&str) -> Result<ActionReply, String>| {
+        match fork(reply) {
+            Ok(ActionReply::Spawn(SessionOrigin::Fork { native_at, .. })) => native_at.unwrap(),
+            other => panic!("a spawn: {other:?}"),
+        }
+    };
+    let turn_1 = through(&replies[0], &mut fork);
+    let turn_2 = through(&replies[1], &mut fork);
+    assert_ne!(turn_1, turn_2);
+    // and from a person's message, it ends at the turn before: the message
+    // itself is left for the new chat's composer
+    for (message, before) in [(&asked[1], &turn_1), (&asked[2], &turn_2)] {
+        assert_eq!(
+            fork(message),
+            Ok(ActionReply::Spawn(SessionOrigin::Fork {
+                session_id: thread.clone(),
+                native_at: Some(before.clone()),
+            })),
+            "{message}"
+        );
+    }
+    // and nothing comes before the first message
+    let first = replay.driver.action(
+        ActionToken(2),
+        &ConversationAction::Fork {
+            at_item_id: Some(asked[0].clone()),
+        },
+    );
+    assert!(
+        matches!(first, Err(DriverError::Unsupported(_))),
+        "{first:?}"
+    );
+}
+
+#[test]
 fn given_a_fork_should_spawn_a_chat_that_opens_codexs_copy_cut_after_that_turn() {
     let mut replay = Replay::new(PermissionMode::AgentDefault, None);
     replay.play(&three_turns());
