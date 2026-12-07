@@ -42,6 +42,7 @@ Recorded 2026-12-07 with Claude Code 2.1.335 in a scratch git repo by a scripted
 | `claude-hooks` | `hook_started` / `hook_response` with `--include-hook-events` |
 | `claude-mcp` | `mcp_status`, form elicitation accepted and declined, `mcp_reconnect`, `mcp_toggle`, `mcp_authenticate` |
 | `claude-tui-shift-tab` | **Claude Code 2.1.337's interactive TUI**, run in a pty with no message sent: the footer mode after each Shift+Tab, for a plain launch, `--permission-mode default` and `--allow-dangerously-skip-permissions`. Lines are `{"call":"launch"\|"key"\|"screen"}`. Auto sits after plan (and after bypassPermissions when that is allowed) because the account's models say `supportsAutoMode: true` |
+| `claude-modes` | **Claude Code 2.1.337 through a real PurePoint daemon**, launched from the launchArgs `--dangerously-skip-permissions --chrome --rc` with the account's own login (Remote Control refuses a token-only login). Claude starts in `bypassPermissions`. The driver's `remote_control` request gets the session link, and `bridge_state` goes ready → connected. `echo plain-ok` runs with no ask, while `rm -rf $(cat stale.txt)` asks anyway (`decision_reason_type: safetyCheck`) and is denied. Then Plan is chosen and the plan approved, and Claude reports `bypassPermissions` on `system/status` by itself. Calls are the daemon's: `send`, `set_mode`, `respond`, and `launch` (the argv, with no `--chrome` or `--rc`). Written by PurePoint's `live_modes.py` |
 
 ## OpenCode captures (CLI-parity gap round)
 
