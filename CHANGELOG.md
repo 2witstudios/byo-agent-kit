@@ -22,6 +22,7 @@
 - Claude Code: reconnect an MCP server, or start its sign-in and get the URL to open. Answer MCP server questions (elicitation) as forms or pages to open. A form the question card cannot show is declined with a notice.
 - Claude Code: `claude::sessions` lists Claude Code's saved sessions for a folder from its transcripts on disk, newest first, each with its title.
 - Forms answered through the question card accept number and integer fields as typed text, checked against the field's minimum and maximum.
+- Show Codex generated images as `GeneratedImage` items with the saved file and the revised prompt. When Codex could not save the file, `data_base64` carries the image inline; a host should keep it as its own copy and strip it before sharing the snapshot.
 
 ### Changed
 

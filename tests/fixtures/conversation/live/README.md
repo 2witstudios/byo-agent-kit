@@ -1,0 +1,38 @@
+# Live captures
+
+Each line is `{"dir":"in"|"out","frame":…}` (what the agent sent / what the client sent) or `{"call":…}`, which is what the person did just before the frames it caused. Paths are scrubbed to `/work` (the scratch repo) and `/home/user`. Emails are `user@example.com`, and account and installation IDs are zeroed.
+
+## Codex 0.173.0 captures (CLI-parity PR)
+
+Recorded 2026-12-06 with `codex-cli 0.173.0` by a scripted client sending `initialize {capabilities.experimentalApi: true}` and then the requests the driver sends. The ChatGPT account was out of quota, so only `codex-usage-limit` and `codex-image` are OpenAI-backed. The rest run the real `codex app-server` against a scripted Responses-API provider (`model_providers.mock_provider`, `wire_api = "responses"`, an isolated `CODEX_HOME`, `/home/user/.codex` here). Every app-server frame is codex's own; only the model's SSE output, rate-limit headers, HTTP errors and `/alpha/search` results are scripted. Call lines carry a `note`. `{"call":"restart"}` separates sessions held in one file. Findings and line pointers: PurePoint `docs/research/cli-parity-audits/codex-captures.md`; the capture scripts are next to it.
+
+| File | Covers |
+|---|---|
+| `codex-usage-limit` | real: rate limits at 100% / reached, `willRetry` reconnects, `usageLimitExceeded`, a sparse update for another limit id |
+| `codex-status` | both rate-limit windows, sparse null updates, stream-drop retry, a 429 usage limit, compaction, `configWarning` |
+| `codex-summary` | `summary` detailed / none / auto / concise and the reasoning summary deltas |
+| `codex-sessions` | `thread/name/set`, `thread/list`, `thread/fork`, `thread/revert` (files not restored), `deprecationNotice` |
+| `codex-plan` | Plan `collaborationMode`, `requestUserInput` round trip, the `plan` item; "Implement the plan." in Default; multi-file `turn/diff/updated` |
+| `codex-review` | `review/start` baseBranch and commit, review-mode items, detached delivery rejected |
+| `codex-web` | `webSearch` with `results` (standalone search) and the hosted action kinds |
+| `codex-settings` | `serviceTier` values, per-turn `sandboxPolicy` effects, `thread/start.sandbox` values |
+| `codex-elicit` | MCP tool approval and form elicitation: accepted with content, declined, cancelled; approval persisted for the session |
+| `codex-image` | real: `imageGeneration` items (`savedPath`, `revisedPrompt`, inline `result`) read back with `thread/items/list` |
+
+## Claude Code 2.1.335 captures (CLI-parity PR)
+
+Recorded 2026-12-07 with Claude Code 2.1.335 in a scratch git repo by a scripted stream-json client (`claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool=stdio`). Its request IDs and frame shape differ from the driver's own, so `claude/parity_tests.rs` pairs each control request by subtype and position rather than matching frames one for one. `claude-errors` ran against a scripted Messages API that answered 529 three times. `claude-mcp` used local stdio and OAuth MCP servers. Findings and line pointers: PurePoint `docs/research/cli-parity-audits/claude-captures.md`.
+
+| File | Covers |
+|---|---|
+| `claude-effort` | `apply_flag_settings {effortLevel}` with `get_settings.applied.effort` read back; Claude's own clamps on Opus 4.6 and Haiku 4.5 |
+| `claude-effort-launch` | the effort at launch, read before any message |
+| `claude-rewind` | `rewind_files` (dry run, real, unknown message), `rewind_conversation`, `fork_conversation` refused locally |
+| `claude-rewind-off` | `rewind_files` without file checkpoints: "File rewinding is not enabled." |
+| `claude-rewind-settings` | file checkpoints turned on through `--settings` env |
+| `claude-sessions` | `session_title_changed`, `generate_session_title`, `rename_session` |
+| `claude-fork`, `claude-fork-at` | `--resume --fork-session`, cut with `--resume-session-at` |
+| `claude-errors` | `api_retry` on 529, a synthetic error message and `terminal_reason: api_error` |
+| `claude-background` | `background_tasks_changed`, `stop_task`, `get_context_usage`, denials, output style, fast mode |
+| `claude-hooks` | `hook_started` / `hook_response` with `--include-hook-events` |
+| `claude-mcp` | `mcp_status`, form elicitation accepted and declined, `mcp_reconnect`, `mcp_toggle`, `mcp_authenticate` |

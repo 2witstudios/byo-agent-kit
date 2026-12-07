@@ -373,6 +373,12 @@ pub enum ItemBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         revised_prompt: Option<String>,
+        /// The image itself, base64, only when the agent saved no file
+        /// (`path` absent). A host keeps it as its own private copy and
+        /// strips it before the snapshot leaves the host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        data_base64: Option<String>,
     },
     /// A plan the agent proposes and waits to have approved (Codex plan mode).
     /// Approving it is the `implement_plan` action with this item's ID.
