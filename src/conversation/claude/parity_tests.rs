@@ -1964,6 +1964,86 @@ fn given_a_message_sent_while_a_rewind_runs_should_keep_it() {
 }
 
 #[test]
+fn given_an_answered_question_should_go_when_its_turn_is_rewound() {
+    // given: a later turn in which the person answered Claude's question
+    let (mut replay, reply) = rewind_ready();
+    let effects = replay
+        .driver
+        .send(
+            SendIds {
+                message_id: "later".into(),
+                turn_id: "turn-later".into(),
+            },
+            "ask me something",
+        )
+        .unwrap();
+    replay.absorb(effects);
+    let effects = replay.driver.handle(&json!({
+        "type": "control_request", "request_id": "ask-1",
+        "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {
+            "questions": [{"question": "Which one?", "header": "Pick", "multiSelect": false,
+                "options": [{"label": "red", "description": ""}, {"label": "blue", "description": ""}]}]
+        }}
+    }));
+    replay.absorb(effects);
+    let request = replay
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Request { request } if request.kind == RequestKind::Question => {
+                Some(request.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let decision = Decision {
+        answers: [(request.questions[0].id.clone(), vec!["red".to_owned()])].into(),
+        ..Default::default()
+    };
+    let shown = replay.events.len();
+    let effects = replay.driver.respond(&request.id, &decision).unwrap();
+    replay.absorb(effects);
+    let answered: Vec<String> = replay.events[shown..]
+        .iter()
+        .filter_map(|e| match e {
+            Event::Item { item } => Some(item.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answered.len(), 1, "the answer shows as an item");
+    let effects = replay.driver.handle(&json!({
+        "type": "result", "subtype": "success", "stop_reason": "end_turn"
+    }));
+    replay.absorb(effects);
+
+    // when: the conversation is rewound to an earlier message
+    replay.act(
+        "rewind",
+        ConversationAction::Rewind {
+            item_id: FIRST_MESSAGE.into(),
+            option_id: REWIND_CONVERSATION.into(),
+        },
+    );
+    let conversation = replay.written("rewind_conversation")[0]["request_id"].clone();
+    let effects = replay.driver.handle(&reply(169, &conversation));
+    replay.absorb(effects);
+
+    // then: the answer goes with its turn
+    let removed: Vec<_> = replay
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ItemsRemoved { item_ids } => Some(item_ids.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(removed.contains(&"later".to_owned()), "{removed:?}");
+    assert!(removed.contains(&answered[0]), "{removed:?}");
+}
+
+#[test]
 fn given_claude_exiting_with_an_action_pending_should_answer_it() {
     // given
     let (mut replay, _) = rewind_ready();
