@@ -15,6 +15,21 @@ struct Field {
     values: HashMap<String, Value>,
     required: bool,
     skip: Option<String>,
+    /// The property that takes typed text for this choice: OpenCode pairs
+    /// every question `q{i}` with a free-text `q{i}_custom`, which it takes
+    /// over the choice when it is not empty.
+    custom: Option<String>,
+}
+
+/// The suffix of OpenCode's free-text companion to a choice property.
+const CUSTOM_SUFFIX: &str = "_custom";
+
+/// A string property with no choices of its own, so it takes typed text.
+fn is_text(schema: &Value) -> bool {
+    schema["type"] == "string"
+        && schema.get("oneOf").is_none()
+        && schema.get("anyOf").is_none()
+        && schema.get("enum").is_none()
 }
 
 impl Form {
@@ -33,9 +48,24 @@ impl Form {
             .flatten()
             .filter_map(Value::as_str)
             .collect();
+        // A text property named after a choice property is that choice's
+        // own answer, not a question of its own.
+        let companion = |id: &str| {
+            id.strip_suffix(CUSTOM_SUFFIX)
+                .filter(|base| properties.get(*base).is_some_and(|b| !is_text(b)))
+                .is_some_and(|_| is_text(&properties[id]) && !required.contains(id))
+        };
         let fields = properties
             .iter()
-            .map(|(id, field)| Field::parse(id, field, required.contains(id.as_str())))
+            .filter(|(id, _)| !companion(id))
+            .map(|(id, field)| {
+                let custom = format!("{id}{CUSTOM_SUFFIX}");
+                let custom = properties
+                    .contains_key(&custom)
+                    .then_some(custom)
+                    .filter(|custom| companion(custom));
+                Field::parse(id, field, required.contains(id.as_str()), custom)
+            })
             .collect::<Option<Vec<_>>>()?;
         Some(Self { fields })
     }
@@ -69,6 +99,36 @@ impl Form {
             if answers.is_empty() || (!field.question.multi_select && answers.len() != 1) {
                 return Err(invalid());
             }
+            if let Some(custom) = &field.custom {
+                let (chosen, typed): (Vec<_>, Vec<_>) = answers
+                    .iter()
+                    .partition(|answer| field.values.contains_key(*answer));
+                let typed = typed
+                    .iter()
+                    .map(|text| text.trim())
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if typed.len() > 8192 || (chosen.is_empty() && typed.is_empty()) {
+                    return Err(invalid());
+                }
+                if !chosen.is_empty() {
+                    let values: Vec<Value> = chosen
+                        .iter()
+                        .map(|label| field.values[*label].clone())
+                        .collect();
+                    let value = if field.question.multi_select {
+                        Value::Array(values)
+                    } else {
+                        values[0].clone()
+                    };
+                    content.insert(id.clone(), value);
+                }
+                if !typed.is_empty() {
+                    content.insert(custom.clone(), Value::String(typed));
+                }
+                continue;
+            }
             let values = answers
                 .iter()
                 .map(|answer| {
@@ -95,7 +155,7 @@ impl Form {
 }
 
 impl Field {
-    fn parse(id: &str, schema: &Value, required: bool) -> Option<Self> {
+    fn parse(id: &str, schema: &Value, required: bool, custom: Option<String>) -> Option<Self> {
         let mut options = Vec::new();
         let mut values = HashMap::new();
         let multi_select = schema["type"] == "array";
@@ -139,7 +199,8 @@ impl Field {
             }
             _ => return None,
         }
-        let allow_custom = str_at(schema, "type") == "string" && options.is_empty();
+        let allow_custom =
+            (str_at(schema, "type") == "string" && options.is_empty()) || custom.is_some();
         let skip = (!required).then(|| {
             let mut label = "Skip this field".to_owned();
             while values.contains_key(&label) {
@@ -169,6 +230,7 @@ impl Field {
             values,
             required,
             skip,
+            custom,
         })
     }
 }

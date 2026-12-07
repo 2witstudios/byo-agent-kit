@@ -468,6 +468,8 @@ impl Harness {
     /// - `set_mode` calls: the client used `session/set_mode`; the driver
     ///   uses `session/set_config_option {configId: mode}` (plan amendment A5),
     ///   under the same request ID;
+    /// - `initialize`: the client capabilities declared since the capture
+    ///   (`added_client_capabilities`) are added to the recorded ones;
     /// - lines in `skip` (a second prompt while one runs, which the driver
     ///   queues rather than sends: asserted on its own below).
     fn replay(&mut self, fixture: &str, skip: &[usize]) {
@@ -549,6 +551,9 @@ impl Harness {
                         expected["params"] = params;
                         expected["params"]["sessionId"] = session;
                     }
+                    if expected["method"] == "initialize" {
+                        added_client_capabilities(&mut expected["params"]["clientCapabilities"]);
+                    }
                     let written = self.unmatched.pop_front().unwrap_or_else(|| {
                         panic!("line {number}: the recorded client sent {expected} and the driver nothing")
                     });
@@ -606,6 +611,12 @@ impl Harness {
             })
             .collect()
     }
+}
+
+/// Client capabilities the driver declares that the older captures
+/// (2026-12-01) did not: form questions.
+fn added_client_capabilities(recorded: &mut Value) {
+    recorded["elicitation"] = json!({"form": {}});
 }
 
 fn opencode_agent() -> Value {
@@ -735,7 +746,7 @@ fn given_opencode_startup_should_report_commands_models_modes_usage_cost_and_tur
             streaming: true,
             interrupt: true,
             approvals: true,
-            questions: false,
+            questions: true,
             resume: true,
             set_model: true,
             set_mode: true,
@@ -1714,6 +1725,281 @@ fn given_reused_point_guard_rpc_ids_should_reject_stale_approvals_in_the_same_pr
         harness.driver.respond(&first, &decision),
         Err(crate::conversation::DriverError::UnknownRequest(_))
     ));
+}
+
+const QUESTION: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-question.ndjson");
+
+/// The recorded frame on this 1-based line of a live capture.
+fn frame_at(fixture: &str, line: usize) -> Value {
+    let value: Value = serde_json::from_str(fixture.lines().nth(line - 1).unwrap()).unwrap();
+    value["frame"].clone()
+}
+
+#[test]
+fn given_a_cold_opencode_service_should_retry_opening_the_session_until_it_is_ready() {
+    // given: opencode-question 1–6, where the first session/new meets plugins
+    // still activating (the adapter waits 5 s, then fails) and the second works.
+    let mut h = Harness::new(options());
+    h.feed(frame_at(QUESTION, 2));
+    assert_eq!(h.last_write(), &frame_at(QUESTION, 3));
+
+    // when
+    h.feed(frame_at(QUESTION, 4));
+
+    // then: the same request is sent again, at once, and the session opens.
+    assert_eq!(h.last_write(), &frame_at(QUESTION, 5));
+    h.feed(frame_at(QUESTION, 6));
+    assert_eq!(
+        h.snapshot().thread.native_session_id.as_deref(),
+        Some("ses_db161530cffehxSvums3E2ZYYE")
+    );
+    assert!(!h.driver.broken());
+    assert!(h.notices().is_empty(), "{:?}", h.notices());
+}
+
+#[test]
+fn given_a_service_that_never_becomes_ready_should_give_up_after_a_bounded_number_of_tries() {
+    // given
+    let mut h = Harness::new(options());
+    h.feed(frame_at(QUESTION, 2));
+
+    // when
+    let mut opens = 1;
+    while h.last_write()["method"] == "session/new" && opens < 20 {
+        let id = h.last_write()["id"].clone();
+        let writes = h.writes.len();
+        h.feed(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,
+            "message":"Internal error: OpenCode server is unavailable",
+            "data":{"errorName":"ServerUnavailable"}}}));
+        if h.writes.len() == writes {
+            break;
+        }
+        opens += 1;
+    }
+
+    // then
+    assert_eq!(opens, 7, "one try and six retries");
+    assert!(h.driver.broken());
+}
+
+#[test]
+fn given_any_other_error_opening_the_session_should_fail_without_retrying() {
+    // given
+    let mut h = Harness::new(options());
+    h.feed(frame_at(QUESTION, 2));
+    let writes = h.writes.len();
+
+    // when
+    h.feed(json!({"jsonrpc":"2.0","id":2,"error":{"code":-32602,
+        "message":"Invalid params: directory mismatch","data":{"errorName":"ACPInvalidRequestError"}}}));
+
+    // then
+    assert_eq!(h.writes.len(), writes);
+    assert!(h.driver.broken());
+}
+
+#[test]
+fn given_a_cwd_through_a_symlink_should_open_the_session_in_its_canonical_directory() {
+    // given: OpenCode keys snapshots and revert on the directory it is given,
+    // and records none for a symlinked path such as macOS's /tmp.
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&real, &link).unwrap();
+    let canonical = std::fs::canonicalize(&real).unwrap();
+    let canonical = canonical.to_string_lossy();
+    let canonical = canonical.trim_start_matches(r"\\?\");
+
+    // when
+    let mut h = Harness::new(OpenOptions {
+        cwd: link.to_string_lossy().into_owned(),
+        ..options()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
+
+    // then
+    assert_eq!(h.last_write()["method"], "session/new");
+    assert_eq!(h.last_write()["params"]["cwd"], canonical);
+}
+
+/// opencode-question up to the `elicitation/create` on line 15: opened
+/// after the cold-service retry, model set, the message sent.
+fn question_asked() -> Harness {
+    let mut h = Harness::new(options());
+    for line in [2, 4, 6, 7] {
+        h.feed(frame_at(QUESTION, line));
+    }
+    let effects = Driver::set_model(&mut h.driver, "opencode-go/claude-haiku-5-5").unwrap();
+    h.absorb(effects);
+    assert_eq!(h.last_write(), &frame_at(QUESTION, 9));
+    h.feed(frame_at(QUESTION, 10));
+    h.send(UserMessage {
+        text: "In ONE call to your question tool, ask me two questions: which colour I prefer (options red, blue) and which sizes I want (options small, large; allow picking several). Then reply with one line: my colour and sizes.".into(),
+        ..Default::default()
+    });
+    assert_eq!(h.last_write(), &frame_at(QUESTION, 12));
+    for line in [13, 14, 15] {
+        h.feed(frame_at(QUESTION, line));
+    }
+    h
+}
+
+#[test]
+fn given_any_acp_chat_should_declare_form_questions_so_opencode_asks_them() {
+    // given
+    let h = Harness::new(options());
+
+    // then
+    let init = &h.writes[0];
+    assert_eq!(init["method"], "initialize");
+    assert_eq!(
+        init["params"]["clientCapabilities"]["elicitation"],
+        json!({"form": {}})
+    );
+    assert!(h.driver.capabilities().questions);
+}
+
+#[test]
+fn given_an_opencode_question_should_ask_each_question_once_with_its_choices_and_an_answer_of_its_own()
+ {
+    // given
+    let h = question_asked();
+
+    // then
+    let request = h.snapshot().requests.last().expect("a question");
+    assert_eq!(request.kind, crate::conversation::RequestKind::Question);
+    assert_eq!(request.title, "Questions");
+    let questions: Vec<_> = request
+        .questions
+        .iter()
+        .map(|q| {
+            (
+                q.id.as_str(),
+                q.header.as_str(),
+                q.question.as_str(),
+                q.options
+                    .iter()
+                    .map(|o| o.label.as_str())
+                    .collect::<Vec<_>>(),
+                q.multi_select,
+                q.allow_custom,
+            )
+        })
+        .collect();
+    assert_eq!(
+        questions,
+        vec![
+            (
+                "q0",
+                "Colour",
+                "Which colour do you prefer?",
+                vec!["Red", "Blue", "Skip this field"],
+                false,
+                true
+            ),
+            (
+                "q1",
+                "Sizes",
+                "Which sizes do you want?",
+                vec!["Small", "Large", "Skip this field"],
+                true,
+                true
+            ),
+        ]
+    );
+}
+
+#[test]
+fn given_answers_to_an_opencode_question_should_send_them_and_show_the_reply_that_uses_them() {
+    // given
+    let mut h = question_asked();
+    let id = h.snapshot().requests.last().unwrap().id.clone();
+
+    // when
+    let decision = Decision {
+        answers: [
+            ("q0".to_owned(), vec!["Blue".to_owned()]),
+            ("q1".to_owned(), vec!["Large".to_owned()]),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let effects = h.driver.respond(&id, &decision).unwrap();
+    h.absorb(effects);
+
+    // then: exactly the recorded answer, under JSON-RPC id 0.
+    assert_eq!(h.last_write(), &frame_at(QUESTION, 17));
+    for line in [18, 19, 20, 21] {
+        h.feed(frame_at(QUESTION, line));
+    }
+    assert!(h.snapshot().items.iter().any(|item| matches!(&item.body,
+        ItemBody::AssistantMessage { text } if text == "Colour: Blue. Sizes: Large.")));
+    assert!(
+        h.snapshot()
+            .requests
+            .iter()
+            .all(|r| r.status != crate::conversation::RequestStatus::Pending)
+    );
+}
+
+#[test]
+fn given_typed_answers_to_an_opencode_question_should_send_them_as_its_own_answer() {
+    // given
+    let mut h = question_asked();
+    let id = h.snapshot().requests.last().unwrap().id.clone();
+
+    // when
+    let decision = Decision {
+        answers: [
+            ("q0".to_owned(), vec!["green".to_owned()]),
+            (
+                "q1".to_owned(),
+                vec!["Small".to_owned(), "medium".to_owned()],
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let effects = h.driver.respond(&id, &decision).unwrap();
+    h.absorb(effects);
+
+    // then: OpenCode takes a non-empty `q{i}_custom` over the choice.
+    assert_eq!(
+        h.last_write()["result"],
+        json!({"action": "accept", "content": {
+            "q0_custom": "green", "q1": ["Small"], "q1_custom": "medium",
+        }})
+    );
+}
+
+#[test]
+fn given_a_skipped_opencode_question_should_leave_it_out_of_the_answer() {
+    // given
+    let mut h = question_asked();
+    let id = h.snapshot().requests.last().unwrap().id.clone();
+
+    // when
+    let decision = Decision {
+        answers: [
+            ("q0".to_owned(), vec!["Red".to_owned()]),
+            ("q1".to_owned(), vec!["Skip this field".to_owned()]),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let effects = h.driver.respond(&id, &decision).unwrap();
+    h.absorb(effects);
+
+    // then
+    assert_eq!(
+        h.last_write()["result"],
+        json!({"action": "accept", "content": {"q0": "Red"}})
+    );
 }
 
 #[test]

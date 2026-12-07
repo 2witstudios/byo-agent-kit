@@ -31,6 +31,15 @@ use super::{
 /// The agent's own name for its compaction metadata (OpenCode).
 const COMPACTION_META: &str = "opencode/compaction";
 
+/// Errors that mean the agent's service is still starting, not that the
+/// session cannot be opened. OpenCode 2.1.3 waits 5 seconds for its plugins
+/// to activate and then fails with the first, so an immediate retry gives
+/// them another 5 seconds (`opencode-question` lines 3–6).
+const STARTING_ERRORS: [&str; 2] = ["ServiceUnavailableError", "ServerUnavailable"];
+
+/// Tries after the first, about 30 seconds of a service still starting.
+const OPEN_RETRIES: u8 = 6;
+
 enum Call {
     Initialize,
     ListSessions(String),
@@ -131,6 +140,8 @@ pub struct AcpDriver {
     verified_resume_cwd: Option<String>,
     can_delete: bool,
     initialized: bool,
+    /// Times opening the session was retried while the service started.
+    open_retries: u8,
     auth_hint: String,
     /// True while the agent replays an earlier session's history on load.
     replaying: bool,
@@ -181,7 +192,8 @@ impl AcpDriver {
         Self::with_client(options, ClientInfo::new(name, title, version))
     }
 
-    fn with_client(options: OpenOptions, client_info: ClientInfo) -> Self {
+    fn with_client(mut options: OpenOptions, client_info: ClientInfo) -> Self {
+        options.cwd = canonical_dir(&options.cwd);
         let thread = Thread {
             agent_version: options.agent_version.clone(),
             driver: DriverKind::Acp,
@@ -205,6 +217,7 @@ impl AcpDriver {
             verified_resume_cwd: None,
             can_delete: false,
             initialized: false,
+            open_retries: 0,
             auth_hint: String::new(),
             replaying: false,
             replay: None,
@@ -1513,6 +1526,15 @@ impl AcpDriver {
             }
             Call::OpenSession { loading } => {
                 self.replaying = false;
+                if error.is_some()
+                    && self.open_retries < OPEN_RETRIES
+                    && STARTING_ERRORS.contains(&str_at(&frame["error"]["data"], "errorName"))
+                {
+                    self.open_retries += 1;
+                    self.replay = None;
+                    self.open_session(out);
+                    return;
+                }
                 if let Some(error) = error {
                     let hint = if self.auth_hint.is_empty() {
                         String::new()
@@ -2012,7 +2034,7 @@ impl Driver for AcpDriver {
             streaming: true,
             interrupt: true,
             approvals: true,
-            questions: self.options.require_exact_resume,
+            questions: true,
             resume: self.can_load,
             list_sessions: self.can_list,
             set_model: self.model_control.is_some(),
@@ -2033,17 +2055,18 @@ impl Driver for AcpDriver {
     }
 
     fn start(&mut self) -> Vec<Effect> {
-        let mut params = json!({
+        let params = json!({
             "protocolVersion": 1,
             "clientCapabilities": {
                 "fs": {"readTextFile": false, "writeTextFile": false},
                 "terminal": false,
+                // OpenCode asks its question tool's questions only of a
+                // client that declares form elicitation; otherwise it
+                // cancels them and tells the model to guess.
+                "elicitation": {"form": {}},
             },
             "clientInfo": self.client_info,
         });
-        if self.options.require_exact_resume {
-            params["clientCapabilities"]["elicitation"] = json!({"form": {}});
-        }
         vec![
             Effect::event(Event::Thread {
                 thread: self.thread.clone(),
@@ -2090,9 +2113,7 @@ impl Driver for AcpDriver {
         let mut out = Vec::new();
         match (frame.get("method").and_then(Value::as_str), frame.get("id")) {
             (Some("session/request_permission"), Some(_)) => self.permission(frame, &mut out),
-            (Some("elicitation/create"), Some(_)) if self.options.require_exact_resume => {
-                self.elicit(frame, &mut out)
-            }
+            (Some("elicitation/create"), Some(_)) => self.elicit(frame, &mut out),
             (Some(_), Some(id)) => out.push(Effect::Write(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -2420,6 +2441,22 @@ impl Driver for AcpDriver {
     fn native_cwd(&self) -> Option<&str> {
         self.verified_resume_cwd.as_deref()
     }
+}
+
+/// The directory with symlinks resolved, as the agent should see it: OpenCode
+/// keeps file snapshots (undo, revert) only for a session opened in the
+/// canonical path, and a sidecar on the same session must name the same one.
+/// A path that cannot be resolved is kept as given.
+fn canonical_dir(cwd: &str) -> String {
+    if cwd.is_empty() {
+        return String::new();
+    }
+    std::fs::canonicalize(cwd)
+        .map(|path| {
+            let path = path.to_string_lossy();
+            path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+        })
+        .unwrap_or_else(|_| cwd.to_owned())
 }
 
 fn session(update: SessionInfoUpdate) -> Effect {
