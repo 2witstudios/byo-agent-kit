@@ -739,7 +739,7 @@ fn given_opencode_startup_should_report_commands_models_modes_usage_cost_and_tur
         })
     );
     assert_eq!(usage.last, turn.usage.as_ref().unwrap().last);
-    assert_eq!(usage.total, None, "ACP reports no session total");
+    assert_eq!(usage.total, usage.last, "one turn so far");
     assert!(session.rate_limit.is_none() && session.mcp_servers.is_empty());
     assert!(session.account.is_none() && session.title.is_none());
     assert_eq!(
@@ -2390,4 +2390,47 @@ fn given_a_compaction_that_fails_should_say_why() {
         "{:?}",
         h.notices()
     );
+}
+
+#[test]
+fn given_several_opencode_turns_should_add_their_tokens_up_to_the_session_total() {
+    // given: opencode-sessions 19, a turn on glm-5.3-flash at effort high.
+    let mut h = fold_to(SESSIONS, 19);
+    let first = TokenCounts {
+        input_tokens: 18681,
+        output_tokens: 3,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 12,
+    };
+    let usage = h.snapshot().session.usage.clone().unwrap();
+    assert_eq!(usage.last, Some(first));
+    assert_eq!(usage.total, Some(first));
+
+    // when: a second turn (the shape of opencode-question 21).
+    h.send(UserMessage {
+        text: "again".into(),
+        ..Default::default()
+    });
+    h.reply("two");
+    h.answer(
+        json!({"stopReason": "end_turn", "usage": {"inputTokens": 6, "outputTokens": 214,
+        "totalTokens": 58192, "cachedReadTokens": 57575, "cachedWriteTokens": 397}, "_meta": {}}),
+    );
+
+    // then
+    let usage = h.snapshot().session.usage.clone().unwrap();
+    assert_eq!(usage.last.unwrap().output_tokens, 214);
+    assert_eq!(
+        usage.total,
+        Some(TokenCounts {
+            input_tokens: 18687,
+            output_tokens: 217,
+            cache_read_tokens: 57575,
+            cache_write_tokens: 397,
+            reasoning_tokens: 12,
+        })
+    );
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.usage.as_ref().unwrap().total, usage.total);
 }

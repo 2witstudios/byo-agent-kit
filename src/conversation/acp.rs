@@ -2089,13 +2089,18 @@ impl AcpDriver {
                 self.tools.clear();
                 self.pending.clear();
                 // `PromptResponse.usage`: what this turn used.
+                // ACP has no session total, so it is the sum of every turn
+                // since the chat opened the session (OpenCode sums a turn's
+                // steps into `PromptResponse.usage`).
                 let usage = token_counts(&result["usage"]).map(|counts| {
                     self.usage.last = Some(counts);
+                    self.usage.total = Some(add_counts(self.usage.total, counts));
                     out.push(session(SessionInfoUpdate {
                         usage: Some(self.usage.clone()),
                         ..Default::default()
                     }));
                     Usage {
+                        total: self.usage.total,
                         last: Some(counts),
                         context_used: self.usage.context_used,
                         context_window: self.usage.context_window,
@@ -2866,6 +2871,17 @@ fn token_counts(usage: &Value) -> Option<TokenCounts> {
         cache_write_tokens: n("cachedWriteTokens"),
         reasoning_tokens: n("thoughtTokens"),
     })
+}
+
+fn add_counts(total: Option<TokenCounts>, turn: TokenCounts) -> TokenCounts {
+    let total = total.unwrap_or_default();
+    TokenCounts {
+        input_tokens: total.input_tokens + turn.input_tokens,
+        output_tokens: total.output_tokens + turn.output_tokens,
+        cache_read_tokens: total.cache_read_tokens + turn.cache_read_tokens,
+        cache_write_tokens: total.cache_write_tokens + turn.cache_write_tokens,
+        reasoning_tokens: total.reasoning_tokens + turn.reasoning_tokens,
+    }
 }
 
 fn file_name(path: &str) -> &str {
