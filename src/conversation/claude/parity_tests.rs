@@ -865,6 +865,75 @@ fn given_auto_mode_on_for_the_model_should_step_through_auto_as_claudes_tui_does
     }
 }
 
+/// The picker's modes as (id, label).
+fn picker(replay: &Replay) -> Vec<(String, String)> {
+    replay
+        .snapshot()
+        .session
+        .modes
+        .iter()
+        .map(|m| (m.id.clone(), m.label.clone()))
+        .collect()
+}
+
+#[test]
+fn given_a_bypass_launch_should_offer_bypass_and_claudes_auto_under_the_titles_claudes_tui_gives_them()
+ {
+    // given: `claude-permissions`, whose models say `supportsAutoMode: true`,
+    // launched with bypass permissions and without
+    let bypass = Replay::new(
+        fixture!("claude-permissions"),
+        OpenOptions {
+            permission: PermissionMode::Auto,
+            ..options()
+        },
+    )
+    .finish();
+    let plain = Replay::play(fixture!("claude-permissions"));
+
+    // then: the picker offers what Shift+Tab steps through, each under
+    // the title Claude Code 2.1.335's own mode table gives it
+    let titled = |ids: &[&str]| -> Vec<(String, String)> {
+        ids.iter()
+            .map(|id| {
+                let title = match *id {
+                    "default" => "Manual",
+                    "acceptEdits" => "Accept edits",
+                    "plan" => "Plan",
+                    "bypassPermissions" => "Bypass Permissions",
+                    "auto" => "Auto",
+                    other => panic!("{other}"),
+                };
+                ((*id).to_owned(), title.to_owned())
+            })
+            .collect()
+    };
+    assert_eq!(
+        picker(&bypass),
+        titled(&[
+            "default",
+            "acceptEdits",
+            "plan",
+            "bypassPermissions",
+            "auto"
+        ])
+    );
+    assert_eq!(
+        picker(&plain),
+        titled(&["default", "acceptEdits", "plan", "auto"])
+    );
+    for replay in [&bypass, &plain] {
+        let ids: Vec<String> = picker(replay).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, replay.snapshot().session.mode_cycle);
+    }
+}
+
+#[test]
+fn given_claudes_other_modes_should_label_them_as_claudes_tui_does() {
+    assert_eq!(mode_label("dontAsk"), "Don't Ask");
+    assert_eq!(mode_label("someNewMode"), "someNewMode");
+}
+
 #[test]
 fn given_a_model_without_auto_mode_should_leave_auto_out_of_the_cycle() {
     // given: a session whose models do not offer auto mode

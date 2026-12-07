@@ -17,8 +17,8 @@ use tempfile::NamedTempFile;
 
 use super::*;
 use crate::conversation::{
-    ActionReply, ActionToken, Attachment, Conversation, ConversationAction, Mention, SessionOrigin,
-    Snapshot, SubagentProgress,
+    ActionReply, ActionToken, Attachment, Conversation, ConversationAction, Mention, RemoteControl,
+    SessionOrigin, Snapshot, SubagentProgress,
 };
 
 const STARTUP: &str =
@@ -588,7 +588,7 @@ fn given_the_startup_capture_should_send_what_the_client_sent_and_hold_the_whole
     assert_eq!(
         modes,
         [
-            ("default", "Ask first"),
+            ("default", "Manual"),
             ("acceptEdits", "Accept edits"),
             ("plan", "Plan"),
             ("auto", "Auto"),
@@ -1892,4 +1892,286 @@ fn given_a_follow_up_that_joined_the_turn_should_keep_that_turn_when_it_ends() {
         items.iter().all(|i| i.turn_id.as_deref() == Some("turn-1")),
         "{items:?}"
     );
+}
+
+// ----- Permission modes and launch flags
+
+/// A tool ask Claude makes even in bypass permissions, as a chat agent
+/// launched with `--dangerously-skip-permissions` received it live (its
+/// command left out).
+fn safety_check_ask(kind: &str, reason: &str) -> Value {
+    json!({
+        "type": "control_request", "request_id": "7ba5d769-10f2-46e4-bd21-d83d8ec0eb93",
+        "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash",
+            "input": {"command": "rm -rf $(cat stale.txt)", "description": "Regenerate into a temp generated dir"},
+            "description": "Regenerate into a temp generated dir",
+            "classifier_approvable": false, "decision_reason": reason,
+            "decision_reason_type": kind, "permission_suggestions": [],
+            "suppress_always_allow_rule": true, "tool_use_id": "toolu_01Ckxn2wcwAAN12qibzfAKgd"
+        }
+    })
+}
+
+fn requests(events: &[Event]) -> Vec<&RuntimeRequest> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Request { request } => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn given_a_safety_check_in_bypass_permissions_should_say_on_the_card_why_claude_still_asks() {
+    // given: a chat agent launched with bypass permissions
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        permission: PermissionMode::Auto,
+        ..options()
+    });
+    driver.start();
+    let mut init = frame(CONTROLS, 13);
+    init["permissionMode"] = json!("bypassPermissions");
+    driver.handle(&init);
+
+    for (kind, reason) in [
+        (
+            "safetyCheck",
+            "Dangerous rm operation on statically-unresolvable target: command substitution output",
+        ),
+        (
+            "subcommandResults",
+            "Dangerous rm operation on '*': Claude Code can't follow the directory changes in this command, so it can't tell what that would remove",
+        ),
+    ] {
+        // when: Claude's safety check asks anyway
+        let events = effect_events(driver.handle(&safety_check_ask(kind, reason)));
+
+        // then: the card names the check and its reason
+        let request = requests(&events)[0];
+        assert_eq!(request.kind, RequestKind::Command);
+        assert_eq!(
+            request.title,
+            format!(
+                "Run a command — Claude's safety check asks even in Bypass Permissions: {reason}"
+            )
+        );
+        assert_eq!(request.detail, "rm -rf $(cat stale.txt)");
+    }
+}
+
+#[test]
+fn given_a_reason_outside_bypass_permissions_should_show_it_without_escape_codes() {
+    // given: an agent in Claude's default mode
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    driver.handle(&frame(CONTROLS, 13));
+
+    // when: a safety check with colour codes, then a rule's ask
+    let check = safety_check_ask("safetyCheck", "\u{1b}[1mDangerous rm\u{1b}[22m operation");
+    let checked = effect_events(driver.handle(&check));
+    let mut rule = safety_check_ask("rule", "Permission rule 'Bash(rm:*)' requires approval");
+    rule["request_id"] = json!("rule-ask");
+    let request = rule["request"].as_object_mut().unwrap();
+    request.remove("classifier_approvable");
+    let ruled = effect_events(driver.handle(&rule));
+
+    // then
+    assert_eq!(
+        requests(&checked)[0].title,
+        "Run a command — Claude's safety check: Dangerous rm operation"
+    );
+    assert_eq!(
+        requests(&ruled)[0].title,
+        "Run a command — Permission rule 'Bash(rm:*)' requires approval"
+    );
+}
+
+#[test]
+fn given_an_ask_with_no_reason_should_keep_the_plain_title() {
+    let mut driver = ClaudeDriver::new(options());
+    let mut ask = safety_check_ask("safetyCheck", "");
+    let request = ask["request"].as_object_mut().unwrap();
+    for key in [
+        "decision_reason",
+        "decision_reason_type",
+        "classifier_approvable",
+    ] {
+        request.remove(key);
+    }
+    let events = effect_events(driver.handle(&ask));
+    assert_eq!(requests(&events)[0].title, "Run a command");
+}
+
+#[test]
+fn given_claude_changes_mode_by_itself_should_show_the_mode_it_reports() {
+    // given: an agent in plan mode (`claude-controls:99`)
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    driver.handle(&frame(CONTROLS, 13));
+
+    for mode in ["plan", "default", "bypassPermissions"] {
+        // when: Claude reports a mode no request of ours asked for, as it
+        // does when a plan is approved or Remote Control changes it
+        let mut status = frame(CONTROLS, 99);
+        status["permissionMode"] = json!(mode);
+        let events = effect_events(driver.handle(&status));
+
+        // then: the header and the picker follow it
+        let update = session_updates(&events);
+        assert_eq!(update.len(), 1, "{events:?}");
+        assert_eq!(update[0].current_mode.as_deref(), Some(mode));
+        let modes = &driver.session.modes;
+        assert!(modes.iter().any(|m| m.id == mode), "{modes:?}");
+    }
+
+    // and: a status with no mode changes nothing
+    let mut requesting = frame(CONTROLS, 99);
+    requesting.as_object_mut().unwrap().remove("permissionMode");
+    requesting["status"] = json!("requesting");
+    assert!(session_updates(&effect_events(driver.handle(&requesting))).is_empty());
+}
+
+fn remote_control_driver(name: Option<&str>) -> (ClaudeDriver, Vec<Effect>) {
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        remote_control: Some(RemoteControl {
+            name: name.map(str::to_owned),
+        }),
+        ..options()
+    });
+    let started = driver.start();
+    (driver, started)
+}
+
+#[test]
+fn given_remote_control_asked_at_launch_should_turn_it_on_after_initialize() {
+    for (name, request) in [
+        (None, json!({"subtype": "remote_control", "enabled": true})),
+        (
+            Some("pu demo"),
+            json!({"subtype": "remote_control", "enabled": true, "name": "pu demo"}),
+        ),
+    ] {
+        let (_, started) = remote_control_driver(name);
+        let written = writes(&started);
+        let at = written
+            .iter()
+            .position(|w| w["request"]["subtype"] == "remote_control")
+            .expect("remote_control sent");
+        assert!(
+            written[..at]
+                .iter()
+                .any(|w| w["request"]["subtype"] == "initialize"),
+            "after initialize"
+        );
+        assert_eq!(written[at]["request"], request);
+    }
+
+    // and: never without being asked
+    let mut plain = ClaudeDriver::new(options());
+    assert!(
+        !writes(&plain.start())
+            .iter()
+            .any(|w| w["request"]["subtype"] == "remote_control")
+    );
+}
+
+fn notices(events: &[Event]) -> Vec<(NoticeLevel, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Item { item } => match &item.body {
+                ItemBody::Notice { level, text } => Some((*level, text.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn given_remote_control_on_should_show_the_session_link_but_never_the_connect_link() {
+    // given
+    let (mut driver, started) = remote_control_driver(None);
+    let id = writes(&started)
+        .iter()
+        .find(|w| w["request"]["subtype"] == "remote_control")
+        .unwrap()["request_id"]
+        .clone();
+
+    // when: Claude's reply, as it came live
+    let events = effect_events(driver.handle(&json!({
+        "type": "control_response",
+        "response": {"subtype": "success", "request_id": id, "response": {
+            "session_url": "https://claude.ai/code/session_01AbCdEf",
+            "connect_url": "https://claude.ai/code?environment=env_secret",
+            "environment_id": "env_secret", "bridge_epoch": 1,
+            "bridge_session_id": "cse_01AbCdEf", "keeps_session_on_exit": false
+        }}
+    })));
+
+    // then
+    let shown = notices(&events);
+    assert_eq!(
+        shown,
+        [(
+            NoticeLevel::Info,
+            "Remote Control is on: https://claude.ai/code/session_01AbCdEf".to_owned()
+        )]
+    );
+    assert!(!format!("{events:?}").contains("env_secret"));
+}
+
+#[test]
+fn given_remote_control_refused_or_dropped_should_warn_in_the_chat() {
+    // given
+    let (mut driver, started) = remote_control_driver(None);
+    let id = writes(&started)
+        .iter()
+        .find(|w| w["request"]["subtype"] == "remote_control")
+        .unwrap()["request_id"]
+        .clone();
+
+    // when: Claude refuses it
+    let refused = effect_events(driver.handle(&json!({
+        "type": "control_response",
+        "response": {"subtype": "error", "request_id": id,
+            "error": "Remote Control is disabled by your organization's policy",
+            "error_code": "remote_control_policy_disabled"}
+    })));
+    // and: a bridge that fails later
+    let failed = effect_events(driver.handle(&json!({
+        "type": "system", "subtype": "bridge_state", "state": "failed",
+        "detail": "The session ended elsewhere", "failure_kind": "terminal",
+        "bridge_epoch": 1, "uuid": "u-1", "session_id": "s-1"
+    })));
+    // and: the states of one that works
+    let fine: Vec<Event> = ["ready", "connected"]
+        .into_iter()
+        .flat_map(|state| {
+            effect_events(driver.handle(&json!({
+                "type": "system", "subtype": "bridge_state", "state": state,
+                "bridge_epoch": 1, "uuid": "u-2", "session_id": "s-1"
+            })))
+        })
+        .collect();
+
+    // then
+    assert_eq!(
+        notices(&refused),
+        [(
+            NoticeLevel::Warning,
+            "Remote Control didn't start: Remote Control is disabled by your organization's policy"
+                .to_owned()
+        )]
+    );
+    assert_eq!(
+        notices(&failed),
+        [(
+            NoticeLevel::Warning,
+            "Remote Control stopped: The session ended elsewhere".to_owned()
+        )]
+    );
+    assert!(notices(&fine).is_empty());
 }

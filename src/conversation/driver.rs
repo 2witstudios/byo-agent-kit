@@ -191,6 +191,17 @@ pub struct OpenOptions {
     /// `resume` itself. Only a driver reporting `Capabilities::fork` is
     /// handed one.
     pub fork: Option<SessionOrigin>,
+    /// Turn on the agent's Remote Control when the session starts, as its
+    /// terminal's `--remote-control [name]` does. Only the Claude driver
+    /// uses it; the others ignore it.
+    pub remote_control: Option<RemoteControl>,
+}
+
+/// Remote Control asked for at launch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteControl {
+    /// The remote session's name. `None` lets the agent name it.
+    pub name: Option<String>,
 }
 
 /// IDs the engine assigns to a submitted message and the turn it starts.
