@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4] · 2026-12-07
+
+### Fixed
+
+- A secret answer that is only whitespace is recorded as answered, still shown as "(hidden)", instead of declined.
+- Claude Code: a message sent while a rewind is pending forks from the boundary Claude confirms, not from a reply the rewind removed.
+- Claude Code: a fork at any part of a record a rewind removed is refused, including a record that holds only tool calls.
+
 ## [0.1.0-alpha.3] · 2026-12-07
 
 ### Added
@@ -129,6 +137,7 @@
 - Embed a native ACP agent in a Rust application through the driver and shared conversation types.
 - Open existing native sessions by ID and working directory, with support for history replay, permission requests, and optional agent controls.
 
+[0.1.0-alpha.4]: https://github.com/2witstudios/byo-agent-kit/releases/tag/v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/2witstudios/byo-agent-kit/releases/tag/v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/2witstudios/byo-agent-kit/releases/tag/v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/2witstudios/byo-agent-kit/releases/tag/v0.1.0-alpha.1

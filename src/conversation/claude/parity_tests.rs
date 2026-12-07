@@ -2285,6 +2285,14 @@ fn given_a_rewind_removed_a_reply_should_refuse_to_fork_at_it_and_keep_earlier_r
         let message = gone.rsplit_once(':').map_or(gone.as_str(), |(m, _)| m);
         assert!(fork(&mut replay, Some(message)).is_err(), "{message}");
     }
+    // and: nor a record holding only tool calls (99 and 116 share one API
+    // message), by its message ID or block key
+    for key in [
+        "s:msg_011ChmgrMRxPtEMLzpfP3xQo",
+        "s:msg_011ChmgrMRxPtEMLzpfP3xQo:1",
+    ] {
+        assert!(fork(&mut replay, Some(key)).is_err(), "{key}");
+    }
     // and: a reply before the cutoff still can
     assert!(fork(&mut replay, Some(&kept[0])).is_ok(), "{}", kept[0]);
 }
@@ -2329,6 +2337,10 @@ fn given_a_message_sent_while_a_rewind_runs_should_keep_it() {
         .collect();
     assert!(removed.contains(&FIRST_MESSAGE.to_owned()));
     assert!(!removed.contains(&"edited".to_owned()), "{removed:?}");
+    // and: a fork before it cuts where Claude says the conversation now
+    // ends, not at a reply the rewind discarded
+    let boundary = fork(&mut replay, None).unwrap();
+    assert_eq!(fork(&mut replay, Some("edited")), Ok(boundary));
 }
 
 #[test]
