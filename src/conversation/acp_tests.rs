@@ -9,11 +9,13 @@ use serde_json::{Value, json};
 
 use super::AcpDriver;
 use crate::conversation::{
-    Attachment, Capabilities, CommandKind, Conversation, Cost, Decision, Driver, DriverKind,
-    Effect, Event, FailureKind, FileChangeKind, ItemBody, ItemStatus, Mention, NoticeLevel,
-    OpenOptions, OptionKind, PreparedAttachment, SendIds, Snapshot, Thread, TokenCounts,
+    ActionReply, ActionToken, Attachment, Capabilities, CommandKind, Conversation,
+    ConversationAction, Cost, Decision, Driver, DriverError, DriverKind, Effect, Event,
+    FailureKind, FileChangeKind, ItemBody, ItemStatus, Mention, NoticeLevel, OpenOptions,
+    OptionKind, PreparedAttachment, SendIds, SessionOrigin, Snapshot, Thread, TokenCounts,
     TurnStatus, UserMessage,
 };
+use crate::conversation::{Diagnostic, DiagnosticSeverity, FileChange};
 
 const STARTUP: &str =
     include_str!("../../tests/fixtures/conversation/live/opencode-startup.ndjson");
@@ -340,6 +342,8 @@ struct Harness {
     conversation: Conversation,
     writes: Vec<Value>,
     unmatched: VecDeque<Value>,
+    /// OpenCode title lookups, kept apart: the recordings made none.
+    lookups: Vec<Value>,
     events: Vec<Event>,
     sends: usize,
     files: tempfile::TempDir,
@@ -361,6 +365,7 @@ impl Harness {
             conversation,
             writes: Vec::new(),
             unmatched: VecDeque::new(),
+            lookups: Vec::new(),
             events: Vec::new(),
             sends: 0,
             files: tempfile::tempdir().unwrap(),
@@ -382,6 +387,13 @@ impl Harness {
                 Effect::Write(mut frame) => {
                     if let Some(version) = frame.pointer_mut("/params/clientInfo/version") {
                         *version = json!("0.0.0");
+                    }
+                    if frame["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("title-"))
+                    {
+                        self.lookups.push(frame);
+                        continue;
                     }
                     self.writes.push(frame.clone());
                     self.unmatched.push_back(frame);
@@ -614,9 +626,11 @@ impl Harness {
 }
 
 /// Client capabilities the driver declares that the older captures
-/// (2026-12-01) did not: form questions.
+/// (2026-12-01) did not: form questions, OpenCode's child-session updates and compaction progress.
 fn added_client_capabilities(recorded: &mut Value) {
     recorded["elicitation"] = json!({"form": {}});
+    recorded["_meta"] = json!({"opencode/child-session-updates": true});
+    recorded["session"] = json!({"compaction": {}});
 }
 
 fn opencode_agent() -> Value {
@@ -737,7 +751,7 @@ fn given_opencode_startup_should_report_commands_models_modes_usage_cost_and_tur
         })
     );
     assert_eq!(usage.last, turn.usage.as_ref().unwrap().last);
-    assert_eq!(usage.total, None, "ACP reports no session total");
+    assert_eq!(usage.total, usage.last, "one turn so far");
     assert!(session.rate_limit.is_none() && session.mcp_servers.is_empty());
     assert!(session.account.is_none() && session.title.is_none());
     assert_eq!(
@@ -757,6 +771,7 @@ fn given_opencode_startup_should_report_commands_models_modes_usage_cost_and_tur
             compact: true,
             cost: true,
             list_sessions: true,
+            fork: true,
             ..Default::default()
         }
     );
@@ -2026,4 +2041,955 @@ fn given_an_agent_without_session_listing_should_not_offer_the_list_sessions_act
         "protocolVersion":1,"agentCapabilities":{"loadSession":true}
     }}));
     assert!(!h.driver.capabilities().list_sessions);
+}
+
+const SUBAGENT: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-subagent.ndjson");
+const SUBAGENT_NO_OPT_IN: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-subagent-no-opt-in.ndjson");
+
+/// Fold a parity capture (2026-12-07) through a fresh driver: every frame
+/// the agent sent, and the person's `send` and `set_model` / `set_effort`
+/// calls. What the driver writes is not compared: those captures were made
+/// by a client that sends requests in its own order.
+fn fold(fixture: &str) -> Harness {
+    fold_to(fixture, usize::MAX)
+}
+
+/// [`fold`] up to and including this 1-based line.
+fn fold_to(fixture: &str, last: usize) -> Harness {
+    let mut h = Harness::new(options());
+    for line in fixture.lines().take(last) {
+        let line: Value = serde_json::from_str(line).unwrap();
+        match line["call"].as_str() {
+            Some("send") => h.send(UserMessage {
+                text: line["text"].as_str().unwrap().to_owned(),
+                ..Default::default()
+            }),
+            Some("set_model") => {
+                let effects =
+                    Driver::set_model(&mut h.driver, line["model"].as_str().unwrap()).unwrap();
+                h.absorb(effects);
+            }
+            Some("set_effort") => {
+                let effects =
+                    Driver::set_effort(&mut h.driver, line["effort"].as_str().unwrap()).unwrap();
+                h.absorb(effects);
+            }
+            Some(_) => {}
+            None if line["dir"] == "in" => h.feed(line["frame"].clone()),
+            None => {}
+        }
+    }
+    h
+}
+
+fn item<'a>(h: &'a Harness, id: &str) -> &'a crate::conversation::Item {
+    h.snapshot()
+        .items
+        .iter()
+        .find(|item| item.id == id)
+        .unwrap_or_else(|| panic!("no item {id}"))
+}
+
+fn top_level_replies(h: &Harness) -> Vec<String> {
+    h.snapshot()
+        .items
+        .iter()
+        .filter(|item| item.parent_item_id.is_none())
+        .filter_map(|item| match &item.body {
+            ItemBody::AssistantMessage { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn given_any_acp_chat_should_ask_for_opencode_child_session_updates() {
+    let h = Harness::new(options());
+    assert_eq!(
+        h.writes[0]["params"]["clientCapabilities"]["_meta"]["opencode/child-session-updates"],
+        true
+    );
+}
+
+#[test]
+fn given_an_opencode_subagent_with_child_updates_should_show_it_as_a_subagent_with_its_own_items() {
+    // given / when
+    let h = fold(SUBAGENT);
+
+    // then
+    let parent = "toolu_01TU1xCpUqsYAk6j5T3msa2K";
+    assert_subagent(
+        &h,
+        parent,
+        "ses_db15f6cb9ffeDfASjKDwI7IFxo:toolu_013HWUKHSM5f1HLEXm8L5VWy",
+    );
+}
+
+#[test]
+fn given_an_opencode_subagent_without_child_updates_should_still_keep_its_output_out_of_the_reply()
+{
+    // given / when: child frames arrive as the parent's own session/update.
+    let h = fold(SUBAGENT_NO_OPT_IN);
+
+    // then
+    assert_subagent(
+        &h,
+        "toolu_01EaB38DeRocG1N5cYsvXqNP",
+        "ses_db1238a61ffe2HNOuG1XbjfGvk:toolu_01Xo8rHTDoKERUduc6aVNwgU",
+    );
+}
+
+fn assert_subagent(h: &Harness, parent: &str, child_tool: &str) {
+    let card = item(h, parent);
+    assert_eq!(card.status, ItemStatus::Completed);
+    match &card.body {
+        ItemBody::Subagent {
+            title,
+            agent,
+            progress,
+            ..
+        } => {
+            assert_eq!(title, "Read README first line");
+            assert_eq!(agent.as_deref(), Some("general"));
+            let progress = progress.as_ref().expect("live progress");
+            assert_eq!(progress.tool_uses, Some(1));
+            assert_eq!(progress.last_tool.as_deref(), Some("read"));
+        }
+        other => panic!("not a subagent: {other:?}"),
+    }
+    let tool = item(h, child_tool);
+    assert_eq!(tool.parent_item_id.as_deref(), Some(parent));
+    assert_eq!(tool.status, ItemStatus::Completed);
+    let child_replies: Vec<_> = h
+        .snapshot()
+        .items
+        .iter()
+        .filter(|item| item.parent_item_id.as_deref() == Some(parent))
+        .filter_map(|item| match &item.body {
+            ItemBody::AssistantMessage { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(child_replies, vec!["# Demo"]);
+    assert_eq!(top_level_replies(h), vec!["# Demo".to_owned()]);
+    assert_eq!(
+        h.snapshot().turn.as_ref().unwrap().status,
+        TurnStatus::Completed
+    );
+}
+
+#[test]
+fn given_a_subagent_inside_a_subagent_should_nest_it_under_the_inner_tool_call() {
+    // given: a running turn with a subagent tool (synthetic, after the
+    // opencode-subagent shapes).
+    let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
+    h.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+    let subagent = |id: &str, description: &str| {
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "name": "subagent",
+            "kind": "think", "status": "in_progress",
+            "rawInput": {"agent": "general", "description": description, "prompt": "p"}})
+    };
+    h.update(subagent("outer", "Outer"));
+    let child = |id: &str, parent: &str, depth: u8, title: &str, update: Value| {
+        json!({"jsonrpc": "2.0", "method": "opencode/session/child_update", "params": {
+            "rootSessionId": SESSION, "childSessionId": id, "parentSessionId": parent,
+            "depth": depth, "title": title, "type": "update", "update": update}})
+    };
+
+    // when
+    h.feed(child("c1", SESSION, 1, "Outer", {
+        let mut inner = subagent("c1:inner", "Inner");
+        inner["_meta"] = json!({"opencode/child-session": {"id": "c1"}});
+        inner
+    }));
+    h.feed(child(
+        "c2",
+        "c1",
+        2,
+        "Inner",
+        json!({
+        "sessionUpdate": "agent_message_chunk", "messageId": "m2",
+        "content": {"type": "text", "text": "deep"}}),
+    ));
+
+    // then
+    assert_eq!(
+        item(&h, "c1:inner").parent_item_id.as_deref(),
+        Some("outer")
+    );
+    assert_eq!(
+        item(&h, "msg:m2").parent_item_id.as_deref(),
+        Some("c1:inner")
+    );
+    assert!(top_level_replies(&h).is_empty());
+}
+
+const RETRY: &str = include_str!("../../tests/fixtures/conversation/live/opencode-retry.ndjson");
+const ERRORS: &str = include_str!("../../tests/fixtures/conversation/live/opencode-errors.ndjson");
+
+#[test]
+fn given_opencode_retrying_an_overloaded_provider_should_show_it_until_the_next_try() {
+    // given / when: opencode-retry 13, `_meta["opencode/retry"]` after a 503.
+    let h = fold_to(RETRY, 13);
+
+    // then
+    let activity = h.snapshot().session.activity.clone().expect("retrying");
+    assert_eq!(activity.kind, crate::conversation::ActivityKind::Overloaded);
+    assert_eq!(
+        activity.message,
+        "The server is overloaded. Please try again later."
+    );
+    assert_eq!(activity.attempt, Some(2));
+    assert_eq!(
+        activity.next_retry_at_ms,
+        Some(
+            chrono::DateTime::parse_from_rfc3339("2026-12-07T04:41:44.546Z")
+                .unwrap()
+                .timestamp_millis()
+        )
+    );
+    assert!(activity.since_ms > 0);
+    assert!(h.snapshot().turn.as_ref().unwrap().acknowledged);
+
+    // when: line 14 clears it when the next step starts.
+    let h = fold_to(RETRY, 14);
+
+    // then
+    assert_eq!(h.snapshot().session.activity, None);
+}
+
+#[test]
+fn given_opencode_retries_then_a_reply_should_end_the_turn_with_no_activity_left() {
+    let h = fold_to(RETRY, 19);
+    assert_eq!(h.snapshot().session.activity, None);
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.status, TurnStatus::Completed);
+    assert_eq!(top_level_replies(&h), vec!["ok".to_owned()]);
+}
+
+#[test]
+fn given_a_provider_that_refuses_the_key_should_fail_the_turn_as_not_signed_in() {
+    // given / when: opencode-retry 22, a 401 from the provider.
+    let h = fold(RETRY);
+
+    // then
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert_eq!(turn.failure, Some(FailureKind::Auth));
+}
+
+#[test]
+fn given_a_provider_error_should_fail_the_turn_with_the_providers_own_message() {
+    // given / when: opencode-errors 14, errorName provider.invalid-request.
+    let h = fold_to(ERRORS, 14);
+
+    // then
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert_eq!(turn.failure, Some(FailureKind::Other));
+    assert_eq!(
+        turn.error.as_deref(),
+        Some("This model's maximum context length is 100 tokens.")
+    );
+}
+
+#[test]
+fn given_a_provider_quota_error_should_fail_the_turn_as_a_usage_limit() {
+    // given
+    let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
+    h.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+    let prompt = h.last_write()["id"].clone();
+
+    // when: error names from the 2.1.3 adapter (`provider.free-limit`,
+    // `provider.quota`, `provider.rate-limit`).
+    h.feed(
+        json!({"jsonrpc": "2.0", "id": prompt, "error": {"code": -32603,
+        "message": "Internal error: Free usage exceeded",
+        "data": {"service": "session", "errorName": "provider.free-limit"}}}),
+    );
+
+    // then
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.failure, Some(FailureKind::UsageLimit));
+    assert_eq!(turn.error.as_deref(), Some("Free usage exceeded"));
+}
+
+const SESSIONS: &str =
+    include_str!("../../tests/fixtures/conversation/live/opencode-sessions.ndjson");
+
+fn compaction_item<'a>(
+    h: &'a Harness,
+    id: &str,
+) -> (&'a crate::conversation::Item, Option<&'a str>) {
+    let item = item(h, id);
+    match &item.body {
+        ItemBody::Compaction { summary } => (item, summary.as_deref()),
+        other => panic!("not a compaction: {other:?}"),
+    }
+}
+
+#[test]
+fn given_any_acp_chat_should_ask_for_compaction_progress_and_summaries() {
+    let h = Harness::new(options());
+    assert_eq!(
+        h.writes[0]["params"]["clientCapabilities"]["session"],
+        json!({"compaction": {}})
+    );
+}
+
+#[test]
+fn given_opencode_compacting_should_show_it_running_then_its_summary() {
+    // given / when: opencode-sessions 22, `compaction_update in_progress`.
+    let h = fold_to(SESSIONS, 22);
+
+    // then
+    let id = "compaction:msg_24ed2ed98001PNpY61S46BPJVC";
+    let (item, summary) = compaction_item(&h, id);
+    assert_eq!(item.status, ItemStatus::Running);
+    assert_eq!(summary, None);
+    let activity = h.snapshot().session.activity.clone().expect("compacting");
+    assert_eq!(activity.kind, crate::conversation::ActivityKind::Compacting);
+
+    // when: the summary streams (23–29) and the compaction ends (30–31).
+    let h = fold_to(SESSIONS, 31);
+
+    // then
+    let (item, summary) = compaction_item(&h, id);
+    assert_eq!(item.status, ItemStatus::Completed);
+    let summary = summary.expect("a summary");
+    assert!(summary.starts_with("## Objective"), "{summary}");
+    let streamed: String = SESSIONS
+        .lines()
+        .skip(22)
+        .take(7)
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            v["frame"]["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(summary, streamed);
+    assert_eq!(h.snapshot().session.activity, None);
+    assert_eq!(
+        h.snapshot().turn.as_ref().unwrap().status,
+        TurnStatus::Completed
+    );
+}
+
+#[test]
+fn given_a_compaction_that_fails_should_say_why() {
+    // given / when: opencode-errors 10–13, automatic compaction after a
+    // context overflow whose summary OpenCode rejects.
+    let h = fold_to(ERRORS, 13);
+
+    // then
+    let (item, _) = compaction_item(&h, "compaction:msg_24ed5951f001J9Hl0xXz4I9wDr");
+    assert_eq!(item.status, ItemStatus::Failed);
+    assert_eq!(h.snapshot().session.activity, None);
+    assert!(
+        h.notices()
+            .iter()
+            .any(|n| n.contains("Compaction summary did not match the required template")),
+        "{:?}",
+        h.notices()
+    );
+}
+
+#[test]
+fn given_several_opencode_turns_should_add_their_tokens_up_to_the_session_total() {
+    // given: opencode-sessions 19, a turn on glm-5.3-flash at effort high.
+    let mut h = fold_to(SESSIONS, 19);
+    let first = TokenCounts {
+        input_tokens: 18681,
+        output_tokens: 3,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 12,
+    };
+    let usage = h.snapshot().session.usage.clone().unwrap();
+    assert_eq!(usage.last, Some(first));
+    assert_eq!(usage.total, Some(first));
+
+    // when: a second turn (the shape of opencode-question 21).
+    h.send(UserMessage {
+        text: "again".into(),
+        ..Default::default()
+    });
+    h.reply("two");
+    h.answer(
+        json!({"stopReason": "end_turn", "usage": {"inputTokens": 6, "outputTokens": 214,
+        "totalTokens": 58192, "cachedReadTokens": 57575, "cachedWriteTokens": 397}, "_meta": {}}),
+    );
+
+    // then
+    let usage = h.snapshot().session.usage.clone().unwrap();
+    assert_eq!(usage.last.unwrap().output_tokens, 214);
+    assert_eq!(
+        usage.total,
+        Some(TokenCounts {
+            input_tokens: 18687,
+            output_tokens: 217,
+            cache_read_tokens: 57575,
+            cache_write_tokens: 397,
+            reasoning_tokens: 12,
+        })
+    );
+    let turn = h.snapshot().turn.as_ref().unwrap();
+    assert_eq!(turn.usage.as_ref().unwrap().total, usage.total);
+}
+
+#[test]
+fn given_opencode_model_switches_should_keep_the_effort_list_and_choice_to_the_new_model() {
+    let efforts = |h: &Harness| {
+        let s = &h.snapshot().session;
+        (
+            s.efforts.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+            s.current_effort.clone(),
+            h.driver.capabilities().set_effort,
+        )
+    };
+    let all = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+
+    // glm-5.3-flash at high (opencode-sessions 13).
+    assert_eq!(
+        efforts(&fold_to(SESSIONS, 13)),
+        (
+            all(&["low", "high", "max", "default"]),
+            Some("high".into()),
+            true
+        )
+    );
+    // To haiku: its own list, back to `default` (34).
+    assert_eq!(
+        efforts(&fold_to(SESSIONS, 34)),
+        (
+            all(&["none", "low", "medium", "high", "xhigh", "max", "default"]),
+            Some("default".into()),
+            true
+        )
+    );
+    // To MiniMax-M4, which has no variants: no effort at all (37).
+    assert_eq!(efforts(&fold_to(SESSIONS, 37)), (Vec::new(), None, false));
+    // Back to glm and up to max, then to haiku: max is valid there too, but
+    // OpenCode resets it, and the chat shows what OpenCode chose (43, 46).
+    assert_eq!(efforts(&fold_to(SESSIONS, 43)).1, Some("max".into()));
+    assert_eq!(efforts(&fold_to(SESSIONS, 46)).1, Some("default".into()));
+}
+
+#[test]
+fn given_an_effort_the_model_does_not_offer_should_warn_and_keep_the_current_one() {
+    // given / when: opencode-sessions 47–49, `effort not found: bogus`.
+    let h = fold_to(SESSIONS, 49);
+
+    // then
+    assert_eq!(
+        h.snapshot().session.current_effort.as_deref(),
+        Some("default")
+    );
+    assert!(
+        h.notices()
+            .iter()
+            .any(|n| n.contains("effort not found: bogus")),
+        "{:?}",
+        h.notices()
+    );
+}
+
+/// OpenCode 2.1.3 as it introduces itself (opencode-question line 2).
+fn opencode_2_1_3() -> Value {
+    frame_at(QUESTION, 2)["result"].clone()
+}
+
+#[test]
+fn given_opencode_should_step_through_its_agents_with_shift_tab_in_the_listed_order() {
+    // given / when: opencode-question 6, modes build and plan.
+    let h = fold_to(QUESTION, 6);
+
+    // then
+    assert_eq!(
+        h.snapshot().session.mode_cycle,
+        vec!["build".to_owned(), "plan".to_owned()]
+    );
+}
+
+#[test]
+fn given_another_acp_agent_should_leave_shift_tab_and_opencodes_own_meta_alone() {
+    // given: an agent that is not OpenCode, with modes.
+    let mut h = Harness::open(
+        options(),
+        opencode_agent(),
+        config_session("a/one", "build", "default"),
+    );
+    h.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+
+    // when: frames carrying OpenCode's keys.
+    h.update(
+        json!({"sessionUpdate": "agent_message_chunk", "messageId": "m1",
+        "content": {"type": "text", "text": "hi"},
+        "_meta": {"opencode/child-session": {"id": "c", "parentID": SESSION}}}),
+    );
+    h.update(json!({"sessionUpdate": "session_info_update",
+        "_meta": {"opencode/retry": {"attempt": 2, "error": {"message": "busy"}}}}));
+    h.feed(
+        json!({"jsonrpc": "2.0", "method": "opencode/session/child_update", "params": {
+        "rootSessionId": SESSION, "childSessionId": "c", "parentSessionId": SESSION,
+        "type": "update", "update": {"sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "child"}}}}),
+    );
+
+    // then
+    assert!(h.snapshot().session.mode_cycle.is_empty());
+    assert_eq!(h.snapshot().session.activity, None);
+    assert_eq!(top_level_replies(&h), vec!["hi".to_owned()]);
+}
+
+const TITLE: &str = include_str!("../../tests/fixtures/conversation/live/opencode-title.ndjson");
+
+/// The OpenCode session listed in opencode-title at this 1-based line,
+/// renamed to the harness session.
+fn listed_session(line: usize) -> Value {
+    let mut listed = frame_at(TITLE, line)["result"]["sessions"][0].clone();
+    listed["sessionId"] = json!(SESSION);
+    listed
+}
+
+/// An OpenCode 2.1.3 chat that has finished one turn.
+fn opencode_after_a_turn() -> Harness {
+    let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
+    h.send(UserMessage {
+        text: "Reply with the single word: pong".into(),
+        ..Default::default()
+    });
+    h.reply("pong");
+    h.feed(json!({"jsonrpc": "2.0", "id": h.writes.iter().rev()
+        .find(|w| w["method"] == "session/prompt").unwrap()["id"], "result": {"stopReason": "end_turn"}}));
+    h
+}
+
+fn answer_title_lookup(h: &mut Harness, sessions: Vec<Value>) {
+    let id = h.lookups.last().expect("a title lookup")["id"].clone();
+    h.feed(json!({"jsonrpc": "2.0", "id": id, "result": {"sessions": sessions}}));
+}
+
+#[test]
+fn given_an_opencode_turn_that_ends_should_look_up_the_session_title() {
+    // given / when
+    let h = opencode_after_a_turn();
+
+    // then: OpenCode names a session only in `session/list` (opencode-title 18).
+    assert_eq!(
+        h.lookups,
+        vec![
+            json!({"jsonrpc": "2.0", "id": "title-1", "method": "session/list",
+                    "params": {"cwd": "/work"}})
+        ]
+    );
+}
+
+#[test]
+fn given_the_placeholder_title_should_show_no_title_and_look_again_with_the_next_message() {
+    // given: opencode-title 19, still "New session - <time>" as the turn ends.
+    let mut h = opencode_after_a_turn();
+
+    // when
+    answer_title_lookup(&mut h, vec![listed_session(19)]);
+
+    // then
+    assert_eq!(h.snapshot().session.title, None);
+    assert_eq!(h.lookups.len(), 1);
+
+    // when: the next message.
+    h.send(UserMessage {
+        text: "again".into(),
+        ..Default::default()
+    });
+
+    // then
+    assert_eq!(h.lookups.len(), 2);
+    assert_eq!(h.lookups[1]["id"], "title-2");
+}
+
+#[test]
+fn given_a_generated_title_should_show_it_and_stop_looking() {
+    // given: opencode-title 22, the title OpenCode generated after the turn.
+    let mut h = opencode_after_a_turn();
+
+    // when
+    answer_title_lookup(
+        &mut h,
+        vec![
+            json!({"sessionId": "other", "cwd": "/work", "title": "Someone else"}),
+            listed_session(22),
+        ],
+    );
+    h.send(UserMessage {
+        text: "again".into(),
+        ..Default::default()
+    });
+
+    // then
+    assert_eq!(
+        h.snapshot().session.title.as_deref(),
+        Some("Pong response request")
+    );
+    assert_eq!(h.lookups.len(), 1);
+}
+
+#[test]
+fn given_a_lookup_in_flight_should_not_ask_twice() {
+    // given: the lookup after the turn is unanswered.
+    let mut h = opencode_after_a_turn();
+
+    // when
+    h.send(UserMessage {
+        text: "again".into(),
+        ..Default::default()
+    });
+
+    // then
+    assert_eq!(h.lookups.len(), 1);
+}
+
+#[test]
+fn given_a_failed_title_lookup_should_look_again_later_without_a_notice() {
+    // given
+    let mut h = opencode_after_a_turn();
+    let id = h.lookups[0]["id"].clone();
+
+    // when
+    h.feed(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}));
+    h.send(UserMessage {
+        text: "again".into(),
+        ..Default::default()
+    });
+
+    // then
+    assert!(h.notices().is_empty());
+    assert_eq!(h.lookups.len(), 2);
+}
+
+#[test]
+fn given_another_acp_agent_should_never_look_up_a_title() {
+    // given: an agent that lists sessions and is not OpenCode.
+    let mut h = Harness::open(
+        options(),
+        json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"list": {}}}}),
+        json!({}),
+    );
+
+    // when
+    h.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+    h.answer(json!({"stopReason": "end_turn"}));
+
+    // then
+    assert!(h.lookups.is_empty());
+}
+
+#[test]
+fn given_a_reopened_opencode_session_should_show_the_title_it_already_has() {
+    // given
+    let mut h = Harness::new(OpenOptions {
+        resume: Some(SESSION.into()),
+        require_exact_resume: true,
+        ..options()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_2_1_3()}));
+    assert_eq!(h.last_write()["method"], "session/load");
+
+    // when
+    h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+    answer_title_lookup(&mut h, vec![listed_session(22)]);
+
+    // then
+    assert_eq!(
+        h.snapshot().session.title.as_deref(),
+        Some("Pong response request")
+    );
+}
+
+const FORK: &str = include_str!("../../tests/fixtures/conversation/live/opencode-fork.ndjson");
+
+#[test]
+fn given_an_agent_that_forks_and_loads_sessions_should_offer_fork() {
+    // given / when: opencode-fork 2, `sessionCapabilities.fork`.
+    let h = Harness::open(options(), frame_at(FORK, 2)["result"].clone(), json!({}));
+
+    // then
+    assert!(h.driver.capabilities().fork);
+    let other = Harness::open(options(), opencode_agent(), json!({}));
+    assert!(!other.driver.capabilities().fork);
+}
+
+#[test]
+fn given_a_fork_action_should_ask_the_host_for_a_chat_on_a_copy_of_this_session() {
+    // given
+    let mut h = Harness::open(options(), frame_at(FORK, 2)["result"].clone(), json!({}));
+    let written = h.writes.len();
+
+    // when
+    let effects = Driver::action(
+        &mut h.driver,
+        ActionToken(7),
+        &ConversationAction::Fork { at_item_id: None },
+    )
+    .unwrap();
+
+    // then: the copy is made by the new chat's driver, not this one.
+    assert_eq!(
+        effects,
+        vec![Effect::ActionResult {
+            token: ActionToken(7),
+            result: Ok(ActionReply::Spawn(SessionOrigin::Fork {
+                session_id: SESSION.into(),
+                native_at: None,
+            })),
+        }]
+    );
+    assert_eq!(h.writes.len(), written);
+}
+
+#[test]
+fn given_a_fork_from_a_message_should_refuse_it_because_acp_forks_whole_sessions() {
+    // given
+    let mut h = Harness::open(options(), frame_at(FORK, 2)["result"].clone(), json!({}));
+
+    // when
+    let refused = Driver::action(
+        &mut h.driver,
+        ActionToken(1),
+        &ConversationAction::Fork {
+            at_item_id: Some("user-1".into()),
+        },
+    );
+
+    // then
+    assert!(matches!(refused, Err(DriverError::Unsupported(_))));
+}
+
+/// A chat opened as a fork of the opencode-fork session, through its
+/// `session/fork` answer (opencode-fork 15).
+fn forked() -> (Harness, Vec<Effect>) {
+    let origin = frame_at(FORK, 14)["params"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut h = Harness::new(OpenOptions {
+        resume: Some(origin.clone()),
+        fork: Some(SessionOrigin::Fork {
+            session_id: origin,
+            native_at: None,
+        }),
+        ..options()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": frame_at(FORK, 2)["result"]}));
+    let mut fork = frame_at(FORK, 15);
+    fork["id"] = h.last_write()["id"].clone();
+    h.feed(fork);
+    let load = h.last_write()["id"].clone();
+    for line in 17..=19 {
+        h.feed(frame_at(FORK, line));
+    }
+    let mut loaded = frame_at(FORK, 20);
+    loaded["id"] = load;
+    let effects = h.driver.handle(&loaded);
+    h.absorb(effects.clone());
+    (h, effects)
+}
+
+#[test]
+fn given_a_fork_to_open_should_copy_the_session_and_load_the_copy_with_its_history() {
+    // given / when
+    let (h, effects) = forked();
+
+    // then: opencode-fork 14 and 16.
+    for (written, line) in [(&h.writes[1], 14), (&h.writes[2], 16)] {
+        let recorded = frame_at(FORK, line);
+        assert_eq!(written["method"], recorded["method"]);
+        assert_eq!(written["params"], recorded["params"]);
+    }
+    let history = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::NativeHistory { items, .. } => Some(items.clone()),
+            _ => None,
+        })
+        .expect("the copy's history");
+    let bodies: Vec<_> = history
+        .iter()
+        .filter_map(|i| match &i.body {
+            ItemBody::UserMessage { text, .. } | ItemBody::AssistantMessage { text } => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            "Remember the word: walnut. Reply with OK.".to_owned(),
+            "OK".to_owned()
+        ]
+    );
+    assert_eq!(
+        h.snapshot().thread.native_session_id.as_deref(),
+        Some("ses_db10dce20ffeFb8E9Ae91F7v2o")
+    );
+    assert!(h.driver.session_opened());
+}
+
+#[test]
+fn given_a_failed_fork_should_fail_to_open_with_the_agents_reason() {
+    // given
+    let mut h = Harness::new(OpenOptions {
+        resume: Some("ses-old".into()),
+        fork: Some(SessionOrigin::Fork {
+            session_id: "ses-old".into(),
+            native_at: None,
+        }),
+        ..options()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": frame_at(FORK, 2)["result"]}));
+
+    // when
+    let id = h.last_write()["id"].clone();
+    h.feed(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "Session not found"}}));
+
+    // then
+    assert!(h.driver.broken());
+    assert!(
+        h.notices()
+            .iter()
+            .any(|n| n.contains("could not copy") && n.contains("Session not found")),
+        "{:?}",
+        h.notices()
+    );
+}
+
+const TOOLS: &str = include_str!("../../tests/fixtures/conversation/acp-opencode-tools.ndjson");
+
+/// The file OpenCode 1.19.6 wrote in acp-opencode-tools (17-19), its
+/// `rawOutput.metadata.diagnostics` replaced by `diagnostics`.
+fn written_with(diagnostics: Value) -> Vec<FileChange> {
+    let mut h = Harness::open(options(), opencode_agent(), json!({}));
+    h.send(UserMessage {
+        text: "write".into(),
+        ..Default::default()
+    });
+    for line in [17, 18, 19] {
+        let mut update = frame_at(TOOLS, line)["params"]["update"].clone();
+        if line == 19 {
+            update["rawOutput"]["metadata"]["diagnostics"] = diagnostics.clone();
+        }
+        h.update(update);
+    }
+    h.snapshot()
+        .items
+        .iter()
+        .find_map(|i| match &i.body {
+            ItemBody::FileChange { changes } => Some(changes.clone()),
+            _ => None,
+        })
+        .expect("a file change")
+}
+
+#[test]
+fn given_lsp_diagnostics_after_an_opencode_edit_should_show_the_ones_for_that_file() {
+    // given: OpenCode 1.19.6's shape, LSP diagnostics by absolute path
+    // (0-based positions, severity 1-4); 2.1.3 sends none.
+    let diagnostics = json!({
+        "/work/note.txt": [
+            {"range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+             "severity": 1, "message": "Expected ';'", "source": "typescript"},
+            {"range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 3}},
+             "severity": 2, "message": "'x' is declared but never used."},
+            {"range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 1}},
+             "severity": 3, "message": "info"},
+            {"range": {"start": {"line": 4, "character": 0}, "end": {"line": 4, "character": 1}},
+             "severity": 4, "message": "hint"},
+        ],
+        "/work/other.ts": [
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+             "severity": 1, "message": "elsewhere"},
+        ],
+    });
+
+    // when
+    let changes = written_with(diagnostics);
+
+    // then
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].diagnostics,
+        vec![
+            Diagnostic {
+                severity: DiagnosticSeverity::Error,
+                message: "Expected ';'".into(),
+                line: Some(1),
+                column: Some(5),
+                source: Some("typescript".into()),
+            },
+            Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                message: "'x' is declared but never used.".into(),
+                line: Some(3),
+                column: Some(1),
+                source: None,
+            },
+            Diagnostic {
+                severity: DiagnosticSeverity::Info,
+                message: "info".into(),
+                line: Some(4),
+                column: Some(1),
+                source: None,
+            },
+            Diagnostic {
+                severity: DiagnosticSeverity::Hint,
+                message: "hint".into(),
+                line: Some(5),
+                column: Some(1),
+                source: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn given_no_lsp_diagnostics_after_an_opencode_edit_should_show_none() {
+    // given / when: acp-opencode-tools 19 as recorded, `"diagnostics": {}`.
+    let changes = written_with(json!({}));
+
+    // then
+    assert!(changes[0].diagnostics.is_empty());
+}
+
+const SKILLS: &str = include_str!("../../tests/fixtures/conversation/live/opencode-skills.ndjson");
+
+#[test]
+fn given_opencode_2_1_3_with_a_project_skill_should_list_only_its_commands() {
+    // given / when: opencode-skills, a repo with `.opencode/skills/greet-friend`
+    // and `.opencode/command/tz.md`. 2.1.3 lists commands only; its skills
+    // never reach ACP (1.19.6 listed them as plain commands, unmarked).
+    let h = fold(SKILLS);
+
+    // then
+    let commands = &h.snapshot().session.commands;
+    assert!(commands.iter().any(|c| c.name == "tz"));
+    assert!(!commands.iter().any(|c| c.name == "greet-friend"));
+    assert!(commands.iter().all(|c| c.kind == CommandKind::Command));
 }

@@ -25,6 +25,19 @@
 - Take items back out of the transcript after a rewind or undo with `Event::ItemsRemoved`. Items nested under them and the requests they raised are removed too. A redo restores items by sending them again.
 - Show Codex generated images as `GeneratedImage` items with the saved file and the revised prompt. When Codex could not save the file, `data_base64` carries the image inline; a host should keep it as its own copy and strip it before sharing the snapshot.
 - Rewind a Codex conversation to before a sent message with the `rewind` action (option `conversation`), which runs `thread/revert`. The message and everything after it leave the transcript through `Event::ItemsRemoved`. Files are not restored, and Codex has no redo.
+- OpenCode over ACP (tested on 2.1.3):
+  - Questions are asked as form questions. The driver declares `elicitation.form`, offers each question's own answer and leaves skipped questions out of the reply.
+  - Subagents appear as `Subagent` items with live progress. Their replies and tools nest under the subagent through `parent_item_id`, with or without OpenCode's child-session updates.
+  - Retries show as a `Retrying` activity. Provider sign-in, quota and rate-limit errors end the turn as `Auth` or `UsageLimit` with the provider's own message.
+  - Compaction shows a `Compacting` activity and its summary, and declares `session.compaction`.
+  - `usage.total` adds up every turn since the chat opened the session.
+  - Shift+Tab steps through OpenCode's agents.
+  - The generated session title is looked up with `session/list` after each turn until OpenCode has one.
+  - `fork` copies the whole session with `session/fork` and opens the copy in a new chat, with its history. ACP has no way to fork from a message, so that is refused. Any ACP agent that offers `sessionCapabilities.fork` and `loadSession` gets the same.
+  - Language-server diagnostics that OpenCode 1.19.6 reports after an edit show on that file's `FileChange::diagnostics`. OpenCode 2.1.3 has no language-server client and reports none.
+  - Opening a session retries while OpenCode's background service is still starting.
+  - Sessions open in the canonical working directory, which OpenCode needs for its snapshots.
+  - OpenCode's `_meta` is read only when the agent says it is OpenCode.
 
 ### Changed
 
