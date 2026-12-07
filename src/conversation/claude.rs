@@ -578,6 +578,14 @@ impl ClaudeDriver {
         fn keep_some<T: PartialEq>(new: Option<T>, old: &Option<T>) -> Option<T> {
             new.filter(|v| old.as_ref() != Some(v))
         }
+        let rate_limits = keep(update.rate_limits, &s.rate_limits);
+        // New windows without the scalar would make it the most constrained
+        // window: keep the one Claude sent, even unchanged.
+        let rate_limit = if rate_limits.is_some() {
+            update.rate_limit
+        } else {
+            keep_some(update.rate_limit, &s.rate_limit)
+        };
         let changed = SessionInfoUpdate {
             goal: keep_some(update.goal, &s.goal),
             title: keep_some(update.title, &s.title),
@@ -589,10 +597,10 @@ impl ClaudeDriver {
             efforts: keep(update.efforts, &s.efforts),
             current_effort: keep_some(update.current_effort, &s.current_effort),
             usage: keep_some(update.usage, &s.usage),
-            rate_limit: keep_some(update.rate_limit, &s.rate_limit),
+            rate_limit,
             mcp_servers: keep(update.mcp_servers, &s.mcp_servers),
             account: keep_some(update.account, &s.account),
-            rate_limits: keep(update.rate_limits, &s.rate_limits),
+            rate_limits,
             settings: keep(update.settings, &s.settings),
             mode_cycle: keep(update.mode_cycle, &s.mode_cycle),
             rewind_options: keep(update.rewind_options, &s.rewind_options),
