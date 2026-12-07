@@ -968,7 +968,9 @@ impl ClaudeDriver {
         let Some(at) = self.handed.iter().position(|m| m.ids.message_id == uuid) else {
             return;
         };
-        if str_at(frame, "state") == "started" {
+        // A follow-up refreshes its fork boundary in `start_follow_up`,
+        // whichever report starts it; a steer does here.
+        if str_at(frame, "state") == "started" && self.handed[at].follow_up_turn.is_none() {
             self.sent_started(uuid);
         }
         match str_at(frame, "state") {
@@ -1013,6 +1015,10 @@ impl ClaudeDriver {
 
     fn start_follow_up(&mut self, at: usize, out: &mut Vec<Effect>) {
         let mut message = self.handed.remove(at);
+        // What Claude recorded before it started the message is what a fork
+        // before it keeps (a `system/status` can start it before its
+        // lifecycle does).
+        self.sent_started(&message.ids.message_id);
         let turn_id = match self.turn() {
             Some(turn) => turn,
             None => {

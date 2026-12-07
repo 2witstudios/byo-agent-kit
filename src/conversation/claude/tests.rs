@@ -1412,6 +1412,31 @@ fn given_claude_records_more_before_starting_a_handed_message_should_fork_before
 }
 
 #[test]
+fn given_a_status_frame_starts_a_follow_up_after_more_records_should_fork_before_it_there() {
+    // given: a follow-up handed after A; the running turn records B
+    let b = "0c6ad1a3-3f43-4d3e-9a4e-6f4f0f1d2b7e";
+    let mut record = frame(STEER, 25);
+    record["uuid"] = json!(b);
+    record["message"]["id"] = json!("msg_previous_prompt_next");
+    let mut driver = handed_after_a(true);
+    driver.handle(&record);
+
+    // when: Claude's `requesting` status names it first (`claude-steer:38`),
+    // then its lifecycle says started
+    let mut requesting = frame(STEER, 38);
+    requesting["user_message_uuids"] = json!(["user-2"]);
+    driver.handle(&requesting);
+    driver.handle(&follow_up_lifecycle("user-2", "started"));
+
+    // then: a fork before it keeps B
+    let origin = fork_point(&mut driver);
+    assert!(
+        matches!(&origin, Some(SessionOrigin::Fork { native_at: Some(at), .. }) if at == b),
+        "{origin:?}, not {RECORD_A}"
+    );
+}
+
+#[test]
 fn given_the_captured_order_should_leave_the_handed_messages_own_reply_out_of_a_fork_before_it() {
     // given: Claude starts the message (`claude-steer:36`), then records
     // its reply (46, `user_message_uuid` = the message's)
