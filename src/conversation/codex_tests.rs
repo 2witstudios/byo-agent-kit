@@ -4594,3 +4594,54 @@ fn given_plans_read_only_echo_should_keep_the_working_sandbox_for_after_plan() {
     let turn = replay.writes.pop_front().unwrap();
     assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
 }
+
+#[test]
+fn given_a_message_sent_while_a_rewind_is_pending_should_keep_it_after_codex_reverts() {
+    // given: three finished turns, and a rewind to the second sent to Codex
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    let items = replay.snapshot().items;
+    let second = items
+        .iter()
+        .find(|item| {
+            matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "create note.txt")
+        })
+        .unwrap()
+        .id
+        .clone();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(7),
+            &ConversationAction::Rewind {
+                item_id: second,
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    assert_eq!(revert["method"], "thread/revert");
+
+    // when: the person sends before Codex answers the revert
+    replay.text("after the rewind");
+    // Nothing starts on a thread that is being reverted.
+    assert!(
+        replay.writes.iter().all(|w| w["method"] != "turn/start"),
+        "{:?}",
+        replay.writes
+    );
+    replay.feed(json!({"id": revert["id"], "result": {"thread": {"turns": []}}}));
+
+    // then: the message survives the revert and starts on the reverted thread
+    let kept = replay.snapshot().items.iter().any(|item| {
+        matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "after the rewind")
+    });
+    let start = replay
+        .writes
+        .iter()
+        .find(|w| w["method"] == "turn/start")
+        .expect("the message starts once the revert is done");
+    assert_eq!(start["params"]["input"][0]["text"], "after the rewind");
+    assert!(kept, "the prompt disappeared from the transcript");
+}

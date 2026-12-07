@@ -1332,12 +1332,14 @@ impl CodexDriver {
             self.begin_next(out);
             return;
         };
+        // Nothing starts on a thread Codex is reverting: the cut would take
+        // the new prompt with it. Waiting work goes once the revert answers.
         if self.steering()
             || self.in_flight_settings().is_some()
             || self
                 .calls
                 .values()
-                .any(|call| matches!(call, Call::ProbeSandbox { .. }))
+                .any(|call| matches!(call, Call::ProbeSandbox { .. } | Call::Revert { .. }))
         {
             return;
         }
@@ -1852,6 +1854,7 @@ impl CodexDriver {
                     }
                 };
                 out.push(Effect::ActionResult { token, result });
+                self.pump(out);
             }
             Call::StartTurn(settings) => match error {
                 Some(error) => {
