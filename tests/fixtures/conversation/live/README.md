@@ -40,3 +40,14 @@ Recorded 2026-12-07 with Claude Code 2.1.335 in a scratch git repo by a scripted
 | `claude-background` | `background_tasks_changed`, `stop_task`, `get_context_usage`, denials, output style, fast mode |
 | `claude-hooks` | `hook_started` / `hook_response` with `--include-hook-events` |
 | `claude-mcp` | `mcp_status`, form elicitation accepted and declined, `mcp_reconnect`, `mcp_toggle`, `mcp_authenticate` |
+
+## OpenCode captures (CLI-parity gap round)
+
+Recorded 2026-12-07 by the scripted ACP client in `/tmp`-scratch repos, scrubbed to `/work`.
+The full OpenCode catalogue is in PurePoint's `crates/pu-core/tests/fixtures/conversation/live/README.md`.
+
+| File | Covers |
+|---|---|
+| `opencode-1196-lsp-diagnostics` | **real OpenCode 1.19.6 and typescript-language-server; MOCK PROVIDER** scripting two `edit` calls. A TypeScript project with `"lsp": true`. The first edit makes a type error, and its `rawOutput.metadata.diagnostics` carries it (`{path: [{range, severity, message, code, source}]}`, 0-based) (15). The second edits another file, and its map still holds the first file's error next to its own empty list (19). |
+| `opencode-quota` | **real OpenCode 2.1.3; MOCK PROVIDER**. A turn that replies (9–13); a provider `insufficient_quota` 429 → `-32603` `errorName: provider.quota` (16); a `FreeUsageLimitError` body → `provider.free-limit` with OpenCode's own message (19) |
+| `opencode-subagent-nested` | **real OpenCode 2.1.3; MOCK PROVIDER**. A subagent that runs a subagent. Nesting needs `agent.general.permission.subagent: "allow"` and `experimental.subagent_depth: 2`; by default subagents get no `subagent` tool and the depth limit is 1. Child updates come at `depth` 1 (13, 15–17, 19, 23–25), and the grandchild's at `depth` 2 with the child as `parentSessionId` (18, 20–22). |

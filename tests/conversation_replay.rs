@@ -811,7 +811,7 @@ fn given_codex_error_kinds_should_tell_a_usage_limit_from_a_sign_in_failure() {
 /// by a scripted client rather than the drivers: see `live/README.md`. They
 /// hold requests today's drivers do not send yet, so they are checked for
 /// shape and scrubbing and folded through the drivers, not replayed exactly.
-const LIVE: [(&str, DriverKind, &str); 42] = [
+const LIVE: [(&str, DriverKind, &str); 45] = [
     (
         "claude-startup",
         DriverKind::Claude,
@@ -981,6 +981,21 @@ const LIVE: [(&str, DriverKind, &str); 42] = [
         "opencode-lsp-configured-write",
         DriverKind::Acp,
         include_str!("fixtures/conversation/live/opencode-lsp-configured-write.ndjson"),
+    ),
+    (
+        "opencode-1196-lsp-diagnostics",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-1196-lsp-diagnostics.ndjson"),
+    ),
+    (
+        "opencode-quota",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-quota.ndjson"),
+    ),
+    (
+        "opencode-subagent-nested",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-subagent-nested.ndjson"),
     ),
     (
         "opencode-retry",
