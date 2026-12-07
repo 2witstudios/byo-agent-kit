@@ -2200,14 +2200,21 @@ impl Driver for ClaudeDriver {
 
     fn closed(&mut self, exit_code: Option<i32>) -> Vec<Effect> {
         let interrupted = self.turns.interrupting;
-        self.pending.clear();
+        // Nothing can answer them now: end each, as when Claude cancels one,
+        // including those asked outside any turn (an MCP page to open).
+        let mut pending: Vec<_> = self.pending.drain().collect();
+        pending.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out: Vec<Effect> = pending
+            .into_iter()
+            .flat_map(|(_, pending)| pending.request.end(None))
+            .map(Effect::event)
+            .collect();
         self.streams.clear();
         self.controls.clear();
         let reason = match exit_code {
             Some(code) => format!("Claude Code exited with code {code}"),
             None => "Claude Code exited".into(),
         };
-        let mut out = Vec::new();
         if let Some(turn_id) = self.turns.finish() {
             out.push(Effect::event(Event::TurnEnded {
                 stop_reason: None,

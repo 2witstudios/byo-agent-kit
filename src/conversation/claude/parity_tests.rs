@@ -1689,6 +1689,35 @@ fn given_an_mcp_form_question_should_ask_it_and_answer_as_recorded() {
 }
 
 #[test]
+fn given_claude_exiting_with_a_page_to_open_and_no_turn_should_end_the_question() {
+    // given: an MCP page to open, asked outside any turn
+    let mut driver = ClaudeDriver::new(options());
+    driver.handle(&json!({"type": "control_request", "request_id": "e1",
+        "request": {"subtype": "elicitation", "mcp_server_name": "secure",
+        "message": "Sign in to continue", "mode": "url",
+        "url": "https://auth.example/start", "elicitation_id": "x"}}));
+
+    // when
+    let events: Vec<Event> = driver
+        .closed(Some(1))
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Event(event) => Some(*event),
+            _ => None,
+        })
+        .collect();
+
+    // then: the host's question ends, as when Claude cancels one
+    assert!(
+        events.iter().any(|event| matches!(event, Event::Request { request }
+            if request.id == "s:e1" && request.status == RequestStatus::Cancelled)),
+        "{events:?}"
+    );
+    assert!(events.iter().any(|event| matches!(event, Event::Item { item }
+        if matches!(&item.body, ItemBody::Question { outcome: QuestionOutcome::Cancelled, .. }))));
+}
+
+#[test]
 fn given_an_mcp_page_to_open_should_offer_done_decline_and_cancel() {
     // given
     let mut driver = ClaudeDriver::new(options());
