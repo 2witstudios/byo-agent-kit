@@ -1285,10 +1285,14 @@ impl ClaudeDriver {
         }
     }
 
-    /// A follow-up that joined a running turn belongs to that turn.
+    /// A follow-up that joined a running turn belongs to that turn, its
+    /// place in the turn order included: once the turn ages out of the turn
+    /// list, the place is what a rewind to the follow-up removes after.
     pub(super) fn sent_joined(&mut self, id: &str, turn_id: &str) {
+        let place = self.parity.turn_place(turn_id);
         if let Some(sent) = self.parity.sent.get_mut(id) {
             sent.item.turn_id = Some(turn_id.to_owned());
+            sent.turn = place;
         }
     }
 

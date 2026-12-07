@@ -1437,6 +1437,87 @@ fn given_a_status_frame_starts_a_follow_up_after_more_records_should_fork_before
 }
 
 #[test]
+fn given_a_follow_up_that_joined_a_turn_that_aged_out_should_rewind_the_later_turns_too() {
+    // given: `user-2` handed as a follow-up and joined to the running turn
+    let mut driver = handed_after_a(true);
+    driver.handle(&follow_up_lifecycle("user-2", "started"));
+    // and: the turn ends (`claude-steer:110`)
+    driver.handle(&frame(STEER, 110));
+    // and: more turns since than the transcript keeps, so that turn left
+    // the turn list while `user-2` is still shown
+    let quiet: Vec<Effect> = (0..crate::conversation::MAX_TRANSCRIPT_ITEMS)
+        .map(|n| {
+            Effect::event(Event::TurnStarted {
+                turn_id: format!("quiet-{n}"),
+                started_at_ms: None,
+            })
+        })
+        .collect();
+    driver.note_shown(&quiet);
+    // and: a later prompt, still shown
+    let later = Item::new(
+        "later",
+        Some("t-later".into()),
+        ItemStatus::Completed,
+        ItemBody::UserMessage {
+            text: "later".into(),
+            attachments: None,
+            mentions: None,
+            rewind: None,
+            review: None,
+        },
+    );
+    driver.note_sent(&later);
+    driver.note_shown(&[
+        Effect::event(Event::TurnStarted {
+            turn_id: "t-later".into(),
+            started_at_ms: None,
+        }),
+        Effect::event(Event::Item { item: later }),
+    ]);
+
+    // when: Claude rewinds to `user-2`
+    let asked = driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Rewind {
+                item_id: "user-2".into(),
+                option_id: super::parity::REWIND_CONVERSATION.into(),
+            },
+        )
+        .unwrap();
+    let request_id = writes(&asked)[0]["request_id"].clone();
+    let removed: Vec<String> = driver
+        .handle(&json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": request_id,
+            "response": {"rewound": true, "targetMessageUuid": "user-2"}}}))
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Event(event) => match *event {
+                Event::ItemsRemoved { item_ids } => Some(item_ids),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect();
+
+    // then: the later prompt goes with it, and is no longer a rewind target
+    assert!(removed.iter().any(|id| id == "later"), "{removed:?}");
+    assert!(
+        driver
+            .action(
+                ActionToken(2),
+                &ConversationAction::Rewind {
+                    item_id: "later".into(),
+                    option_id: super::parity::REWIND_CONVERSATION.into(),
+                },
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn given_the_captured_order_should_leave_the_handed_messages_own_reply_out_of_a_fork_before_it() {
     // given: Claude starts the message (`claude-steer:36`), then records
     // its reply (46, `user_message_uuid` = the message's)
