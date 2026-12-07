@@ -132,6 +132,11 @@ impl Replay {
     }
 
     fn assert_write(&mut self, mut recorded: Value) {
+        // Captures from before 0.173 did not ask for the experimental API,
+        // which the driver now always does (Plan's `collaborationMode`).
+        if recorded["method"] == "initialize" {
+            recorded["params"]["capabilities"] = json!({"experimentalApi": true});
+        }
         let actual = self
             .writes
             .pop_front()
@@ -1406,4 +1411,24 @@ fn given_a_compact_slash_submission_should_keep_its_assigned_turn_for_the_native
             .iter()
             .any(|item| item.id == "compact-message")
     );
+}
+
+#[test]
+fn given_every_session_should_ask_codex_for_the_experimental_api() {
+    for permission in [PermissionMode::AgentDefault, PermissionMode::Plan] {
+        let mut driver = CodexDriver::new(OpenOptions {
+            cwd: "/work".into(),
+            permission,
+            ..Default::default()
+        });
+        let init = driver
+            .start()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Write(frame) if frame["method"] == "initialize" => Some(frame),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
+    }
 }

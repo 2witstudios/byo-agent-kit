@@ -2299,12 +2299,12 @@ impl Driver for CodexDriver {
     }
 
     fn start(&mut self) -> Vec<Effect> {
-        let mut params = json!({
+        // `collaborationMode` (Plan) and the per-turn settings this driver
+        // sends are experimental fields: Codex ignores them without this.
+        let params = json!({
             "clientInfo": self.client_info,
+            "capabilities": {"experimentalApi": true},
         });
-        if self.options.permission == PermissionMode::Plan {
-            params["capabilities"] = json!({"experimentalApi": true});
-        }
         vec![
             Effect::event(Event::Thread {
                 thread: self.thread.clone(),
