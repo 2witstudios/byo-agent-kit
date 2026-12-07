@@ -41,7 +41,7 @@ Recorded 2026-12-07 with Claude Code 2.1.335 in a scratch git repo by a scripted
 | `claude-background` | `background_tasks_changed`, `stop_task`, `get_context_usage`, denials, output style, fast mode |
 | `claude-hooks` | `hook_started` / `hook_response` with `--include-hook-events` |
 | `claude-mcp` | `mcp_status`, form elicitation accepted and declined, `mcp_reconnect`, `mcp_toggle`, `mcp_authenticate` |
-| `claude-tui-shift-tab` | **Claude Code 2.1.337's interactive TUI**, run in a pty with no message sent: the footer mode after each Shift+Tab, for a plain launch, `--permission-mode default` and `--allow-dangerously-skip-permissions`. Lines are `{"call":"launch"|"key"|"screen"}`. Auto sits after plan (and after bypassPermissions when that is allowed) because the account's models say `supportsAutoMode: true` |
+| `claude-tui-shift-tab` | **Claude Code 2.1.337's interactive TUI**, run in a pty with no message sent: the footer mode after each Shift+Tab, for a plain launch, `--permission-mode default` and `--allow-dangerously-skip-permissions`. Lines are `{"call":"launch"\|"key"\|"screen"}`. Auto sits after plan (and after bypassPermissions when that is allowed) because the account's models say `supportsAutoMode: true` |
 
 ## OpenCode captures (CLI-parity gap round)
 

@@ -355,6 +355,10 @@ pub trait Driver: Send {
     fn session_opened(&self) -> bool {
         false
     }
+    /// List the agent's saved sessions for the working directory. The
+    /// answer is [`Effect::NativeSessions`] carrying `request_id`. This is
+    /// how a host serves [`ConversationAction::ListSessions`], which never
+    /// goes through [`action`](Self::action).
     fn list_sessions(&mut self, _request_id: String) -> Result<Vec<Effect>, DriverError> {
         Err(DriverError::Unsupported("listing native sessions"))
     }
@@ -469,6 +473,12 @@ pub trait Driver: Send {
     /// later from [`handle`](Self::handle) when the agent replies. The host
     /// gives up after a timeout, so an answer that never comes is reported,
     /// not waited on forever. An `Err` here refuses it at once.
+    ///
+    /// Two session actions are the host's own and never come here:
+    /// [`ConversationAction::ListSessions`] goes through
+    /// [`list_sessions`](Self::list_sessions), and
+    /// [`ConversationAction::OpenSession`] opens a new driver with
+    /// `OpenOptions::resume`.
     fn action(
         &mut self,
         _token: ActionToken,
