@@ -39,7 +39,8 @@
 - Every session asks for the experimental app-server API, which carries the collaboration mode and per-turn settings.
 - Plan mode in every chat, switched only between turns, with `mode_cycle` toggling the working mode and `plan`. A Plan turn runs at Plan's own effort: one chosen while in Plan, else the configured `plan_mode_reasoning_effort` (read with `config/read`), else medium. The first turn after Plan carries the chat's effort again. A `<proposed_plan>` arrives as a `PlanProposal` item, and the `implement_plan` action approves it: the chat returns to its working mode and sends "Implement the plan.", as Codex's TUI does.
 - `sandbox`, `service_tier` (Standard plus the tiers the model's catalog lists) and `reasoning_summary` as `SessionInfo::settings`. A change rides the next turn as `sandboxPolicy`, `serviceTier` or `summary`. The current values follow Codex's `thread/settings/updated`.
-- `/plan [request]`, `/rename <name>`, `/model <model> [effort]`, `/review` and a command per catalog service tier (such as `/fast`) run as driver controls, since Codex's app-server passes slash text to the model unchanged. Other Codex terminal commands are refused with the PurePoint equivalent.
+- `/plan [request]`, `/rename <name>`, `/model <model> [effort]`, `/review` and a command per catalog service tier (such as `/fast`) run as driver controls, since Codex's app-server passes slash text to the model unchanged.
+- Every other Codex 0.173 TUI command and alias is refused and never sent as text, which app-server would hand to the model as a prompt. 25 name their PurePoint equivalent (now including `/mcp`, `/skills`, `/agents`, `/subagents`, `/warnings` and `/recap`), and the other 37 are refused as not available in PurePoint, with the reason.
 - The `review` action runs for every `ReviewTarget` (`review/start`). `/review` picks the target as the TUI presets do: no arguments for the uncommitted changes, `base <branch>`, `commit <sha> [title]`, or custom instructions. Reviews show Codex's TUI banners and the review as the reply.
 - The `rename` action sets the thread name (`thread/name/set`), and the title follows `thread/name/updated`.
 - The `fork` action copies the thread whole, or cut at an item's turn, and the new chat opens Codex's copy with `thread/fork` and shows its history.
@@ -69,6 +70,7 @@
 ### Changed
 
 - Claude Code: every message carries its ID as `uuid`, so Claude Code keeps it as the record's ID for rewind.
+- Claude Code: the text of each rewind option is now fixed by a test: Restore files, Rewind conversation ("Files on disk are not changed") and Restore files and rewind conversation, each saying what it restores.
 - ACP: sessions open in the canonical working directory, which OpenCode needs for its snapshots. Opening (and forking) a session retries while the agent's background service is still starting. OpenCode's `_meta` is read only when the agent says it is OpenCode.
 
 ### Fixed
