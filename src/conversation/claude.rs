@@ -2129,6 +2129,8 @@ impl Driver for ClaudeDriver {
                     .into_iter()
                     .map(Effect::event),
             );
+            // The answer is a transcript item: rewind takes it with its turn.
+            self.note_shown(&out);
             return Ok(out);
         }
         let mut denied = None;
@@ -2192,6 +2194,7 @@ impl Driver for ClaudeDriver {
                 .into_iter()
                 .map(Effect::event),
         );
+        self.note_shown(&out);
         Ok(out)
     }
 
