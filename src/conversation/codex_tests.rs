@@ -2755,3 +2755,211 @@ fn given_a_compaction_should_show_a_compacting_activity_while_it_runs() {
     replay.play_lines_from(STATUS, started, completed);
     assert_eq!(replay.snapshot().session.activity, None);
 }
+
+#[test]
+fn given_review_actions_should_start_codexs_recorded_review_targets() {
+    let recorded: Vec<Value> = frames(REVIEW)
+        .filter(|line| line["dir"] == "out" && line["frame"]["method"] == "review/start")
+        .map(|line| line["frame"]["params"]["target"].clone())
+        .collect();
+    let sha = recorded[1]["sha"].as_str().unwrap().to_owned();
+    let title = recorded[1]["title"].as_str().map(str::to_owned);
+    for (target, expected) in [
+        (
+            ReviewTarget::Uncommitted,
+            json!({"type": "uncommittedChanges"}),
+        ),
+        (
+            ReviewTarget::BaseBranch {
+                branch: "main".into(),
+            },
+            recorded[0].clone(),
+        ),
+        (
+            ReviewTarget::Commit {
+                sha: sha.clone(),
+                title,
+            },
+            recorded[1].clone(),
+        ),
+        (
+            // Instructions that read like a preset stay instructions.
+            ReviewTarget::Custom {
+                instructions: "base the error handling".into(),
+            },
+            json!({"type": "custom", "instructions": "base the error handling"}),
+        ),
+    ] {
+        let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+        replay.play(STARTUP);
+        assert!(replay.driver.capabilities().review_targets);
+        let effects = replay
+            .driver
+            .action(ActionToken(1), &ConversationAction::Review { target })
+            .unwrap();
+        assert_eq!(
+            action_results(&effects),
+            [Ok(ActionReply::Result(ActionResult::Ok))]
+        );
+        replay.apply(effects);
+        let start = replay.writes.pop_front().unwrap();
+        assert_eq!(start["method"], "review/start");
+        assert_eq!(start["params"]["target"], expected);
+        assert_eq!(start["params"]["delivery"], "inline");
+        // The request shows as the person's message.
+        assert!(replay.snapshot().items.iter().any(|item| matches!(
+            &item.body, ItemBody::UserMessage { text, .. } if text.starts_with("Review")
+        )));
+    }
+}
+
+#[test]
+fn given_a_rename_should_set_codexs_thread_name_and_show_it_as_the_title() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    assert!(replay.driver.capabilities().rename);
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(4),
+            &ConversationAction::Rename {
+                title: "Scratch session".into(),
+            },
+        )
+        .unwrap();
+    assert!(
+        action_results(&effects).is_empty(),
+        "answered when Codex replies"
+    );
+    replay.apply(effects);
+    let recorded: Vec<Value> = frames(SESSIONS).collect();
+    let at = recorded
+        .iter()
+        .position(|line| line["frame"]["method"] == "thread/name/set")
+        .unwrap();
+    replay.assert_write(recorded[at]["frame"].clone());
+    let mut answered = Vec::new();
+    for line in &recorded[at + 1..] {
+        if line["call"].is_string() {
+            break;
+        }
+        let mut frame = line["frame"].clone();
+        if frame["method"].is_null()
+            && let Some(actual) = id_key(&frame["id"]).and_then(|id| replay.ids.get(&id))
+        {
+            frame["id"] = actual.clone();
+        }
+        let effects = replay.driver.handle(&frame);
+        answered.extend(action_results(&effects));
+        replay.apply(effects);
+    }
+    assert_eq!(answered, [Ok(ActionReply::Result(ActionResult::Ok))]);
+    assert_eq!(
+        replay.snapshot().session.title.as_deref(),
+        Some("Scratch session")
+    );
+    assert!(
+        replay
+            .driver
+            .action(
+                ActionToken(5),
+                &ConversationAction::Rename { title: "  ".into() }
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn given_a_fork_should_spawn_a_chat_that_opens_codexs_copy_cut_after_that_turn() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    assert!(replay.driver.capabilities().fork);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    let whole = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Fork { at_item_id: None },
+        )
+        .unwrap();
+    assert_eq!(
+        action_results(&whole),
+        [Ok(ActionReply::Spawn(SessionOrigin::Fork {
+            session_id: thread.clone(),
+            native_at: None
+        }))]
+    );
+    // From the first reply: the copy keeps turn 1.
+    let reply = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .find(|item| matches!(item.body, ItemBody::AssistantMessage { .. }))
+        .unwrap();
+    let recorded: Vec<Value> = frames(SESSIONS).collect();
+    let fork_at = recorded
+        .iter()
+        .position(|line| line["frame"]["params"]["lastTurnId"].is_string())
+        .unwrap();
+    let request = recorded[fork_at]["frame"].clone();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(2),
+            &ConversationAction::Fork {
+                at_item_id: Some(reply.id),
+            },
+        )
+        .unwrap();
+    let origin = match action_results(&effects).pop() {
+        Some(Ok(ActionReply::Spawn(origin))) => origin,
+        other => panic!("a spawn: {other:?}"),
+    };
+    assert_eq!(
+        origin,
+        SessionOrigin::Fork {
+            session_id: thread.clone(),
+            native_at: request["params"]["lastTurnId"].as_str().map(str::to_owned),
+        }
+    );
+
+    // The new chat's driver opens Codex's copy as the capture did.
+    let mut copy = CodexDriver::new(OpenOptions {
+        cwd: "/work".into(),
+        resume: Some(thread.clone()),
+        fork: Some(origin),
+        ..Default::default()
+    });
+    let init = copy
+        .start()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) if frame["method"] == "initialize" => Some(frame),
+            _ => None,
+        })
+        .unwrap();
+    let writes: Vec<Value> = copy
+        .handle(&json!({"id": init["id"], "result": {}}))
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Write(frame) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    let fork = writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/fork")
+        .expect("thread/fork");
+    assert_eq!(fork["params"], request["params"]);
+    let mut result = recorded[fork_at + 1]["frame"].clone();
+    result["id"] = fork["id"].clone();
+    let effects = copy.handle(&result);
+    let copied = result["result"]["thread"]["id"].as_str().unwrap();
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::Event(event) if matches!(event.as_ref(),
+            Event::Thread { thread } if thread.native_session_id.as_deref() == Some(copied)))));
+    // Its history is read like a resumed chat's.
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::Write(frame) if frame["method"] == "thread/turns/list"
+            && frame["params"]["threadId"] == copied)));
+}
