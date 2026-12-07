@@ -281,6 +281,8 @@ pub struct CodexDriver {
     ledger: Ledger,
     /// What Codex is doing besides its work (retrying, compacting), if shown.
     activity: Option<ActivityKind>,
+    /// Between enteredReviewMode and exitedReviewMode.
+    reviewing: bool,
     /// The Codex turn a retry belongs to; only its output clears it.
     retry_turn: Option<String>,
     /// When Codex sent the frame being handled (`emittedAtMs`).
@@ -368,6 +370,7 @@ impl CodexDriver {
             work_mode: None,
             activity: None,
             retry_turn: None,
+            reviewing: false,
             frame_at_ms: None,
             proposals: HashSet::new(),
             service_tier: None,
@@ -1516,6 +1519,7 @@ impl CodexDriver {
     }
 
     fn end_turn(&mut self, status: TurnStatus, error: Option<String>, out: &mut Vec<Effect>) {
+        self.reviewing = false;
         self.finish_queued_start(out);
         let interrupted = self.turns.interrupting;
         self.interrupt_sent = false;
@@ -2742,6 +2746,15 @@ impl CodexDriver {
                     self.subagent_activity(native, parent, out);
                     return;
                 }
+                // Inside review mode the reviewer's raw output (its findings
+                // JSON) arrives as an agentMessage Codex never completes; the
+                // TUI does not show it, and the review follows as the reply.
+                match str_at(native, "type") {
+                    "enteredReviewMode" if parent.is_none() => self.reviewing = true,
+                    "exitedReviewMode" if parent.is_none() => self.reviewing = false,
+                    "agentMessage" if self.reviewing && parent.is_none() => return,
+                    _ => {}
+                }
                 if let Some(mut item) = item(scope, native, method == "item/completed", self.turn())
                 {
                     item.parent_item_id = parent;
@@ -2916,6 +2929,14 @@ impl CodexDriver {
             }
             "turn/started" => {
                 let id = str_at(&params["turn"], "id");
+                // A review runs an inner turn whose rootTurnId is the review
+                // turn; turn/completed then names the root, so keep it.
+                let root = str_at(&params["turn"], "rootTurnId");
+                let id = if !root.is_empty() && self.native_turn.as_deref() == Some(root) {
+                    root
+                } else {
+                    id
+                };
                 if !id.is_empty() {
                     self.native_turn = Some(id.to_owned());
                 }
@@ -4592,9 +4613,14 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
             }
         }
         "contextCompaction" => ItemBody::Compaction { summary: None },
-        "enteredReviewMode" | "exitedReviewMode" => ItemBody::Notice {
+        // The banners Codex's TUI shows; the review itself is the reply.
+        "enteredReviewMode" => ItemBody::Notice {
             level: NoticeLevel::Info,
-            text: str_at(native, "review").to_owned(),
+            text: format!("Code review started: {}", str_at(native, "review")),
+        },
+        "exitedReviewMode" => ItemBody::Notice {
+            level: NoticeLevel::Info,
+            text: "Code review finished".into(),
         },
         other => tool(other, ToolCategory::Other, "", String::new(), String::new()),
     };

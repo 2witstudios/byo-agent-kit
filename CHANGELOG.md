@@ -58,6 +58,7 @@
 
 ### Fixed
 
+- Codex: a review turn ends. Its inner turn (`rootTurnId` = the review turn) no longer replaces the turn that `turn/completed` names, which left the review running forever and blocked every later message, compaction and rewind. Review mode shows Codex's TUI banners and the review as the reply, not the reviewer's raw findings JSON.
 - Codex: a rewind forgets the plan proposals it removed, so `implement_plan` refuses them.
 - Codex: decode git's quoted file paths (and the tab after a name with a space) in the turn diff.
 - Codex: a retry is cleared only by output from its own turn.
