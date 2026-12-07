@@ -1580,6 +1580,30 @@ impl CodexDriver {
         }
     }
 
+    /// The Codex turn IDs of history turns, inline or paged, so their
+    /// items can be rewound to and forked from.
+    fn note_history_turns(&mut self, turns: &[Value]) {
+        for turn in turns {
+            let native = str_at(turn, "id");
+            if !native.is_empty() {
+                self.ledger
+                    .native
+                    .insert(scoped(&self.options.id_scope, native), native.to_owned());
+            }
+        }
+    }
+
+    /// History items about to be shown: offered a rewind, known to the
+    /// ledger, and their plans implementable, as live items are.
+    fn register_history(&mut self, items: &mut [Item]) {
+        self.ledger.offer_history(items);
+        for item in items.iter() {
+            if matches!(item.body, ItemBody::PlanProposal { .. }) {
+                self.proposals.insert(item.id.clone());
+            }
+        }
+    }
+
     fn finish_queued_start(&mut self, out: &mut Vec<Effect>) {
         if let Some(id) = self.starting_queued.take() {
             out.push(Effect::event(Event::Unqueued { id }));
@@ -1758,14 +1782,7 @@ impl CodexDriver {
                     return;
                 };
                 self.history_turns += turns.len();
-                for turn in turns {
-                    let native = str_at(turn, "id");
-                    if !native.is_empty() {
-                        self.ledger
-                            .native
-                            .insert(scoped(&self.options.id_scope, native), native.to_owned());
-                    }
-                }
+                self.note_history_turns(turns);
                 let mut truncated = false;
                 let items = history_items(&self.options.id_scope, turns.iter().rev());
                 for item in items.into_iter().rev() {
@@ -1783,8 +1800,7 @@ impl CodexDriver {
                     out.push(self.history_page(Some(cursor)));
                 } else {
                     let mut items: Vec<Item> = std::mem::take(&mut self.history).into();
-                    // A resumed chat can rewind to its history too.
-                    self.ledger.offer_history(&mut items);
+                    self.register_history(&mut items);
                     out.push(Effect::NativeHistory {
                         items,
                         limited: truncated || next.is_some(),
@@ -2103,9 +2119,11 @@ impl CodexDriver {
                 out.push(self.history_page(None));
             } else if let Some(turns) = result["thread"]["turns"].as_array() {
                 let skipped_turns = turns.len().saturating_sub(MAX_NATIVE_HISTORY_TURNS);
+                self.note_history_turns(&turns[skipped_turns..]);
                 let mut items = history_items(&self.options.id_scope, &turns[skipped_turns..]);
                 let skipped_items = items.len().saturating_sub(MAX_NATIVE_HISTORY_ITEMS);
                 items.drain(..skipped_items);
+                self.register_history(&mut items);
                 out.push(Effect::NativeHistory {
                     items,
                     limited: skipped_turns != 0 || skipped_items != 0,

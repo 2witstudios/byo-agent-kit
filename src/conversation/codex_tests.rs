@@ -4645,3 +4645,121 @@ fn given_a_message_sent_while_a_rewind_is_pending_should_keep_it_after_codex_rev
     assert_eq!(start["params"]["input"][0]["text"], "after the rewind");
     assert!(kept, "the prompt disappeared from the transcript");
 }
+
+/// A resumed chat that imports history: Codex answers `thread/resume` with
+/// `thread`; returns the history the driver shows, from either path.
+fn resumed_history(thread: Value, pages: Option<Vec<Value>>) -> (Replay, Vec<Item>) {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, Some("saved".into()));
+    replay.driver.options.import_history = true;
+    let init = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": init["id"], "result": {}}));
+    replay.writes.pop_front().unwrap();
+    let read = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": read["id"], "result": {"thread": {"id": "saved", "cwd": "/work"}}}));
+    let resume = replay.writes.pop_front().unwrap();
+    let mut effects = replay
+        .driver
+        .handle(&json!({"id": resume["id"], "result": {"thread": thread}}));
+    if let Some(newest_first) = pages {
+        let page = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Write(frame) if frame["method"] == "thread/turns/list" => {
+                    Some(frame.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        effects = replay.driver.handle(
+            &json!({"id": page["id"], "result": {"data": newest_first, "nextCursor": null}}),
+        );
+    }
+    let history = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::NativeHistory { items, .. } => Some(items),
+            _ => None,
+        })
+        .expect("the resumed history");
+    replay.writes.clear();
+    (replay, history)
+}
+
+fn recorded_three_turns() -> Vec<Value> {
+    frames(SESSIONS)
+        .find_map(|line| {
+            let turns = line["frame"]["result"]["thread"]["turns"].as_array()?;
+            (turns.len() == 3).then(|| turns.clone())
+        })
+        .unwrap()
+}
+
+#[test]
+fn given_history_codex_sends_inline_should_offer_rewind_and_fork_as_paged_history_does() {
+    // given: the three recorded turns, inline in the resume answer
+    let turns = recorded_three_turns();
+    let (mut replay, history) =
+        resumed_history(json!({"id": "saved", "cwd": "/work", "turns": turns}), None);
+
+    // then: each opener offers a rewind
+    let openers: Vec<&Option<Vec<String>>> = history
+        .iter()
+        .filter_map(|item| match &item.body {
+            ItemBody::UserMessage { rewind, .. } => Some(rewind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(openers.len(), 3);
+    assert!(openers.iter().all(|rewind| rewind.is_some()), "{openers:?}");
+    // and a fork from the second reply keeps the turn it belongs to
+    let reply = history
+        .iter()
+        .filter(|item| matches!(item.body, ItemBody::AssistantMessage { .. }))
+        .nth(1)
+        .unwrap();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Fork {
+                at_item_id: Some(reply.id.clone()),
+            },
+        )
+        .unwrap();
+    match action_results(&effects).pop().unwrap() {
+        Ok(ActionReply::Spawn(SessionOrigin::Fork { native_at, .. })) => {
+            assert_eq!(native_at.as_deref(), turns[1]["id"].as_str());
+        }
+        other => panic!("a spawn: {other:?}"),
+    }
+}
+
+#[test]
+fn given_a_plan_in_resumed_history_should_be_implementable() {
+    // given: a paged history whose last turn ends with a proposed plan
+    let mut turns = recorded_three_turns();
+    turns[2]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "plan", "id": "plan-1", "text": "# Test add()\n\n1. Add a test"}));
+    let newest_first: Vec<Value> = turns.iter().rev().cloned().collect();
+    let (mut replay, history) = resumed_history(
+        json!({"id": "saved", "cwd": "/work", "historyMode": "paginated"}),
+        Some(newest_first),
+    );
+    let proposal = history
+        .iter()
+        .find(|item| matches!(item.body, ItemBody::PlanProposal { .. }))
+        .expect("the plan shows as a proposal")
+        .id
+        .clone();
+
+    // when
+    let implemented = replay.driver.action(
+        ActionToken(1),
+        &ConversationAction::ImplementPlan { item_id: proposal },
+    );
+
+    // then
+    assert!(implemented.is_ok(), "{implemented:?}");
+}
