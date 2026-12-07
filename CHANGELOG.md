@@ -4,6 +4,7 @@
 
 ### Added
 
+- Codex: show `item/mcpToolCall/progress` messages as interim tool output until the result arrives.
 - Codex: show hook runs (`hook/started` / `hook/completed`) as `Hook` items, read the skills again on `skills/changed`, and stream a blank line between reasoning-summary parts as the finished item has.
 - Codex: run `/plan [request]`, `/rename <name>`, `/model <model> [effort]` and a command per catalog service tier (such as `/fast`) as driver controls. Codex's app-server passes slash text to the model unchanged, so these are never sent as text. Other Codex terminal commands are refused with the PurePoint equivalent.
 - Codex: show `configWarning`, `deprecationNotice` and `guardianWarning` as warnings. Every app-server 0.173 notification is now either handled or listed as ignored with a reason.
@@ -54,6 +55,15 @@
 ### Changed
 
 - Claude Code: every message carries its ID as `uuid`, so Claude Code keeps it as the record's ID for rewind.
+
+### Fixed
+
+- Codex: a rewind forgets the plan proposals it removed, so `implement_plan` refuses them.
+- Codex: decode git's quoted file paths (and the tab after a name with a space) in the turn diff.
+- Codex: a retry is cleared only by output from its own turn.
+- Codex: a rewind forgets the plan proposals it removed, so `implement_plan` refuses them.
+- Codex: decode git's quoted file paths (and the tab after a name with a space) in the turn diff.
+- Codex: a retry is cleared only by output from its own turn.
 
 ## [0.1.0-alpha.2] · 2026-12-04
 

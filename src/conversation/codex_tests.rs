@@ -3473,3 +3473,113 @@ fn given_a_rewind_should_forget_the_plan_proposals_it_removed() {
     );
     assert!(refused.is_err());
 }
+
+#[test]
+fn given_mcp_tool_progress_should_show_as_interim_tool_output() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = running_turn(&mut replay);
+    let call = |status: &str, result: Value| {
+        json!({"type": "mcpToolCall", "id": "mcp-1", "server": "docs", "tool": "fetch",
+            "arguments": {"url": "https://example.com"}, "status": status, "result": result})
+    };
+    replay.feed(json!({"method": "item/started", "params": {
+        "threadId": thread, "turnId": "native-1", "item": call("inProgress", Value::Null)
+    }}));
+    for message in ["Connecting", "Downloaded 40%"] {
+        replay.feed(json!({"method": "item/mcpToolCall/progress", "params": {
+            "threadId": thread, "turnId": "native-1", "itemId": "mcp-1", "message": message
+        }}));
+    }
+    let output = |replay: &Replay| {
+        replay
+            .snapshot()
+            .items
+            .iter()
+            .find_map(|item| match &item.body {
+                ItemBody::Tool { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(output(&replay), "Connecting\nDownloaded 40%\n");
+    replay.feed(json!({"method": "item/completed", "params": {
+        "threadId": thread, "turnId": "native-1",
+        "item": call("completed", json!({"content": [{"type": "text", "text": "page"}]}))
+    }}));
+    // The result replaces the interim progress.
+    assert_eq!(output(&replay), "page");
+}
+
+#[test]
+fn given_git_quoted_paths_should_decode_them_in_the_turn_diff() {
+    let diff = concat!(
+        "diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"\n",
+        "--- \"a/caf\\303\\251.txt\"\n",
+        "+++ \"b/caf\\303\\251.txt\"\n",
+        "@@ -1 +1 @@\n-a\n+b\n",
+        "diff --git a/with space.txt b/with space.txt\n",
+        "--- a/with space.txt\t\n",
+        "+++ b/with space.txt\t\n",
+        "@@ -1 +1 @@\n-a\n+b\n",
+        "diff --git \"a/tab\\there\" \"b/tab\\there\"\n",
+        "old mode 100644\nnew mode 100755\n",
+    );
+    let paths: Vec<String> = turn_diff(diff).into_iter().map(|f| f.path).collect();
+    assert_eq!(paths, ["café.txt", "with space.txt", "tab\there"]);
+}
+
+#[test]
+fn given_an_offered_rewind_the_ledger_should_not_walk_turns_again() {
+    let mut ledger = Ledger::default();
+    let opener = |turn: &str| {
+        Item::new(
+            format!("user-{turn}"),
+            Some(turn.to_owned()),
+            ItemStatus::Completed,
+            ItemBody::UserMessage {
+                text: "hi".into(),
+                attachments: None,
+                mentions: None,
+                rewind: None,
+            },
+        )
+    };
+    for turn in ["t1", "t2"] {
+        ledger.note(&opener(turn));
+        ledger.name_turn(turn, &format!("native-{turn}"));
+    }
+    assert_eq!(ledger.offerable().len(), 2);
+    assert!(ledger.dirty.is_empty());
+    // Items that are not openers, and turns already named, mark nothing.
+    ledger.note(&Item::new(
+        "reply",
+        Some("t2".into()),
+        ItemStatus::Completed,
+        ItemBody::AssistantMessage { text: "ok".into() },
+    ));
+    ledger.name_turn("t2", "native-t2");
+    assert!(ledger.dirty.is_empty());
+    assert!(ledger.offerable().is_empty());
+}
+
+#[test]
+fn given_a_retry_should_clear_only_when_its_own_turn_resumes() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = running_turn(&mut replay);
+    replay.feed(json!({"method": "error", "params": {
+        "threadId": thread, "turnId": "native-1", "willRetry": true,
+        "error": {"message": "Reconnecting... 1/5"}
+    }}));
+    assert!(replay.snapshot().session.activity.is_some());
+    // A late item from an earlier turn is not the retry succeeding.
+    replay.feed(json!({"method": "item/agentMessage/delta", "params": {
+        "threadId": thread, "turnId": "native-0", "itemId": "old", "delta": "late"
+    }}));
+    assert!(replay.snapshot().session.activity.is_some());
+    replay.feed(json!({"method": "item/agentMessage/delta", "params": {
+        "threadId": thread, "turnId": "native-1", "itemId": "msg", "delta": "back"
+    }}));
+    assert_eq!(replay.snapshot().session.activity, None);
+}
