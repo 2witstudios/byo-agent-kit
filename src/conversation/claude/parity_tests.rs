@@ -1709,12 +1709,18 @@ fn given_claude_exiting_with_a_page_to_open_and_no_turn_should_end_the_question(
 
     // then: the host's question ends, as when Claude cancels one
     assert!(
-        events.iter().any(|event| matches!(event, Event::Request { request }
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Request { request }
             if request.id == "s:e1" && request.status == RequestStatus::Cancelled)),
         "{events:?}"
     );
-    assert!(events.iter().any(|event| matches!(event, Event::Item { item }
-        if matches!(&item.body, ItemBody::Question { outcome: QuestionOutcome::Cancelled, .. }))));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Item { item }
+        if matches!(&item.body, ItemBody::Question { outcome: QuestionOutcome::Cancelled, .. })))
+    );
 }
 
 #[test]
@@ -2222,6 +2228,128 @@ fn given_a_long_session_should_keep_its_rewind_bookkeeping_bounded() {
     assert!(shown <= cap, "{shown}");
     assert!(sent <= cap, "{sent}");
     assert!(turns <= cap, "{turns}");
+}
+
+/// Show `items` (ID, turn, sent by the person) as the driver would: a turn
+/// starts with its first item, and the person's messages can be rewound to.
+fn seed(driver: &mut ClaudeDriver, items: &[(&str, &str, bool)]) {
+    for (id, turn, sent) in items {
+        let body = if *sent {
+            ItemBody::UserMessage {
+                text: format!("message {id}"),
+                attachments: None,
+                mentions: None,
+                rewind: None,
+                review: None,
+            }
+        } else {
+            ItemBody::AssistantMessage {
+                text: format!("reply {id}"),
+            }
+        };
+        let item = Item::new(*id, Some((*turn).to_owned()), ItemStatus::Completed, body);
+        if *sent {
+            driver.note_sent(&item);
+        }
+        driver.note_shown(&[
+            Effect::event(Event::TurnStarted {
+                turn_id: (*turn).to_owned(),
+                started_at_ms: None,
+            }),
+            Effect::event(Event::Item { item }),
+        ]);
+    }
+}
+
+/// Ask Claude to rewind the conversation to `item_id`; `meanwhile` runs
+/// before Claude says it did. The IDs the driver removed.
+fn rewind_to(
+    driver: &mut ClaudeDriver,
+    item_id: &str,
+    meanwhile: impl FnOnce(&mut ClaudeDriver),
+) -> Vec<String> {
+    let asked = driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Rewind {
+                item_id: item_id.into(),
+                option_id: REWIND_CONVERSATION.into(),
+            },
+        )
+        .unwrap();
+    let request_id = asked
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) => Some(frame["request_id"].clone()),
+            _ => None,
+        })
+        .unwrap();
+    meanwhile(driver);
+    driver
+        .handle(&json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": request_id,
+            "response": {"rewound": true, "targetMessageUuid": item_id}}}))
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Event(event) => match *event {
+                Event::ItemsRemoved { item_ids } => Some(item_ids),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn given_a_rewind_to_a_follow_up_should_keep_what_came_before_it_in_its_turn() {
+    // given: a follow-up that joined turn t1 after its prompt and reply
+    let mut driver = ClaudeDriver::new(options());
+    seed(
+        &mut driver,
+        &[
+            ("prompt", "t1", true),
+            ("first-reply", "t1", false),
+            ("follow-up", "t1", true),
+            ("second-reply", "t1", false),
+            ("next", "t2", true),
+            ("next-reply", "t2", false),
+        ],
+    );
+
+    // when
+    let removed = rewind_to(&mut driver, "follow-up", |_| {});
+
+    // then
+    assert_eq!(removed, ["follow-up", "second-reply", "next", "next-reply"]);
+}
+
+#[test]
+fn given_a_full_transcript_should_rewind_to_its_oldest_message_after_a_send_evicts_it() {
+    // given: a transcript at its cap whose oldest item is the target
+    let cap = crate::conversation::MAX_TRANSCRIPT_ITEMS;
+    let mut driver = ClaudeDriver::new(options());
+    let ids: Vec<String> = (0..cap).map(|n| format!("i{n}")).collect();
+    let items: Vec<(&str, &str, bool)> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| {
+            let turn = if n < 3 { "t0" } else { "t1" };
+            (id.as_str(), turn, n == 0 || n == 3)
+        })
+        .collect();
+    seed(&mut driver, &items);
+
+    // when: a message sent while Claude rewinds pushes the target out
+    let removed = rewind_to(&mut driver, "i0", |driver| {
+        seed(driver, &[("new", "t-new", true)]);
+    });
+
+    // then: what survives of the target's turn and after goes; the new
+    // message stays
+    assert_eq!(removed.len(), cap - 1, "every surviving old item");
+    assert_eq!(removed.first().map(String::as_str), Some("i1"));
+    assert!(!removed.contains(&"new".to_owned()));
 }
 
 #[test]
