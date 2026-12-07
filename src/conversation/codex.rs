@@ -34,6 +34,7 @@ use std::collections::{HashMap, VecDeque};
 use serde_json::{Value, json};
 
 use super::PreparedAttachment;
+use super::acp_form::Form;
 use super::driver::{
     ClientInfo, GoalCommand, NativeSession, Turns, content_text, native_goal, pretty, scoped,
     slash_command, str_at,
@@ -214,6 +215,8 @@ struct Pending {
     method: String,
     params: Value,
     request: RuntimeRequest,
+    /// An MCP server's own form, answered as typed content.
+    form: Option<Form>,
 }
 
 /// Where a notification came from.
@@ -2157,16 +2160,10 @@ impl CodexDriver {
                 ],
                 Vec::new(),
             ),
-            "mcpServer/elicitation/request" => (
-                RequestKind::Tool,
-                "A connected tool is asking for input".to_owned(),
-                str_at(params, "message").to_owned(),
-                vec![
-                    option("decline", "Decline", OptionKind::Deny),
-                    option("cancel", "Cancel", OptionKind::Cancel),
-                ],
-                Vec::new(),
-            ),
+            "mcpServer/elicitation/request" => {
+                self.elicitation(rpc_id, params, out);
+                return;
+            }
             "execCommandApproval" => (
                 RequestKind::Command,
                 "Run a command".to_owned(),
@@ -2209,6 +2206,18 @@ impl CodexDriver {
             questions,
             status: RequestStatus::Pending,
         };
+        self.hold_request(rpc_id, method, params, request, None, out);
+    }
+
+    fn hold_request(
+        &mut self,
+        rpc_id: Value,
+        method: &str,
+        params: &Value,
+        request: RuntimeRequest,
+        form: Option<Form>,
+        out: &mut Vec<Effect>,
+    ) {
         out.push(Effect::event(Event::Request {
             request: request.clone(),
         }));
@@ -2219,7 +2228,120 @@ impl CodexDriver {
                 method: method.to_owned(),
                 params: params.clone(),
                 request,
+                form,
             },
+        );
+    }
+
+    /// An MCP elicitation. Codex asks to run an MCP tool this way
+    /// (`_meta.codex_approval_kind: "mcp_tool_call"`, with the scopes it can
+    /// remember in `persist`); a server asks for a form or to open a link.
+    fn elicitation(&mut self, rpc_id: Value, params: &Value, out: &mut Vec<Effect>) {
+        let option = |id: &str, label: &str, kind| RequestOption {
+            id: id.into(),
+            label: label.into(),
+            kind,
+        };
+        let server = str_at(params, "serverName");
+        let message = str_at(params, "message");
+        let meta = &params["_meta"];
+        let mut form = None;
+        let (kind, title, detail, options, questions) =
+            if meta["codex_approval_kind"] == "mcp_tool_call" {
+                let persist: Vec<&str> = meta["persist"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let mut options = vec![option("accept", "Allow once", OptionKind::AllowOnce)];
+                if persist.contains(&"session") {
+                    options.push(option(
+                        "accept-session",
+                        "Allow for this session",
+                        OptionKind::AllowSession,
+                    ));
+                }
+                if persist.contains(&"always") {
+                    options.push(option(
+                        "accept-always",
+                        "Always allow",
+                        OptionKind::AllowAlways,
+                    ));
+                }
+                options.push(option("decline", "Deny", OptionKind::Deny));
+                options.push(option("cancel", "Deny and stop", OptionKind::Cancel));
+                let tool = str_at(meta, "tool_name");
+                let arguments = &meta["tool_params"];
+                let has_arguments = arguments.as_object().is_some_and(|args| !args.is_empty());
+                (
+                    RequestKind::Tool,
+                    if tool.is_empty() {
+                        format!("Run a {server} tool")
+                    } else {
+                        format!("Run the {server} tool {tool}")
+                    },
+                    if has_arguments {
+                        pretty(arguments)
+                    } else {
+                        message.to_owned()
+                    },
+                    options,
+                    Vec::new(),
+                )
+            } else if params["mode"] == "url" {
+                (
+                    RequestKind::Tool,
+                    format!("{server} asks you to open a link"),
+                    format!("{message}\n{}", str_at(params, "url")),
+                    vec![
+                        option("accept", "Done", OptionKind::AllowOnce),
+                        option("decline", "Decline", OptionKind::Deny),
+                        option("cancel", "Cancel", OptionKind::Cancel),
+                    ],
+                    Vec::new(),
+                )
+            } else if let Some(parsed) = Form::parse(params) {
+                let questions = parsed.questions();
+                form = Some(parsed);
+                (
+                    RequestKind::Question,
+                    message.to_owned(),
+                    String::new(),
+                    Vec::new(),
+                    questions,
+                )
+            } else {
+                // A form the question cards cannot hold: it can only be declined.
+                (
+                    RequestKind::Tool,
+                    format!("{server} is asking for input"),
+                    message.to_owned(),
+                    vec![
+                        option("decline", "Decline", OptionKind::Deny),
+                        option("cancel", "Cancel", OptionKind::Cancel),
+                    ],
+                    Vec::new(),
+                )
+            };
+        let request = RuntimeRequest {
+            id: scoped(&self.options.id_scope, &request_key(&rpc_id)),
+            turn_id: self.turn(),
+            item_id: None,
+            kind,
+            title,
+            detail,
+            options,
+            questions,
+            status: RequestStatus::Pending,
+        };
+        self.hold_request(
+            rpc_id,
+            "mcpServer/elicitation/request",
+            params,
+            request,
+            form,
+            out,
         );
     }
 }
@@ -2537,7 +2659,21 @@ impl Driver for CodexDriver {
                 "decline" => json!({"permissions": {}}),
                 scope => json!({"permissions": pending.params["permissions"], "scope": scope}),
             },
-            "mcpServer/elicitation/request" => json!({"action": option()?}),
+            "mcpServer/elicitation/request" => match (&pending.form, chosen) {
+                (Some(_), Some(action @ ("decline" | "cancel"))) => {
+                    json!({"action": action, "content": null})
+                }
+                (Some(form), _) => form.answer(decision)?,
+                (None, _) => match option()? {
+                    "accept-session" => {
+                        json!({"action": "accept", "content": null, "_meta": {"persist": "session"}})
+                    }
+                    "accept-always" => {
+                        json!({"action": "accept", "content": null, "_meta": {"persist": "always"}})
+                    }
+                    action => json!({"action": action, "content": null}),
+                },
+            },
             "execCommandApproval" | "applyPatchApproval" => match option()? {
                 "denied" => json!({"decision": {"denied": {
                     "rejection": decision.text.clone().unwrap_or_default(),

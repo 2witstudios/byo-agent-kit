@@ -10,6 +10,7 @@ const STATUS: &str = include_str!("../../tests/fixtures/conversation/live/codex-
 const USAGE_LIMIT: &str =
     include_str!("../../tests/fixtures/conversation/live/codex-usage-limit.ndjson");
 const WEB: &str = include_str!("../../tests/fixtures/conversation/live/codex-web.ndjson");
+const ELICIT: &str = include_str!("../../tests/fixtures/conversation/live/codex-elicit.ndjson");
 
 /// The frames Codex sent in a capture, for one method.
 fn incoming<'a>(recording: &'a str, method: &'a str) -> impl Iterator<Item = Value> + 'a {
@@ -1554,4 +1555,123 @@ fn given_web_search_results_should_list_each_hit_and_fall_back_to_the_opened_pag
     assert_eq!(searches[2].0, "'JSON-RPC' in https://example.com/docs");
     // A hosted search returns no hits.
     assert!(searches[3].1.is_empty());
+}
+
+#[test]
+fn given_recorded_mcp_elicitations_should_offer_approvals_and_forms_and_deliver_the_answers() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let lines: Vec<Value> = frames(ELICIT).collect();
+    // Each elicitation and the answer the scripted client sent it.
+    let exchanges: Vec<(Value, Value)> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            line["dir"] == "in" && line["frame"]["method"] == "mcpServer/elicitation/request"
+        })
+        .map(|(at, line)| {
+            let id = &line["frame"]["id"];
+            let answer = lines[at..]
+                .iter()
+                .find(|l| {
+                    l["dir"] == "out" && &l["frame"]["id"] == id && l["frame"]["result"].is_object()
+                })
+                .unwrap()["frame"]["result"]
+                .clone();
+            (line["frame"].clone(), answer)
+        })
+        .collect();
+    assert_eq!(exchanges.len(), 5);
+    for (request, recorded) in exchanges {
+        replay.feed(request.clone());
+        let pending = replay
+            .snapshot()
+            .requests
+            .into_iter()
+            .find(|r| r.status == RequestStatus::Pending)
+            .expect("an open request");
+        let approval = request["params"]["_meta"]["codex_approval_kind"] == "mcp_tool_call";
+        let decision = if approval {
+            let ids: Vec<&str> = pending.options.iter().map(|o| o.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                [
+                    "accept",
+                    "accept-session",
+                    "accept-always",
+                    "decline",
+                    "cancel"
+                ]
+            );
+            assert_eq!(pending.title, "Run the elicit tool ask");
+            let persisted = recorded["_meta"]["persist"] == "session";
+            Decision {
+                option_id: Some(
+                    if persisted {
+                        "accept-session"
+                    } else {
+                        "accept"
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            }
+        } else {
+            assert_eq!(pending.kind, RequestKind::Question);
+            assert_eq!(pending.title, "Where should I deploy?");
+            let mut ids: Vec<&str> = pending.questions.iter().map(|q| q.id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["confirm", "notes", "target"]);
+            match recorded["action"].as_str().unwrap() {
+                "accept" => Decision {
+                    answers: [
+                        ("target".to_owned(), vec!["staging".to_owned()]),
+                        ("notes".to_owned(), vec!["after lunch".to_owned()]),
+                        ("confirm".to_owned(), vec!["Yes".to_owned()]),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+                action => Decision {
+                    option_id: Some(action.into()),
+                    ..Default::default()
+                },
+            }
+        };
+        let effects = replay.driver.respond(&pending.id, &decision).unwrap();
+        replay.apply(effects);
+        let sent = replay.writes.pop_front().unwrap();
+        assert_eq!(sent["id"], request["id"]);
+        assert_eq!(sent["result"], recorded, "answer to {request}");
+    }
+    assert!(replay.writes.is_empty());
+}
+
+#[test]
+fn given_a_url_elicitation_should_show_the_link_and_accept_once_it_is_opened() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    replay.feed(
+        json!({"id": 9, "method": "mcpServer/elicitation/request", "params": {
+            "threadId": "t", "serverName": "docs", "mode": "url", "elicitationId": "e1",
+            "message": "Sign in to continue", "url": "https://example.com/login",
+        }}),
+    );
+    let pending = replay.snapshot().requests.pop().unwrap();
+    assert!(pending.detail.contains("https://example.com/login"));
+    let effects = replay
+        .driver
+        .respond(
+            &pending.id,
+            &Decision {
+                option_id: Some("accept".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.writes.pop_front().unwrap()["result"],
+        json!({"action": "accept", "content": null})
+    );
 }
