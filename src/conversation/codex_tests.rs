@@ -4975,3 +4975,51 @@ fn given_a_plan_effort_the_next_model_lacks_should_fall_back_to_plans_default() 
         Some("ultra")
     );
 }
+
+#[test]
+fn given_a_model_without_service_tiers_should_drop_speed_fast_and_a_staged_tier() {
+    // given: Fast staged on a model that offers it, and one model without
+    // tiers (codex-startup lists priority for all, so one is emptied here)
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let plain = "gpt-6-luna";
+    replay
+        .driver
+        .models
+        .iter_mut()
+        .find(|m| m.id == plain)
+        .unwrap()
+        .tiers
+        .clear();
+    let effects = replay
+        .driver
+        .set_setting("service_tier", "priority")
+        .unwrap();
+    replay.apply(effects);
+    let names = |replay: &Replay| -> Vec<String> {
+        replay
+            .snapshot()
+            .session
+            .commands
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
+    };
+    assert!(names(&replay).contains(&"fast".to_owned()));
+
+    // when
+    let effects = replay.driver.set_model(plain).unwrap();
+    replay.apply(effects);
+
+    // then: no Speed setting, no /fast, and the next turn sends no tier
+    let session = replay.snapshot().session;
+    assert!(
+        session.settings.iter().all(|s| s.id != "service_tier"),
+        "{:?}",
+        session.settings
+    );
+    assert!(!names(&replay).contains(&"fast".to_owned()));
+    replay.text("hi");
+    let turn = replay.writes.pop_front().unwrap();
+    assert!(turn["params"].get("serviceTier").is_none(), "{turn}");
+}

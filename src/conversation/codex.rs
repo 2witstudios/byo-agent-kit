@@ -432,12 +432,24 @@ impl CodexDriver {
         {
             self.held.effort = None;
         }
+        // So is a staged tier the new model does not list.
+        if let (Some(tier), Some(info)) = (
+            &self.held.service_tier,
+            self.models.iter().find(|info| info.id == model),
+        ) && tier != SERVICE_TIER_DEFAULT
+            && !info.tiers.iter().any(|offered| offered.id == *tier)
+        {
+            self.held.service_tier = None;
+        }
         let mut out = vec![self.session(SessionInfoUpdate {
             current_model: Some(model.to_owned()),
-            // The effort list follows the selected model at once.
+            // The effort list follows the selected model at once, and so
+            // do Speed and its tier commands.
             efforts: Some(self.effort_options()),
             current_effort:
                 self.shown_effort(self.next_effort(Some(model), self.held.effort.as_ref())),
+            settings: Some(self.settings()),
+            commands: Some(self.commands()),
             ..Default::default()
         })];
         self.capabilities_event(&before, &mut out);
@@ -1250,6 +1262,8 @@ impl CodexDriver {
         let efforts = self.effort_options();
         out.push(self.session(SessionInfoUpdate {
             current_model: self.selected_model().map(str::to_owned),
+            settings: Some(self.settings()),
+            commands: Some(self.commands()),
             efforts: Some(efforts),
             current_effort:
                 self.shown_effort(self.effort_for(&model).or_else(|| self.effort.clone())),
