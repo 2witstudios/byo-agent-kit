@@ -2488,6 +2488,70 @@ fn given_a_target_whose_turn_aged_out_should_rewind_every_later_turn() {
 }
 
 #[test]
+fn given_a_target_whose_turn_and_a_later_turn_aged_out_should_rewind_both_and_what_followed() {
+    // given: the target's turn, a later prompt's turn and quiet turns after
+    // them, enough that both left the turn list while their items are
+    // still shown; then one more prompt
+    let cap = crate::conversation::MAX_TRANSCRIPT_ITEMS;
+    let mut driver = ClaudeDriver::new(options());
+    seed(
+        &mut driver,
+        &[
+            ("before", "t-before", true),
+            ("target", "t-target", true),
+            ("target-reply", "t-target", false),
+            ("later", "t-later", true),
+            ("later-reply", "t-later", false),
+        ],
+    );
+    let quiet: Vec<Effect> = (0..cap)
+        .map(|n| {
+            Effect::event(Event::TurnStarted {
+                turn_id: format!("quiet-{n}"),
+                started_at_ms: None,
+            })
+        })
+        .collect();
+    driver.note_shown(&quiet);
+    seed(&mut driver, &[("last", "t-last", true)]);
+
+    // when
+    let removed = rewind_to(&mut driver, "target", |_| {});
+
+    // then: the target and everything after it go; what came before stays
+    assert_eq!(
+        removed,
+        ["target", "target-reply", "later", "later-reply", "last"]
+    );
+    // and: nothing removed is still a rewind target
+    for gone in ["later", "last"] {
+        assert!(
+            driver
+                .action(
+                    ActionToken(2),
+                    &ConversationAction::Rewind {
+                        item_id: gone.into(),
+                        option_id: REWIND_CONVERSATION.into(),
+                    },
+                )
+                .is_err(),
+            "{gone}"
+        );
+    }
+    assert!(
+        driver
+            .action(
+                ActionToken(3),
+                &ConversationAction::Rewind {
+                    item_id: "before".into(),
+                    option_id: REWIND_CONVERSATION.into(),
+                },
+            )
+            .is_ok()
+    );
+}
+
+#[test]
 fn given_a_target_with_no_turn_should_rewind_only_it() {
     // given: a message that never belonged to a turn, after an earlier one
     let mut driver = ClaudeDriver::new(options());
