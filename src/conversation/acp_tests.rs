@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 
 use super::AcpDriver;
 use crate::conversation::{
-    Attachment, Capabilities, CommandKind, Conversation, Cost, Decision, Driver, DriverKind,
-    Effect, Event, FailureKind, FileChangeKind, ItemBody, ItemStatus, Mention, NoticeLevel,
-    OpenOptions, OptionKind, PreparedAttachment, SendIds, Snapshot, Thread, TokenCounts,
+    ActionReply, ActionToken, Attachment, Capabilities, CommandKind, Conversation,
+    ConversationAction, Cost, Decision, Driver, DriverError, DriverKind, Effect, Event,
+    FailureKind, FileChangeKind, ItemBody, ItemStatus, Mention, NoticeLevel, OpenOptions,
+    OptionKind, PreparedAttachment, SendIds, SessionOrigin, Snapshot, Thread, TokenCounts,
     TurnStatus, UserMessage,
 };
 
@@ -769,6 +770,7 @@ fn given_opencode_startup_should_report_commands_models_modes_usage_cost_and_tur
             compact: true,
             cost: true,
             list_sessions: true,
+            fork: true,
             ..Default::default()
         }
     );
@@ -2717,5 +2719,163 @@ fn given_a_reopened_opencode_session_should_show_the_title_it_already_has() {
     assert_eq!(
         h.snapshot().session.title.as_deref(),
         Some("Pong response request")
+    );
+}
+
+const FORK: &str = include_str!("../../tests/fixtures/conversation/live/opencode-fork.ndjson");
+
+#[test]
+fn given_an_agent_that_forks_and_loads_sessions_should_offer_fork() {
+    // given / when: opencode-fork 2, `sessionCapabilities.fork`.
+    let h = Harness::open(options(), frame_at(FORK, 2)["result"].clone(), json!({}));
+
+    // then
+    assert!(h.driver.capabilities().fork);
+    let other = Harness::open(options(), opencode_agent(), json!({}));
+    assert!(!other.driver.capabilities().fork);
+}
+
+#[test]
+fn given_a_fork_action_should_ask_the_host_for_a_chat_on_a_copy_of_this_session() {
+    // given
+    let mut h = Harness::open(options(), frame_at(FORK, 2)["result"].clone(), json!({}));
+    let written = h.writes.len();
+
+    // when
+    let effects = Driver::action(
+        &mut h.driver,
+        ActionToken(7),
+        &ConversationAction::Fork { at_item_id: None },
+    )
+    .unwrap();
+
+    // then: the copy is made by the new chat's driver, not this one.
+    assert_eq!(
+        effects,
+        vec![Effect::ActionResult {
+            token: ActionToken(7),
+            result: Ok(ActionReply::Spawn(SessionOrigin::Fork {
+                session_id: SESSION.into(),
+                native_at: None,
+            })),
+        }]
+    );
+    assert_eq!(h.writes.len(), written);
+}
+
+#[test]
+fn given_a_fork_from_a_message_should_refuse_it_because_acp_forks_whole_sessions() {
+    // given
+    let mut h = Harness::open(options(), frame_at(FORK, 2)["result"].clone(), json!({}));
+
+    // when
+    let refused = Driver::action(
+        &mut h.driver,
+        ActionToken(1),
+        &ConversationAction::Fork {
+            at_item_id: Some("user-1".into()),
+        },
+    );
+
+    // then
+    assert!(matches!(refused, Err(DriverError::Unsupported(_))));
+}
+
+/// A chat opened as a fork of the opencode-fork session, through its
+/// `session/fork` answer (opencode-fork 15).
+fn forked() -> (Harness, Vec<Effect>) {
+    let origin = frame_at(FORK, 14)["params"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut h = Harness::new(OpenOptions {
+        resume: Some(origin.clone()),
+        fork: Some(SessionOrigin::Fork {
+            session_id: origin,
+            native_at: None,
+        }),
+        ..options()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": frame_at(FORK, 2)["result"]}));
+    let mut fork = frame_at(FORK, 15);
+    fork["id"] = h.last_write()["id"].clone();
+    h.feed(fork);
+    let load = h.last_write()["id"].clone();
+    for line in 17..=19 {
+        h.feed(frame_at(FORK, line));
+    }
+    let mut loaded = frame_at(FORK, 20);
+    loaded["id"] = load;
+    let effects = h.driver.handle(&loaded);
+    h.absorb(effects.clone());
+    (h, effects)
+}
+
+#[test]
+fn given_a_fork_to_open_should_copy_the_session_and_load_the_copy_with_its_history() {
+    // given / when
+    let (h, effects) = forked();
+
+    // then: opencode-fork 14 and 16.
+    for (written, line) in [(&h.writes[1], 14), (&h.writes[2], 16)] {
+        let recorded = frame_at(FORK, line);
+        assert_eq!(written["method"], recorded["method"]);
+        assert_eq!(written["params"], recorded["params"]);
+    }
+    let history = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::NativeHistory { items, .. } => Some(items.clone()),
+            _ => None,
+        })
+        .expect("the copy's history");
+    let bodies: Vec<_> = history
+        .iter()
+        .filter_map(|i| match &i.body {
+            ItemBody::UserMessage { text, .. } | ItemBody::AssistantMessage { text } => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            "Remember the word: walnut. Reply with OK.".to_owned(),
+            "OK".to_owned()
+        ]
+    );
+    assert_eq!(
+        h.snapshot().thread.native_session_id.as_deref(),
+        Some("ses_db10dce20ffeFb8E9Ae91F7v2o")
+    );
+    assert!(h.driver.session_opened());
+}
+
+#[test]
+fn given_a_failed_fork_should_fail_to_open_with_the_agents_reason() {
+    // given
+    let mut h = Harness::new(OpenOptions {
+        resume: Some("ses-old".into()),
+        fork: Some(SessionOrigin::Fork {
+            session_id: "ses-old".into(),
+            native_at: None,
+        }),
+        ..options()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": frame_at(FORK, 2)["result"]}));
+
+    // when
+    let id = h.last_write()["id"].clone();
+    h.feed(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "Session not found"}}));
+
+    // then
+    assert!(h.driver.broken());
+    assert!(
+        h.notices()
+            .iter()
+            .any(|n| n.contains("could not copy") && n.contains("Session not found")),
+        "{:?}",
+        h.notices()
     );
 }

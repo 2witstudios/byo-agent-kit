@@ -27,6 +27,7 @@ use super::{
     PermissionMode, PlanEntry, PlanStatus, RequestKind, RequestOption, RequestStatus,
     RuntimeRequest, SendIds, SessionCommand, SessionInfoUpdate, SubagentProgress, Thread,
     TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage,
+    action::{ActionReply, ActionToken, ConversationAction, SessionOrigin},
 };
 
 /// The agent's own name for its compaction metadata (OpenCode).
@@ -59,6 +60,8 @@ const OPEN_RETRIES: u8 = 6;
 enum Call {
     Initialize,
     ListSessions(String),
+    /// `session/fork`, opening this chat on a copy of another session.
+    Fork,
     VerifyResumeScope {
         remaining_pages: u8,
     },
@@ -167,6 +170,8 @@ pub struct AcpDriver {
     open_error: Option<String>,
     can_load: bool,
     can_list: bool,
+    /// `sessionCapabilities.fork`: `session/fork` copies a whole session.
+    can_fork: bool,
     /// OpenCode titles a session only in `session/list`, a few seconds after
     /// its first turn: lookups made so far, the one awaiting an answer, and
     /// whether the generated title has been seen.
@@ -257,6 +262,7 @@ impl AcpDriver {
             open_error: None,
             can_load: false,
             can_list: false,
+            can_fork: false,
             title_lookups: 0,
             title_lookup: None,
             titled: false,
@@ -1722,6 +1728,22 @@ impl AcpDriver {
 
     fn open_session(&mut self, out: &mut Vec<Effect>) {
         let mut params = json!({"cwd": self.options.cwd, "mcpServers": []});
+        if let Some(SessionOrigin::Fork {
+            session_id,
+            native_at,
+        }) = self.options.fork.clone()
+        {
+            if native_at.is_some() || !self.can_fork || !self.can_load {
+                self.open_failed(
+                    "This agent can only copy a whole session it can reopen.".into(),
+                    out,
+                );
+                return;
+            }
+            params["sessionId"] = session_id.into();
+            out.push(self.call(Call::Fork, "session/fork", params));
+            return;
+        }
         if let Some(session_id) = self.options.resume.clone() {
             if self.can_load {
                 if self.options.import_history && self.verified_resume_cwd.is_none() {
@@ -1814,6 +1836,7 @@ impl AcpDriver {
                 self.initialized = true;
                 self.can_load = agent["loadSession"].as_bool().unwrap_or(false);
                 self.can_list = agent["sessionCapabilities"]["list"].is_object();
+                self.can_fork = agent["sessionCapabilities"]["fork"].is_object();
                 self.can_delete = agent["sessionCapabilities"]["delete"].is_object();
                 self.prompt_image = agent["promptCapabilities"]["image"]
                     .as_bool()
@@ -1885,6 +1908,26 @@ impl AcpDriver {
                         .collect()),
                 };
                 out.push(Effect::NativeSessions { request_id, result });
+            }
+            Call::Fork => {
+                let id = str_at(result, "sessionId");
+                if let Some(error) = error {
+                    self.open_failed(
+                        format!("The agent could not copy the session: {error}"),
+                        out,
+                    );
+                    return;
+                }
+                if id.is_empty() {
+                    self.open_failed("The agent returned no session id for the copy".into(), out);
+                    return;
+                }
+                // Load the copy, made here, to show its history.
+                self.options.fork = None;
+                self.options.resume = Some(id.to_owned());
+                self.options.import_history = true;
+                self.verified_resume_cwd = Some(self.options.cwd.clone());
+                self.open_session(out);
             }
             Call::VerifyResumeScope { remaining_pages } => {
                 let cwd = result["sessions"]
@@ -2461,6 +2504,8 @@ impl Driver for AcpDriver {
             questions: true,
             resume: self.can_load,
             list_sessions: self.can_list,
+            // The copy is loaded to show its history.
+            fork: self.can_fork && self.can_load,
             set_model: self.model_control.is_some(),
             set_mode: self.mode_control.is_some(),
             set_effort: self.effort_control.is_some(),
@@ -2849,6 +2894,35 @@ impl Driver for AcpDriver {
 
     fn session_opened(&self) -> bool {
         self.session_id.is_some() && !self.broken()
+    }
+
+    /// `fork` answers at once: the host opens a new chat whose driver copies
+    /// this session with `session/fork` (see `OpenOptions::fork`). ACP
+    /// copies whole sessions, so a fork from a message is refused.
+    fn action(
+        &mut self,
+        token: ActionToken,
+        action: &ConversationAction,
+    ) -> Result<Vec<Effect>, DriverError> {
+        match action {
+            ConversationAction::Fork { at_item_id: None } if self.capabilities().fork => {
+                let session_id = self
+                    .session_id
+                    .clone()
+                    .ok_or(DriverError::Unsupported("forking before the session opens"))?;
+                Ok(vec![Effect::ActionResult {
+                    token,
+                    result: Ok(ActionReply::Spawn(SessionOrigin::Fork {
+                        session_id,
+                        native_at: None,
+                    })),
+                }])
+            }
+            ConversationAction::Fork { .. } if self.capabilities().fork => {
+                Err(DriverError::Unsupported("forking from a message"))
+            }
+            _ => Err(DriverError::Unsupported("this action")),
+        }
     }
 
     fn list_sessions(&mut self, request_id: String) -> Result<Vec<Effect>, DriverError> {

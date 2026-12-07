@@ -20,6 +20,7 @@
   - `usage.total` adds up every turn since the chat opened the session.
   - Shift+Tab steps through OpenCode's agents.
   - The generated session title is looked up with `session/list` after each turn until OpenCode has one.
+  - `fork` copies the whole session with `session/fork` and opens the copy in a new chat, with its history. ACP has no way to fork from a message, so that is refused. Any ACP agent that offers `sessionCapabilities.fork` and `loadSession` gets the same.
   - Opening a session retries while OpenCode's background service is still starting.
   - Sessions open in the canonical working directory, which OpenCode needs for its snapshots.
   - OpenCode's `_meta` is read only when the agent says it is OpenCode.
