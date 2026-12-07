@@ -1639,11 +1639,12 @@ impl ClaudeDriver {
                 )
             }
         };
-        let title = match self.ask_reason(body) {
+        let reason = match self.ask_reason(body) {
             Some((reason, safety_check)) => {
                 if safety_check {
-                    // The clients title a command card themselves: say it
-                    // in the transcript too, where every client shows it.
+                    // A client that shows only the card's title would not
+                    // say why: say it in the transcript too, where every
+                    // client shows it.
                     let id = self.id(&format!("{request_id}-why"));
                     out.push(Effect::event(Event::Item {
                         item: Item::new(
@@ -1657,9 +1658,9 @@ impl ClaudeDriver {
                         ),
                     }));
                 }
-                format!("{title} — {reason}")
+                Some(reason)
             }
-            None => title,
+            None => None,
         };
         let tool_use_id = str_at(body, "tool_use_id");
         let request = RuntimeRequest {
@@ -1669,6 +1670,7 @@ impl ClaudeDriver {
             kind,
             title,
             detail,
+            reason,
             options,
             questions,
             status: RequestStatus::Pending,

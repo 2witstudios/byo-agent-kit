@@ -4,6 +4,7 @@
 
 ### Added
 
+- `RuntimeRequest::reason` (`reason?: string` in TypeScript) says why the agent asks, separate from the title, which says only what is asked. It is set from Claude Code's `decision_reason` and from the `reason` on Codex's approvals (command, file change, permissions and the legacy exec and patch approvals). ACP permission requests carry no reason. Requests saved without it still load.
 - Codex: show `item/mcpToolCall/progress` messages as interim tool output until the result arrives.
 - Codex: show hook runs (`hook/started` / `hook/completed`) as `Hook` items, read the skills again on `skills/changed`, and stream a blank line between reasoning-summary parts as the finished item has.
 - Codex: run `/plan [request]`, `/rename <name>`, `/model <model> [effort]` and a command per catalog service tier (such as `/fast`) as driver controls. Codex's app-server passes slash text to the model unchanged, so these are never sent as text. Other Codex terminal commands are refused with the PurePoint equivalent.
@@ -59,7 +60,8 @@
 
 - Claude Code: every message carries its ID as `uuid`, so Claude Code keeps it as the record's ID for rewind.
 - Claude Code: modes carry the titles Claude Code's own mode table gives them: Manual, Accept edits, Plan, Bypass Permissions, Auto and Don't Ask. Bypass permissions and Claude's classifier-run auto mode were both labelled "Auto". The picker now offers the modes Shift+Tab steps through, auto included when the model supports it.
-- Claude Code: an approval card's title says why Claude asks, using the reason Claude gives. A safety check that asks even in bypass permissions (such as an `rm` whose target Claude cannot resolve) says so, both in the title and in a warning notice placed just before the card.
+- Claude Code: an approval card says why Claude asks in `RuntimeRequest::reason`, using the reason Claude gives, and its title stays the plain title. A safety check that asks even in bypass permissions (such as an `rm` whose target Claude cannot resolve) says so, both in the reason and in a warning notice placed just before the card.
+- Codex: an approval's `reason` is no longer used as the card's detail; it is `RuntimeRequest::reason`.
 
 ### Fixed
 

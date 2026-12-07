@@ -1777,6 +1777,7 @@ impl ClaudeDriver {
             } else {
                 message
             },
+            reason: None,
             options,
             questions: form.as_ref().map(Form::questions).unwrap_or_default(),
             status: RequestStatus::Pending,
