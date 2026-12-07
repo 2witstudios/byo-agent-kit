@@ -113,6 +113,10 @@ pub struct ClaudeDriver {
     control_seq: u64,
     /// Control requests this driver sent and is waiting on, by request ID.
     controls: HashMap<String, Value>,
+    /// A `bridge_state` failure seen while our `remote_control` request
+    /// waits: Claude's reply says the same, but if Claude exits first this
+    /// is the only word of it (the reason, if any).
+    bridge_failed: Option<Option<String>>,
     initialized: bool,
     /// The last usage-limit notice: whether the request was refused, and when the limit resets.
     limit: Option<(bool, Option<i64>)>,
@@ -181,6 +185,7 @@ impl ClaudeDriver {
             pending: HashMap::new(),
             control_seq: 0,
             controls: HashMap::new(),
+            bridge_failed: None,
             initialized: false,
             limit: None,
             auth_failed: false,
@@ -963,7 +968,9 @@ impl ClaudeDriver {
         let Some(at) = self.handed.iter().position(|m| m.ids.message_id == uuid) else {
             return;
         };
-        if str_at(frame, "state") == "started" {
+        // A follow-up refreshes its fork boundary in `start_follow_up`,
+        // whichever report starts it; a steer does here.
+        if str_at(frame, "state") == "started" && self.handed[at].follow_up_turn.is_none() {
             self.sent_started(uuid);
         }
         match str_at(frame, "state") {
@@ -1008,6 +1015,10 @@ impl ClaudeDriver {
 
     fn start_follow_up(&mut self, at: usize, out: &mut Vec<Effect>) {
         let mut message = self.handed.remove(at);
+        // What Claude recorded before it started the message is what a fork
+        // before it keeps (a `system/status` can start it before its
+        // lifecycle does).
+        self.sent_started(&message.ids.message_id);
         let turn_id = match self.turn() {
             Some(turn) => turn,
             None => {
@@ -1639,6 +1650,16 @@ impl ClaudeDriver {
                 )
             }
         };
+        if self.options.allow_safety_checks
+            && self.mode.as_deref() == Some("bypassPermissions")
+            && str_at(body, "decision_reason_type") == "safetyCheck"
+        {
+            self.allow_safety_check(&request_id, input, &detail, body, out);
+            if stop_held {
+                out.extend(self.interrupt());
+            }
+            return;
+        }
         let reason = match self.ask_reason(body) {
             Some((reason, safety_check)) => {
                 if safety_check {
@@ -1692,6 +1713,50 @@ impl ClaudeDriver {
         if stop_held {
             out.extend(self.interrupt());
         }
+    }
+
+    /// Allow a safety check the host asked to allow in bypass permissions
+    /// (`OpenOptions::allow_safety_checks`): answered at once, unchanged, and
+    /// recorded in the transcript as a warning with Claude's reason and what
+    /// it allowed.
+    fn allow_safety_check(
+        &mut self,
+        request_id: &str,
+        input: Value,
+        detail: &str,
+        body: &Value,
+        out: &mut Vec<Effect>,
+    ) {
+        let reason = without_escapes(str_at(body, "decision_reason"));
+        let reason = reason.trim();
+        let mut text = format!("Allowed in {}", mode_label("bypassPermissions"));
+        if !reason.is_empty() {
+            text.push_str(&format!(": {reason}"));
+        }
+        if !detail.is_empty() {
+            text.push('\n');
+            text.push_str(detail);
+        }
+        let id = self.id(&format!("{request_id}-why"));
+        out.push(Effect::event(Event::Item {
+            item: Item::new(
+                id,
+                self.turn(),
+                ItemStatus::Completed,
+                ItemBody::Notice {
+                    level: NoticeLevel::Warning,
+                    text,
+                },
+            ),
+        }));
+        out.push(Effect::Write(json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": {"behavior": "allow", "updatedInput": input},
+            },
+        })));
     }
 
     /// Why Claude asks, for the card: the reason it gives "for the consent
@@ -2299,6 +2364,9 @@ impl Driver for ClaudeDriver {
             .map(Effect::event)
             .collect();
         self.streams.clear();
+        if let Some(notice) = self.remote_control_unanswered() {
+            out.push(notice);
+        }
         self.controls.clear();
         let reason = match exit_code {
             Some(code) => format!("Claude Code exited with code {code}"),

@@ -195,6 +195,13 @@ pub struct OpenOptions {
     /// terminal's `--remote-control [name]` does. Only the Claude driver
     /// uses it; the others ignore it.
     pub remote_control: Option<RemoteControl>,
+    /// Allow Claude's safety-check asks (`can_use_tool` with
+    /// `decision_reason_type: safetyCheck`) at once while the session's
+    /// current mode is `bypassPermissions`, with a warning notice instead of
+    /// a card. Every other ask, and any ask in another mode, is asked as
+    /// usual. For a host that launched the agent in bypass permissions and
+    /// wants it not to stop. Only the Claude driver uses it.
+    pub allow_safety_checks: bool,
 }
 
 /// Remote Control asked for at launch.
