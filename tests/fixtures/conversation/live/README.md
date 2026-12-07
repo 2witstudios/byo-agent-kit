@@ -6,18 +6,22 @@ Each line is `{"dir":"in"|"out","frame":…}` (what the agent sent / what the cl
 
 Recorded 2026-12-06 with `codex-cli 0.173.0` by a scripted client sending `initialize {capabilities.experimentalApi: true}` and then the requests the driver sends. The ChatGPT account was out of quota, so only `codex-usage-limit` and `codex-image` are OpenAI-backed. The rest run the real `codex app-server` against a scripted Responses-API provider (`model_providers.mock_provider`, `wire_api = "responses"`, an isolated `CODEX_HOME`, `/home/user/.codex` here). Every app-server frame is codex's own; only the model's SSE output, rate-limit headers, HTTP errors and `/alpha/search` results are scripted. Call lines carry a `note`. `{"call":"restart"}` separates sessions held in one file. Findings and line pointers: PurePoint `docs/research/cli-parity-audits/codex-captures.md`; the capture scripts are next to it.
 
-| File | Covers |
-|---|---|
-| `codex-usage-limit` | real: rate limits at 100% / reached, `willRetry` reconnects, `usageLimitExceeded`, a sparse update for another limit id |
-| `codex-status` | both rate-limit windows, sparse null updates, stream-drop retry, a 429 usage limit, compaction, `configWarning` |
-| `codex-summary` | `summary` detailed / none / auto / concise and the reasoning summary deltas |
-| `codex-sessions` | `thread/name/set`, `thread/list`, `thread/fork`, `thread/revert` (files not restored), `deprecationNotice` |
-| `codex-plan` | Plan `collaborationMode`, `requestUserInput` round trip, the `plan` item; "Implement the plan." in Default; multi-file `turn/diff/updated` |
-| `codex-review` | `review/start` baseBranch and commit, review-mode items, detached delivery rejected |
-| `codex-web` | `webSearch` with `results` (standalone search) and the hosted action kinds |
-| `codex-settings` | `serviceTier` values, per-turn `sandboxPolicy` effects, `thread/start.sandbox` values |
-| `codex-elicit` | MCP tool approval and form elicitation: accepted with content, declined, cancelled; approval persisted for the session |
-| `codex-image` | real: `imageGeneration` items (`savedPath`, `revisedPrompt`, inline `result`) read back with `thread/items/list` |
+| File | Model | Covers |
+|---|---|---|
+| `codex-usage-limit` | **real** (OpenAI) | rate limits at 100% / reached, `willRetry` reconnects, `usageLimitExceeded`, a sparse update for another limit id |
+| `codex-image` | **real** (OpenAI, history read only) | `imageGeneration` items (`savedPath`, `revisedPrompt`, inline `result`) read back with `thread/items/list`; no turn was run |
+| `codex-status` | MOCK PROVIDER | both rate-limit windows, sparse null updates, stream-drop retry, a 429 usage limit, compaction, `configWarning` |
+| `codex-summary` | MOCK PROVIDER | `summary` detailed / none / auto / concise and the reasoning summary deltas |
+| `codex-sessions` | MOCK PROVIDER | `thread/name/set`, `thread/list`, `thread/fork`, `thread/revert` (files not restored), `deprecationNotice` |
+| `codex-plan` | MOCK PROVIDER | Plan `collaborationMode`, `requestUserInput` round trip, the `plan` item; "Implement the plan." in Default; multi-file `turn/diff/updated` |
+| `codex-review` | MOCK PROVIDER | `review/start` baseBranch and commit, review-mode items, detached delivery rejected |
+| `codex-review-targets` | MOCK PROVIDER | `review/start` uncommittedChanges ("current changes") and custom instructions, each run inline to `turn/completed` |
+| `codex-slash` | MOCK PROVIDER | `/fast`, `/compact` and `/plan sketch it` sent as literal `turn/start` text: the app-server runs no command and the model gets the text, so the driver must handle each one itself |
+| `codex-web` | MOCK PROVIDER | `webSearch` with `results` (scripted `/alpha/search`) and the hosted action kinds |
+| `codex-settings` | MOCK PROVIDER | `serviceTier` values, per-turn `sandboxPolicy` effects, `thread/start.sandbox` values |
+| `codex-elicit` | MOCK PROVIDER | MCP tool approval and form elicitation: accepted with content, declined, cancelled; approval persisted for the session |
+
+MOCK PROVIDER means the real `codex app-server` 0.173.0 ran against the scripted Responses-API provider: every app-server frame is Codex's own, the model's output is scripted. The other `codex-*` files (`startup`, `controls`, `inputs`, `patch`, `tools`) predate this PR.
 
 ## Claude Code 2.1.335 captures (CLI-parity PR)
 

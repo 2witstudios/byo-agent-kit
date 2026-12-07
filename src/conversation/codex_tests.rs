@@ -17,6 +17,8 @@ const SETTINGS: &str = include_str!("../../tests/fixtures/conversation/live/code
 const SUMMARY: &str = include_str!("../../tests/fixtures/conversation/live/codex-summary.ndjson");
 const PLAN_CAPTURE: &str = include_str!("../../tests/fixtures/conversation/live/codex-plan.ndjson");
 const REVIEW: &str = include_str!("../../tests/fixtures/conversation/live/codex-review.ndjson");
+const REVIEW_TARGETS: &str =
+    include_str!("../../tests/fixtures/conversation/live/codex-review-targets.ndjson");
 const SLASH: &str = include_str!("../../tests/fixtures/conversation/live/codex-slash.ndjson");
 const NOTIFICATIONS: &str =
     include_str!("../../tests/fixtures/conversation/codex-0.173-notifications.txt");
@@ -1943,8 +1945,14 @@ fn given_review_arguments_should_start_the_recorded_review_targets() {
         .map(|line| line["frame"]["params"]["target"].clone())
         .collect();
     let sha = recorded[1]["sha"].as_str().unwrap().to_owned();
+    let (uncommitted, custom) = recorded_review_targets();
+    let custom_with = |instructions: &str| {
+        let mut target = custom.clone();
+        target["instructions"] = json!(instructions);
+        target
+    };
     for (arguments, expected) in [
-        ("/review", json!({"type": "uncommittedChanges"})),
+        ("/review", uncommitted.clone()),
         ("/review base main", recorded[0].clone()),
         ("/review --base main", recorded[0].clone()),
         (
@@ -1955,13 +1963,14 @@ fn given_review_arguments_should_start_the_recorded_review_targets() {
             &*format!("/review commit {sha}"),
             json!({"type": "commit", "sha": sha}),
         ),
+        ("/review Check the error handling", custom.clone()),
         (
             "/review base the error handling",
-            json!({"type": "custom", "instructions": "base the error handling"}),
+            custom_with("base the error handling"),
         ),
         (
             "/review commit message wording",
-            json!({"type": "custom", "instructions": "commit message wording"}),
+            custom_with("commit message wording"),
         ),
     ] {
         let mut replay = Replay::new(PermissionMode::AgentDefault, None);
@@ -1987,6 +1996,17 @@ fn given_review_arguments_should_start_the_recorded_review_targets() {
             "{arguments}"
         );
     }
+}
+
+/// The `uncommittedChanges` and `custom` targets codex-review-targets sent.
+fn recorded_review_targets() -> (Value, Value) {
+    let targets: Vec<Value> = frames(REVIEW_TARGETS)
+        .filter(|line| line["dir"] == "out" && line["frame"]["method"] == "review/start")
+        .map(|line| line["frame"]["params"]["target"].clone())
+        .collect();
+    assert_eq!(targets[0]["type"], "uncommittedChanges");
+    assert_eq!(targets[1]["type"], "custom");
+    (targets[0].clone(), targets[1].clone())
 }
 
 /// A `review/start` target in the contract's own shape.
@@ -2665,7 +2685,136 @@ fn given_a_running_turn_should_refuse_to_enter_or_leave_plan() {
     // Other mode changes still wait for the next turn.
     assert!(replay.driver.set_mode("ask").is_ok());
     finish_turn(&mut replay, "native-1");
-    assert!(replay.driver.set_mode("plan").is_ok());
+    let effects = replay.driver.set_mode("plan").unwrap();
+    replay.apply(effects);
+    assert_eq!(
+        replay.snapshot().session.current_mode.as_deref(),
+        Some("plan")
+    );
+
+    // and a Plan turn cannot leave Plan either, for any mode
+    replay.text("Plan it");
+    let turn = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-2"}}}));
+    let others: Vec<String> = replay
+        .snapshot()
+        .session
+        .modes
+        .iter()
+        .map(|mode| mode.id.clone())
+        .filter(|id| id != "plan")
+        .collect();
+    assert!(!others.is_empty());
+    for mode in &others {
+        assert!(replay.driver.set_mode(mode).is_err(), "{mode}");
+    }
+    assert_eq!(
+        replay.snapshot().session.current_mode.as_deref(),
+        Some("plan")
+    );
+    finish_turn(&mut replay, "native-2");
+    assert!(replay.driver.set_mode(&others[0]).is_ok());
+}
+
+#[test]
+fn given_a_recorded_codex_question_should_ask_it_once_and_send_the_answer_codex_expects() {
+    // given: the request_user_input Codex sent in codex-plan (line 17),
+    // and the answer the scripted client gave it (line 18)
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = running_turn(&mut replay);
+    let lines: Vec<Value> = frames(PLAN_CAPTURE).collect();
+    let at = lines
+        .iter()
+        .position(|l| l["dir"] == "in" && l["frame"]["method"] == "item/tool/requestUserInput")
+        .unwrap();
+    let mut request = lines[at]["frame"].clone();
+    let recorded = lines[at + 1]["frame"]["result"].clone();
+    assert_eq!(lines[at + 1]["frame"]["id"], request["id"]);
+    request["params"]["threadId"] = json!(thread);
+    request["params"]["turnId"] = json!("native-1");
+
+    // when
+    replay.feed(request.clone());
+
+    // then: one question card, as Codex asked it
+    let open: Vec<_> = replay
+        .snapshot()
+        .requests
+        .into_iter()
+        .filter(|r| r.status == RequestStatus::Pending)
+        .collect();
+    assert_eq!(open.len(), 1);
+    let pending = &open[0];
+    assert_eq!(pending.kind, RequestKind::Question);
+    assert_eq!(pending.questions.len(), 1);
+    let question = &pending.questions[0];
+    assert_eq!(question.id, "lang");
+    assert_eq!(question.header, "Language");
+    assert_eq!(question.question, "Which language should the tests use?");
+    let labels: Vec<&str> = question.options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, ["pytest (Recommended)", "unittest"]);
+    assert_eq!(question.options[1].description, "Use the stdlib");
+    assert!(question.allow_custom, "isOther: true");
+    assert!(!question.multi_select);
+
+    // when: the user picks the option the scripted client picked
+    let decision = Decision {
+        answers: [("lang".to_owned(), vec!["pytest (Recommended)".to_owned()])].into(),
+        ..Default::default()
+    };
+    let effects = replay.driver.respond(&pending.id, &decision).unwrap();
+    replay.apply(effects);
+
+    // then: Codex gets exactly the recorded answer, once
+    let sent = replay.writes.pop_front().unwrap();
+    assert_eq!(sent["id"], request["id"]);
+    assert_eq!(sent["result"], recorded);
+    assert!(replay.writes.is_empty());
+    // and Codex's own resolution (line 19) neither reopens nor repeats it
+    let mut resolved = lines[at + 2]["frame"].clone();
+    assert_eq!(resolved["method"], "serverRequest/resolved");
+    resolved["params"]["threadId"] = json!(thread);
+    replay.feed(resolved);
+    let snapshot = replay.snapshot();
+    assert!(
+        snapshot
+            .requests
+            .iter()
+            .all(|r| r.status != RequestStatus::Pending)
+    );
+    assert!(replay.writes.is_empty());
+    let asked: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter(|item| matches!(item.body, ItemBody::Question { .. }))
+        .collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+
+    // and a typed answer (isOther) reaches Codex as the question's answer
+    let mut again = lines[at]["frame"].clone();
+    again["id"] = json!(7);
+    again["params"]["threadId"] = json!(thread);
+    again["params"]["turnId"] = json!("native-1");
+    again["params"]["itemId"] = json!("q2");
+    replay.feed(again);
+    let pending = replay
+        .snapshot()
+        .requests
+        .into_iter()
+        .find(|r| r.status == RequestStatus::Pending)
+        .unwrap();
+    let typed = Decision {
+        text: Some("doctest".into()),
+        ..Default::default()
+    };
+    let effects = replay.driver.respond(&pending.id, &typed).unwrap();
+    replay.apply(effects);
+    let sent = replay.writes.pop_front().unwrap();
+    assert_eq!(
+        sent,
+        json!({"id": 7, "result": {"answers": {"lang": {"answers": ["doctest"]}}}})
+    );
 }
 
 #[test]
@@ -2959,10 +3108,16 @@ fn given_review_actions_should_start_codexs_recorded_review_targets() {
         .collect();
     let sha = recorded[1]["sha"].as_str().unwrap().to_owned();
     let title = recorded[1]["title"].as_str().map(str::to_owned);
+    let (uncommitted, custom) = recorded_review_targets();
+    let mut preset_like = custom.clone();
+    preset_like["instructions"] = json!("base the error handling");
     for (target, expected) in [
+        (ReviewTarget::Uncommitted, uncommitted),
         (
-            ReviewTarget::Uncommitted,
-            json!({"type": "uncommittedChanges"}),
+            ReviewTarget::Custom {
+                instructions: "Check the error handling".into(),
+            },
+            custom,
         ),
         (
             ReviewTarget::BaseBranch {
@@ -2982,7 +3137,7 @@ fn given_review_actions_should_start_codexs_recorded_review_targets() {
             ReviewTarget::Custom {
                 instructions: "base the error handling".into(),
             },
-            json!({"type": "custom", "instructions": "base the error handling"}),
+            preset_like,
         ),
     ] {
         let mut replay = Replay::new(PermissionMode::AgentDefault, None);
@@ -3375,24 +3530,62 @@ fn given_rename_and_model_slash_commands_should_use_the_native_controls() {
 fn given_a_native_command_without_a_driver_path_should_name_the_equivalent() {
     let mut replay = Replay::new(PermissionMode::AgentDefault, None);
     replay.play(STARTUP);
-    for (text, hint) in [
-        ("/fork", "Fork"),
-        ("/permissions", "mode"),
-        ("/diff", "diff"),
-        ("/status", "session"),
-        ("/side", "Fork"),
-    ] {
-        let error = replay
-            .driver
-            .send_message(&UserMessage {
-                text: text.into(),
-                ..Default::default()
-            })
-            .unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains(hint), "{text}: {message}");
+    let names: Vec<&str> = NATIVE_EQUIVALENTS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        [
+            "fork",
+            "side",
+            "btw",
+            "clear",
+            "permissions",
+            "diff",
+            "status",
+            "usage",
+            "init",
+            "cd",
+            "archive",
+            "delete",
+            "export",
+            "copy",
+            "mention",
+            "quit",
+            "exit",
+            "approve",
+            "worktree",
+        ]
+    );
+    for (name, equivalent) in NATIVE_EQUIVALENTS {
+        // Typed with an argument too: the refusal must not depend on it.
+        for text in [format!("/{name}"), format!("/{name} now")] {
+            let before = replay.snapshot().items.len();
+            let error = replay
+                .driver
+                .send_message(&UserMessage {
+                    text: text.clone(),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(
+                matches!(error, DriverError::InvalidDecision(_)),
+                "{text}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string().matches(equivalent).count(),
+                1,
+                "{text}: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("/{name} is a Codex terminal command.")),
+                "{text}: {error}"
+            );
+            // Nothing reached Codex or the transcript.
+            assert!(replay.writes.is_empty(), "{text}");
+            assert_eq!(replay.snapshot().items.len(), before, "{text}");
+        }
     }
-    assert!(replay.writes.is_empty());
 }
 
 #[test]
@@ -3752,6 +3945,100 @@ fn given_a_recorded_review_should_end_its_turn_and_leave_nothing_running() {
         review[2].starts_with("reply: add() is broken."),
         "{shown:?}"
     );
+}
+
+#[test]
+fn given_recorded_uncommitted_and_custom_reviews_should_run_to_the_end_with_codexs_labels() {
+    let lines: Vec<Value> = frames(REVIEW_TARGETS).collect();
+    let starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l["dir"] == "out" && l["frame"]["method"] == "review/start")
+        .map(|(at, _)| at)
+        .collect();
+    let (uncommitted, custom) = recorded_review_targets();
+    let cases = [
+        (
+            ReviewTarget::Uncommitted,
+            uncommitted,
+            "Code review started: current changes",
+        ),
+        (
+            ReviewTarget::Custom {
+                instructions: "Check the error handling".into(),
+            },
+            custom,
+            "Code review started: Check the error handling",
+        ),
+    ];
+    assert_eq!(starts.len(), cases.len());
+    for ((target, native, banner), at) in cases.into_iter().zip(starts) {
+        // given
+        let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+        replay.play(STARTUP);
+        let thread = replay.snapshot().thread.native_session_id.unwrap();
+        let recorded_id = lines[at]["frame"]["id"].clone();
+        let old_thread = lines[at]["frame"]["params"]["threadId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // when: the action, then everything Codex sent up to turn/completed
+        let effects = replay
+            .driver
+            .action(ActionToken(1), &ConversationAction::Review { target })
+            .unwrap();
+        replay.apply(effects);
+        let start = replay.writes.pop_front().unwrap();
+        assert_eq!(start["params"]["target"], native);
+        for line in lines[at + 1..]
+            .iter()
+            .filter(|l| l["dir"] == "in" && l["frame"]["method"] != "thread/started")
+        {
+            let text = line["frame"].to_string().replace(&old_thread, &thread);
+            let mut frame: Value = serde_json::from_str(&text).unwrap();
+            if frame["method"].is_null() {
+                assert_eq!(frame["id"], recorded_id);
+                frame["id"] = start["id"].clone();
+            }
+            let done = frame["method"] == "turn/completed";
+            replay.feed(frame);
+            if done {
+                break;
+            }
+        }
+
+        // then
+        let snapshot = replay.snapshot();
+        assert_eq!(
+            snapshot.turn.as_ref().map(|turn| turn.status),
+            Some(TurnStatus::Completed),
+            "{banner}"
+        );
+        assert!(
+            snapshot
+                .items
+                .iter()
+                .all(|item| item.status != ItemStatus::Running),
+            "{banner}"
+        );
+        let shown: Vec<String> = snapshot
+            .items
+            .iter()
+            .filter_map(|item| match &item.body {
+                ItemBody::Notice { text, .. } => Some(format!("notice: {text}")),
+                ItemBody::AssistantMessage { text } => Some(format!("reply: {text}")),
+                _ => None,
+            })
+            .collect();
+        let review = &shown[shown.len() - 3..];
+        assert_eq!(review[0], format!("notice: {banner}"));
+        assert_eq!(review[1], "notice: Code review finished");
+        assert!(
+            review[2].starts_with("reply: add() is broken."),
+            "{shown:?}"
+        );
+    }
 }
 
 #[test]
