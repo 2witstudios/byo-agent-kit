@@ -5296,12 +5296,23 @@ struct Ledger {
     /// The person's messages among `items`, where a fork keeps only what
     /// came before.
     asked: HashSet<String>,
+    /// Where imported history ends in `items`: it came before any live
+    /// turn, even one sent before Codex returned it.
+    history_end: usize,
 }
 
 impl Ledger {
     fn note(&mut self, item: &Item) {
+        self.note_at(item, None);
+    }
+
+    /// Note an item, appended or, for history, placed at `at`.
+    fn note_at(&mut self, item: &Item, at: Option<usize>) {
         if self.seen.insert(item.id.clone()) {
-            self.items.push(item.id.clone());
+            match at {
+                Some(at) => self.items.insert(at, item.id.clone()),
+                None => self.items.push(item.id.clone()),
+            }
         }
         if let Some(turn) = &item.turn_id {
             self.item_turns.insert(item.id.clone(), turn.clone());
@@ -5369,7 +5380,11 @@ impl Ledger {
             {
                 *rewind = Some(vec![REWIND_CONVERSATION.to_owned()]);
             }
-            self.note(item);
+            let fresh = !self.seen.contains(&item.id);
+            self.note_at(item, Some(self.history_end));
+            if fresh {
+                self.history_end += 1;
+            }
         }
     }
 
@@ -5447,6 +5462,7 @@ impl Ledger {
             });
         self.items.truncate(from);
         self.items.extend(kept);
+        self.history_end = self.history_end.min(from);
         for id in &removed {
             self.seen.remove(id);
             self.item_turns.remove(id);

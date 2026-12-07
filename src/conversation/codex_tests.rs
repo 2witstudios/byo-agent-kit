@@ -4832,6 +4832,106 @@ fn recorded_three_turns() -> Vec<Value> {
 }
 
 #[test]
+fn given_a_message_sent_before_resumed_history_arrives_should_fork_and_rewind_after_that_history() {
+    // given: a resume that imports history, and a message sent before
+    // Codex answers it
+    let turns = recorded_three_turns();
+    let mut replay = Replay::new(PermissionMode::AgentDefault, Some("saved".into()));
+    replay.driver.options.import_history = true;
+    let init = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": init["id"], "result": {}}));
+    replay.writes.pop_front().unwrap();
+    let read = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": read["id"], "result": {"thread": {"id": "saved", "cwd": "/work"}}}));
+    let resume = replay.writes.pop_front().unwrap();
+    replay.text("one more");
+    let effects = replay
+        .driver
+        .handle(&json!({"id": resume["id"], "result": {"thread": {
+            "id": "saved", "cwd": "/work", "turns": turns
+        }}}));
+    let history: Vec<Item> = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::NativeHistory { items, .. } => Some(items.clone()),
+            _ => None,
+        })
+        .expect("the resumed history");
+    replay.apply(effects);
+    let start = replay
+        .writes
+        .iter()
+        .find(|w| w["method"] == "turn/start")
+        .expect("the message starts on the resumed thread")
+        .clone();
+    replay.writes.clear();
+    replay.feed(json!({"id": start["id"], "result": {"turn": {"id": "native-new"}}}));
+    finish_turn(&mut replay, "native-new");
+    let message = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "one more"))
+        .unwrap()
+        .id
+        .clone();
+
+    // when: forking from that message
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Fork {
+                at_item_id: Some(message.clone()),
+            },
+        )
+        .unwrap();
+
+    // then: the fork keeps all of the history before it
+    match action_results(&effects).pop().unwrap() {
+        Ok(ActionReply::Spawn(SessionOrigin::Fork { native_at, .. })) => {
+            assert_eq!(native_at.as_deref(), turns[2]["id"].as_str());
+        }
+        other => panic!("a spawn: {other:?}"),
+    }
+
+    // and when: rewinding it
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(2),
+            &ConversationAction::Rewind {
+                item_id: message.clone(),
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    assert_eq!(revert["method"], "thread/revert");
+    let removed: Vec<String> = replay
+        .driver
+        .handle(&json!({"id": revert["id"], "result": {"thread": {"turns": []}}}))
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Event(event) => match *event {
+                Event::ItemsRemoved { item_ids } => Some(item_ids),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect();
+
+    // then: only that turn goes; the history before it stays
+    assert!(removed.contains(&message), "{removed:?}");
+    assert!(
+        history.iter().all(|item| !removed.contains(&item.id)),
+        "history removed: {removed:?}"
+    );
+}
+
+#[test]
 fn given_history_codex_sends_inline_should_offer_rewind_and_fork_as_paged_history_does() {
     // given: the three recorded turns, inline in the resume answer
     let turns = recorded_three_turns();
