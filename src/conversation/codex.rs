@@ -1281,6 +1281,14 @@ impl CodexDriver {
                     return;
                 };
                 self.history_turns += turns.len();
+                for turn in turns {
+                    let native = str_at(turn, "id");
+                    if !native.is_empty() {
+                        self.ledger
+                            .native
+                            .insert(scoped(&self.options.id_scope, native), native.to_owned());
+                    }
+                }
                 let mut truncated = false;
                 let items = history_items(&self.options.id_scope, turns.iter().rev());
                 for item in items.into_iter().rev() {
@@ -1297,9 +1305,11 @@ impl CodexDriver {
                 {
                     out.push(self.history_page(Some(cursor)));
                 } else {
-                    let history = std::mem::take(&mut self.history);
+                    let mut items: Vec<Item> = std::mem::take(&mut self.history).into();
+                    // A resumed chat can rewind to its history too.
+                    self.ledger.offer_history(&mut items);
                     out.push(Effect::NativeHistory {
-                        items: history.into(),
+                        items,
                         limited: truncated || next.is_some(),
                     });
                 }
@@ -3714,6 +3724,21 @@ impl Ledger {
         }
         out.sort_by_key(|item| self.items.iter().position(|id| *id == item.id));
         out
+    }
+
+    /// Note resumed history, oldest first, offering a rewind on each turn's
+    /// opening message whose Codex turn is known.
+    fn offer_history(&mut self, items: &mut [Item]) {
+        for item in items {
+            if let (ItemBody::UserMessage { rewind, .. }, Some(turn)) =
+                (&mut item.body, &item.turn_id)
+                && self.native.contains_key(turn)
+                && !self.openers.contains_key(turn)
+            {
+                *rewind = Some(vec![REWIND_CONVERSATION.to_owned()]);
+            }
+            self.note(item);
+        }
     }
 
     /// Where `item_id` sits among the items shown, and the Codex turn it opened.
