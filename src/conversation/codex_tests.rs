@@ -3226,3 +3226,150 @@ fn given_recorded_reasoning_summaries_should_show_each_part_as_reasoning() {
     assert!(shown[0].contains("**Checking the file**\n\nI read app.py."));
     assert!(shown[0].ends_with("Then I answer."));
 }
+
+// ---- cross-review (cli-claude) ------------------------------------------
+
+fn running_turn(replay: &mut Replay) -> String {
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    replay.text("Say hi");
+    let start = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": start["id"], "result": {"turn": {"id": "native-1"}}}));
+    thread
+}
+
+#[test]
+fn given_streamed_summary_parts_should_separate_them_as_the_finished_item_does() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = running_turn(&mut replay);
+    // codex-summary 18-22: two parts streamed, before item/completed.
+    for line in frames(SUMMARY).skip(17).take(5) {
+        let mut frame = line["frame"].clone();
+        frame["params"]["threadId"] = json!(thread);
+        frame["params"]["turnId"] = json!("native-1");
+        replay.feed(frame);
+    }
+    let text = replay
+        .snapshot()
+        .items
+        .iter()
+        .find_map(|item| match &item.body {
+            ItemBody::Reasoning { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        text,
+        "**Checking the file**\n\nI read app.py.\n\nThen I answer."
+    );
+}
+
+#[test]
+fn given_skills_changed_should_read_the_skills_again() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    replay.feed(json!({"method": "skills/changed", "params": {}}));
+    let read = replay.writes.pop_front().expect("a skills/list read");
+    assert_eq!(read["method"], "skills/list");
+    assert_eq!(read["params"], json!({"cwds": ["/work"]}));
+    replay.feed(json!({"id": read["id"], "result": {"data": [{"cwd": "/work", "skills": [
+        {"name": "fresh-skill", "description": "Added mid-chat", "path": "/work/.codex/skills/fresh/SKILL.md", "enabled": true}
+    ], "errors": []}]}}));
+    assert!(command_names(&replay).iter().any(|n| n == "fresh-skill"));
+}
+
+#[test]
+fn given_codex_hook_runs_should_show_each_as_a_hook_item() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = running_turn(&mut replay);
+    let run = |status: &str, entries: Value| {
+        json!({"id": "pre-tool-1", "eventName": "preToolUse", "handlerType": "command",
+            "executionMode": "sync", "scope": "turn", "source": "project",
+            "sourcePath": "/work/.codex/hooks.json", "displayOrder": 0, "startedAt": 1,
+            "status": status, "statusMessage": "Checking the command", "entries": entries})
+    };
+    replay.feed(json!({"method": "hook/started", "params": {
+        "threadId": thread, "turnId": "native-1", "run": run("running", json!([]))
+    }}));
+    let hook = |replay: &Replay| {
+        replay
+            .snapshot()
+            .items
+            .into_iter()
+            .find(|item| matches!(item.body, ItemBody::Hook { .. }))
+            .unwrap()
+    };
+    let started = hook(&replay);
+    assert_eq!(started.status, ItemStatus::Running);
+    assert!(
+        matches!(&started.body, ItemBody::Hook { event, name, outcome: None, .. }
+        if event == "preToolUse" && name == "Checking the command")
+    );
+    replay.feed(json!({"method": "hook/completed", "params": {
+        "threadId": thread, "turnId": "native-1",
+        "run": run("blocked", json!([{"kind": "stop", "text": "rm is not allowed"}]))
+    }}));
+    let done = hook(&replay);
+    assert_eq!(done.status, ItemStatus::Failed);
+    assert!(
+        matches!(&done.body, ItemBody::Hook { output, outcome: Some(HookOutcome::Error), .. }
+        if output == "rm is not allowed")
+    );
+}
+
+#[test]
+fn given_a_rewind_should_forget_the_plan_proposals_it_removed() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = running_turn(&mut replay);
+    replay.feed(json!({"method": "item/completed", "params": {
+        "threadId": thread, "turnId": "native-1",
+        "item": {"type": "plan", "id": "plan-1", "text": "Do it."}
+    }}));
+    replay.feed(json!({"method": "turn/completed", "params": {
+        "threadId": thread, "turn": {"id": "native-1", "status": "completed"}
+    }}));
+    let proposal = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| matches!(item.body, ItemBody::PlanProposal { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let message = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| matches!(item.body, ItemBody::UserMessage { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Rewind {
+                item_id: message,
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    assert_eq!(revert["method"], "thread/revert");
+    replay.feed(json!({"id": revert["id"], "result": {}}));
+    assert!(
+        !replay
+            .snapshot()
+            .items
+            .iter()
+            .any(|item| item.id == proposal)
+    );
+    let refused = replay.driver.action(
+        ActionToken(2),
+        &ConversationAction::ImplementPlan { item_id: proposal },
+    );
+    assert!(refused.is_err());
+}

@@ -42,12 +42,12 @@ use super::driver::{
 use super::input::SENDER_CONTEXT_PREFIX;
 use super::{
     Account, Capabilities, CodexSandbox, CommandKind, Decision, Driver, DriverError, DriverKind,
-    Effect, EffortOption, Event, FailureKind, FileChange, FileChangeKind, GoalState, Hunk, Item,
-    ItemBody, ItemStatus, McpServer, McpServerStatus, ModeOption, ModelOption, NoticeLevel,
-    OpenOptions, OptionKind, PermissionMode, PlanEntry, PlanStatus, Question, QuestionOption,
-    RateLimit, RateLimitStatus, RequestKind, RequestOption, RequestStatus, RuntimeRequest, SendIds,
-    Sender, SessionCommand, SessionInfoUpdate, Thread, TokenCounts, ToolCategory, TurnStatus,
-    Usage, UserMessage, WebResult,
+    Effect, EffortOption, Event, FailureKind, FileChange, FileChangeKind, GoalState, HookOutcome,
+    Hunk, Item, ItemBody, ItemStatus, McpServer, McpServerStatus, ModeOption, ModelOption,
+    NoticeLevel, OpenOptions, OptionKind, PermissionMode, PlanEntry, PlanStatus, Question,
+    QuestionOption, RateLimit, RateLimitStatus, RequestKind, RequestOption, RequestStatus,
+    RuntimeRequest, SendIds, Sender, SessionCommand, SessionInfoUpdate, Thread, TokenCounts,
+    ToolCategory, TurnStatus, Usage, UserMessage, WebResult,
 };
 use super::{
     ActionReply, ActionResult, ActionToken, Activity, ActivityKind, ConversationAction,
@@ -1778,6 +1778,7 @@ impl CodexDriver {
                     Some(error) => Err(format!("Codex did not rewind: {error}")),
                     None => {
                         let item_ids = self.ledger.cut(from);
+                        self.proposals.retain(|id| !item_ids.contains(id));
                         if !item_ids.is_empty() {
                             out.push(Effect::event(Event::ItemsRemoved { item_ids }));
                         }
@@ -2751,6 +2752,61 @@ impl CodexDriver {
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta"
             | "item/commandExecution/outputDelta" => delta(out),
+            // Codex joins finished summary parts with a blank line; stream
+            // the same break so the live text matches item/completed.
+            "item/reasoning/summaryPartAdded" => {
+                if params["summaryIndex"]
+                    .as_u64()
+                    .is_some_and(|index| index > 0)
+                {
+                    out.push(Effect::event(Event::TextDelta {
+                        item_id: scoped(scope, str_at(params, "itemId")),
+                        text: "\n\n".into(),
+                    }));
+                }
+            }
+            // An invalidation signal: list the skills again.
+            "skills/changed" if parent.is_none() && self.thread_id.is_some() => {
+                let cwd = self.options.cwd.clone();
+                out.push(self.read(Read::Skills, SESSION_READS[1], json!({"cwds": [cwd]})));
+            }
+            "hook/started" | "hook/completed" => {
+                let run = &params["run"];
+                let (status, outcome) = match str_at(run, "status") {
+                    "running" => (ItemStatus::Running, None),
+                    "completed" => (ItemStatus::Completed, Some(HookOutcome::Success)),
+                    "failed" | "blocked" => (ItemStatus::Failed, Some(HookOutcome::Error)),
+                    "stopped" => (ItemStatus::Cancelled, Some(HookOutcome::Cancelled)),
+                    _ => (ItemStatus::Completed, Some(HookOutcome::Other)),
+                };
+                let name = Some(str_at(run, "statusMessage"))
+                    .filter(|message| !message.is_empty())
+                    .or_else(|| str_at(run, "sourcePath").rsplit('/').next())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(str_at(run, "handlerType"));
+                let output = run["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| str_at(entry, "text"))
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut item = Item::new(
+                    scoped(scope, &format!("hook-{}", str_at(run, "id"))),
+                    self.turn(),
+                    status,
+                    ItemBody::Hook {
+                        event: str_at(run, "eventName").to_owned(),
+                        name: name.to_owned(),
+                        output,
+                        exit_code: None,
+                        outcome,
+                    },
+                );
+                item.parent_item_id = parent;
+                out.push(Effect::event(Event::Item { item }));
+            }
             "serverRequest/resolved" => {
                 let id = scoped(scope, &request_key(&params["requestId"]));
                 if let Some(mut pending) = self.pending.remove(&id) {
@@ -4536,6 +4592,10 @@ const NATIVE_EQUIVALENTS: &[(&str, &str)] = &[
 /// so none is dropped unreviewed; `notification` falls through for the rest.
 #[cfg(test)]
 const HANDLED_NOTIFICATIONS: &[&str] = &[
+    "hook/completed",
+    "hook/started",
+    "item/reasoning/summaryPartAdded",
+    "skills/changed",
     "account/rateLimits/updated",
     "account/updated",
     "configWarning",
@@ -4605,14 +4665,6 @@ const IGNORED_NOTIFICATIONS: &[(&str, &str)] = &[
         "the driver never starts a file search",
     ),
     (
-        "hook/completed",
-        "hook runs show no chat item in Codex's TUI either",
-    ),
-    (
-        "hook/started",
-        "hook runs show no chat item in Codex's TUI either",
-    ),
-    (
         "item/autoApprovalReview/completed",
         "auto-review is not offered; approvals arrive as requests",
     ),
@@ -4635,10 +4687,6 @@ const IGNORED_NOTIFICATIONS: &[(&str, &str)] = &[
     (
         "item/mcpToolCall/progress",
         "the tool call shows from item/started and item/completed",
-    ),
-    (
-        "item/reasoning/summaryPartAdded",
-        "the next summaryTextDelta carries the text",
     ),
     (
         "mcpServer/event/stream/notification",
@@ -4671,7 +4719,6 @@ const IGNORED_NOTIFICATIONS: &[(&str, &str)] = &[
     ),
     ("project/changed", "project registry, not chat state"),
     ("remoteControl/status/changed", "remote control is not used"),
-    ("skills/changed", "skills are read when the session opens"),
     ("thread/archived", "archiving happens outside the chat"),
     (
         "thread/attachment/updated",

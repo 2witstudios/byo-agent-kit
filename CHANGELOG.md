@@ -4,6 +4,7 @@
 
 ### Added
 
+- Codex: show hook runs (`hook/started` / `hook/completed`) as `Hook` items, read the skills again on `skills/changed`, and stream a blank line between reasoning-summary parts as the finished item has.
 - Codex: run `/plan [request]`, `/rename <name>`, `/model <model> [effort]` and a command per catalog service tier (such as `/fast`) as driver controls. Codex's app-server passes slash text to the model unchanged, so these are never sent as text. Other Codex terminal commands are refused with the PurePoint equivalent.
 - Codex: show `configWarning`, `deprecationNotice` and `guardianWarning` as warnings. Every app-server 0.173 notification is now either handled or listed as ignored with a reason.
 - Show and change reasoning effort through `SessionInfo::efforts` and `current_effort`, `Capabilities::set_effort` and `Driver::set_effort`. When a model change drops the selected effort from the offered list, the selection is cleared.
