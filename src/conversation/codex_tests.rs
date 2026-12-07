@@ -13,6 +13,8 @@ const WEB: &str = include_str!("../../tests/fixtures/conversation/live/codex-web
 const ELICIT: &str = include_str!("../../tests/fixtures/conversation/live/codex-elicit.ndjson");
 const SESSIONS: &str = include_str!("../../tests/fixtures/conversation/live/codex-sessions.ndjson");
 const IMAGE: &str = include_str!("../../tests/fixtures/conversation/live/codex-image.ndjson");
+const SETTINGS: &str = include_str!("../../tests/fixtures/conversation/live/codex-settings.ndjson");
+const SUMMARY: &str = include_str!("../../tests/fixtures/conversation/live/codex-summary.ndjson");
 const REVIEW: &str = include_str!("../../tests/fixtures/conversation/live/codex-review.ndjson");
 
 /// The frames Codex sent in a capture, for one method.
@@ -2199,4 +2201,187 @@ fn given_a_resumed_thread_should_offer_rewind_on_its_history_and_revert_to_a_lis
         .unwrap();
     let expected: Vec<String> = history[at..].iter().map(|item| item.id.clone()).collect();
     assert_eq!(removed, expected);
+}
+
+fn setting(replay: &Replay, id: &str) -> SessionSetting {
+    replay
+        .snapshot()
+        .session
+        .settings
+        .into_iter()
+        .find(|setting| setting.id == id)
+        .unwrap_or_else(|| panic!("no {id} setting"))
+}
+
+fn choice_ids(setting: &SessionSetting) -> Vec<&str> {
+    setting.choices.iter().map(|c| c.id.as_str()).collect()
+}
+
+/// The `threadSettings` Codex sent after the recorded turn that `note` names.
+fn recorded_settings(recording: &str, note: &str) -> Value {
+    let lines: Vec<Value> = frames(recording).collect();
+    let at = lines.iter().position(|l| l["note"] == note).unwrap();
+    lines[at..]
+        .iter()
+        .find(|l| l["frame"]["method"] == "thread/settings/updated")
+        .unwrap()["frame"]
+        .clone()
+}
+
+/// The params of the recorded `turn/start` after the call `note` names.
+fn recorded_turn(recording: &str, note: &str) -> Value {
+    let lines: Vec<Value> = frames(recording).collect();
+    let at = lines.iter().position(|l| l["note"] == note).unwrap();
+    lines[at..]
+        .iter()
+        .find(|l| l["frame"]["method"] == "turn/start")
+        .unwrap()["frame"]["params"]
+        .clone()
+}
+
+#[test]
+fn given_an_open_thread_should_offer_sandbox_service_tier_and_reasoning_summary() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+
+    let sandbox = setting(&replay, "sandbox");
+    assert_eq!(sandbox.kind, SettingKind::Choice);
+    assert_eq!(
+        choice_ids(&sandbox),
+        ["read-only", "workspace-write", "danger-full-access"]
+    );
+    // The thread opened with Codex's readOnly policy (codex-startup:6).
+    assert_eq!(sandbox.current.as_deref(), Some("read-only"));
+    assert_eq!(sandbox.applies, SettingApplies::NextTurn);
+
+    // The model's catalog tiers (model/list serviceTiers), after standard.
+    let tier = setting(&replay, "service_tier");
+    // Codex takes flex for every model (supports_service_tier).
+    assert_eq!(choice_ids(&tier), ["default", "priority", "flex"]);
+    assert_eq!(tier.choices[1].label, "Fast");
+    assert_eq!(tier.current.as_deref(), Some("default"));
+
+    let summary = setting(&replay, "reasoning_summary");
+    assert_eq!(
+        choice_ids(&summary),
+        ["auto", "concise", "detailed", "none"]
+    );
+}
+
+#[test]
+fn given_staged_settings_should_ride_the_next_turn_as_codex_recorded_them() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    for (id, value) in [
+        ("service_tier", "priority"),
+        ("reasoning_summary", "detailed"),
+        ("sandbox", "workspace-write"),
+    ] {
+        let effects = replay.driver.set_setting(id, value).unwrap();
+        replay.apply(effects);
+        // The staged choice shows at once.
+        assert_eq!(setting(&replay, id).current.as_deref(), Some(value));
+    }
+    replay.text("hi");
+    let turn = replay.writes.pop_front().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    let params = &turn["params"];
+    assert_eq!(
+        params["serviceTier"],
+        recorded_turn(SETTINGS, "serviceTier priority")["serviceTier"]
+    );
+    assert_eq!(
+        params["summary"],
+        recorded_turn(SUMMARY, "send with summary=detailed")["summary"]
+    );
+    assert_eq!(
+        params["sandboxPolicy"],
+        recorded_turn(
+            SETTINGS,
+            "send with sandboxPolicy workspaceWrite: touch a file"
+        )["sandboxPolicy"]["type"]
+            .as_str()
+            .map(|kind| json!({"type": kind}))
+            .unwrap()
+    );
+
+    // Each is sent once: the next turn carries no override.
+    replay.feed(json!({"id": turn["id"], "result": {"turn": {"id": "native-1"}}}));
+    replay.feed(json!({"method": "turn/completed", "params": {
+        "threadId": replay.snapshot().thread.native_session_id, "turn": {"id": "native-1", "status": "completed"}
+    }}));
+    replay.text("again");
+    let next = replay.writes.pop_front().unwrap();
+    assert!(next["params"].get("serviceTier").is_none(), "{next}");
+    assert!(next["params"].get("summary").is_none(), "{next}");
+}
+
+#[test]
+fn given_codexs_thread_settings_updates_should_show_what_it_runs_with() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    for (note, tier, sandbox) in [
+        ("serviceTier flex", "flex", "workspace-write"),
+        ("serviceTier default", "default", "workspace-write"),
+        (
+            "send with sandboxPolicy readOnly: touch a file",
+            "bogus",
+            "read-only",
+        ),
+        (
+            "send with sandboxPolicy dangerFullAccess: touch a file",
+            "bogus",
+            "danger-full-access",
+        ),
+    ] {
+        let mut frame = recorded_settings(SETTINGS, note);
+        frame["params"]["threadId"] = json!(thread);
+        replay.feed(frame);
+        assert_eq!(
+            setting(&replay, "sandbox").current.as_deref(),
+            Some(sandbox),
+            "{note}"
+        );
+        // Codex echoes a tier it does not know and drops it from model
+        // requests: shown as standard.
+        let shown = if tier == "bogus" { "default" } else { tier };
+        assert_eq!(
+            setting(&replay, "service_tier").current.as_deref(),
+            Some(shown),
+            "{note}"
+        );
+    }
+    let mut frame = recorded_settings(SUMMARY, "send with summary=concise");
+    frame["params"]["threadId"] = json!(thread);
+    replay.feed(frame);
+    assert_eq!(
+        setting(&replay, "reasoning_summary").current.as_deref(),
+        Some("concise")
+    );
+}
+
+#[test]
+fn given_an_unknown_setting_or_value_should_refuse_it() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    assert!(replay.driver.set_setting("sandbox", "bogus").is_err());
+    assert!(
+        replay
+            .driver
+            .set_setting("service_tier", "ultrafast")
+            .is_err()
+    );
+    assert!(
+        replay
+            .driver
+            .set_setting("reasoning_summary", "long")
+            .is_err()
+    );
+    assert!(
+        replay
+            .driver
+            .set_setting("output_style", "default")
+            .is_err()
+    );
 }

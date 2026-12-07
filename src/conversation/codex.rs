@@ -49,7 +49,10 @@ use super::{
     Sender, SessionCommand, SessionInfoUpdate, Thread, TokenCounts, ToolCategory, TurnStatus,
     Usage, UserMessage, WebResult,
 };
-use super::{ActionReply, ActionResult, ActionToken, ConversationAction, RewindOption};
+use super::{
+    ActionReply, ActionResult, ActionToken, ConversationAction, RewindOption, SessionSetting,
+    SettingApplies, SettingChoice, SettingKind,
+};
 
 /// What the driver asks Codex about the session once its thread is open,
 /// in the order it asks.
@@ -116,6 +119,9 @@ struct Settings {
     model: Option<String>,
     mode: Option<Mode>,
     effort: Option<String>,
+    sandbox: Option<CodexSandbox>,
+    service_tier: Option<String>,
+    summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +199,8 @@ struct ModelInfo {
     selectable: bool,
     efforts: Vec<String>,
     default_effort: Option<String>,
+    /// The model's service tiers (`serviceTiers`), such as `priority` "Fast".
+    tiers: Vec<SettingChoice>,
 }
 
 enum Work {
@@ -264,6 +272,9 @@ pub struct CodexDriver {
     limits_reported: bool,
     /// What a rewind can go back to and what it removes.
     ledger: Ledger,
+    /// The thread's service tier and reasoning summary, as Codex last said.
+    service_tier: Option<String>,
+    summary: Option<String>,
     next_id: u64,
     next_read: u64,
     calls: HashMap<String, Call>,
@@ -337,6 +348,8 @@ impl CodexDriver {
             limits: Limits::default(),
             limits_reported: false,
             ledger: Ledger::default(),
+            service_tier: None,
+            summary: None,
             next_id: 0,
             next_read: 0,
             calls: HashMap::new(),
@@ -717,6 +730,179 @@ impl CodexDriver {
         self.turns.current().map(str::to_owned)
     }
 
+    /// The sandbox, service tier and reasoning summary, each showing the
+    /// value the next turn runs with (a staged choice, else Codex's own).
+    fn settings(&self) -> Vec<SessionSetting> {
+        let choice = |id: &str, label: &str, description: &str| SettingChoice {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            description: Some(description.to_owned()),
+        };
+        let staged = self.in_flight_settings().cloned().unwrap_or_default();
+        let sandbox = self
+            .held
+            .sandbox
+            .or(staged.sandbox)
+            .or(self.options.codex_sandbox)
+            .map(CodexSandbox::thread_value)
+            .or_else(|| {
+                let kind = self.thread_sandbox.as_ref().map(|p| str_at(p, "type"))?;
+                SANDBOXES
+                    .into_iter()
+                    .find(|sandbox| sandbox.policy_type() == kind)
+                    .map(CodexSandbox::thread_value)
+            });
+        let mut settings = vec![SessionSetting {
+            id: "sandbox".into(),
+            label: "Sandbox".into(),
+            description: Some("What commands Codex runs may touch.".into()),
+            kind: SettingKind::Choice,
+            choices: vec![
+                choice("read-only", "Read only", "Read files; change nothing."),
+                choice(
+                    "workspace-write",
+                    "Workspace write",
+                    "Change files in the workspace; no network.",
+                ),
+                choice(
+                    "danger-full-access",
+                    "Full access",
+                    "No sandbox: any file and the network.",
+                ),
+            ],
+            current: sandbox.map(str::to_owned),
+            applies: SettingApplies::NextTurn,
+        }];
+        let tiers = self
+            .next_model()
+            .and_then(|model| self.models.iter().find(|info| info.id == model))
+            .map(|info| info.tiers.clone())
+            .unwrap_or_default();
+        if !tiers.is_empty() {
+            // Codex takes `flex` for any model (`supports_service_tier`).
+            let has_flex = tiers.iter().any(|t| t.id == "flex");
+            let current = self
+                .held
+                .service_tier
+                .clone()
+                .or(staged.service_tier)
+                .or_else(|| self.service_tier.clone())
+                .map(|tier| {
+                    if tier == "fast" {
+                        "priority".to_owned()
+                    } else {
+                        tier
+                    }
+                })
+                .filter(|tier| tier == "flex" || tiers.iter().any(|t| t.id == *tier))
+                .unwrap_or_else(|| SERVICE_TIER_DEFAULT.to_owned());
+            settings.push(SessionSetting {
+                id: "service_tier".into(),
+                label: "Speed".into(),
+                description: Some("The service tier model requests use.".into()),
+                kind: SettingKind::Choice,
+                choices: std::iter::once(choice(
+                    SERVICE_TIER_DEFAULT,
+                    "Standard",
+                    "The standard tier.",
+                ))
+                .chain(tiers)
+                .chain((!has_flex).then(|| {
+                    choice(
+                        "flex",
+                        "Flex",
+                        "Slower and cheaper, when the model allows it.",
+                    )
+                }))
+                .collect(),
+                current: Some(current),
+                applies: SettingApplies::NextTurn,
+            });
+        }
+        settings.push(SessionSetting {
+            id: "reasoning_summary".into(),
+            label: "Reasoning summary".into(),
+            description: Some("How much of its reasoning the model summarizes.".into()),
+            kind: SettingKind::Choice,
+            choices: vec![
+                choice("auto", "Auto", "The model's own default."),
+                choice("concise", "Concise", "A short summary."),
+                choice("detailed", "Detailed", "A fuller summary."),
+                choice("none", "None", "No reasoning summary."),
+            ],
+            current: self
+                .held
+                .summary
+                .clone()
+                .or(staged.summary)
+                .or_else(|| self.summary.clone()),
+            applies: SettingApplies::NextTurn,
+        });
+        settings
+    }
+
+    /// The model the next turn runs with.
+    fn next_model(&self) -> Option<&str> {
+        self.held
+            .model
+            .as_deref()
+            .or_else(|| self.in_flight_settings()?.model.as_deref())
+            .or(self.current_model.as_deref())
+    }
+
+    /// Stage a sandbox, service tier or reasoning summary for the next turn.
+    fn change_setting(&mut self, id: &str, value: &str) -> Result<Vec<Effect>, DriverError> {
+        let offered = self
+            .settings()
+            .into_iter()
+            .find(|setting| setting.id == id)
+            .ok_or_else(|| DriverError::InvalidDecision(format!("Codex has no setting {id}")))?;
+        if !offered.accepts(value) {
+            return Err(DriverError::InvalidDecision(format!(
+                "{} cannot be {value:?}",
+                offered.label
+            )));
+        }
+        match id {
+            "sandbox" => self.held.sandbox = CodexSandbox::from_flag(value),
+            "service_tier" => self.held.service_tier = Some(value.to_owned()),
+            _ => self.held.summary = Some(value.to_owned()),
+        }
+        Ok(vec![self.session(SessionInfoUpdate {
+            settings: Some(self.settings()),
+            ..Default::default()
+        })])
+    }
+
+    /// Codex's own account of what the thread runs with
+    /// (`thread/settings/updated`).
+    fn thread_settings(&mut self, settings: &Value, out: &mut Vec<Effect>) {
+        let before = self.settings();
+        if settings["sandboxPolicy"].is_object() {
+            self.thread_sandbox = Some(settings["sandboxPolicy"].clone());
+            // What Codex runs with now is the configured sandbox.
+            let kind = str_at(&settings["sandboxPolicy"], "type");
+            if let Some(sandbox) = SANDBOXES.into_iter().find(|s| s.policy_type() == kind)
+                && self.options.codex_sandbox.is_some()
+            {
+                self.options.codex_sandbox = Some(sandbox);
+            }
+        }
+        if let Some(tier) = settings.get("serviceTier") {
+            self.service_tier = Some(tier.as_str().unwrap_or(SERVICE_TIER_DEFAULT).to_owned());
+        }
+        if let Some(summary) = settings["summary"].as_str() {
+            self.summary = Some(summary.to_owned());
+        }
+        let now = self.settings();
+        if now != before {
+            out.push(self.session(SessionInfoUpdate {
+                settings: Some(now),
+                ..Default::default()
+            }));
+        }
+    }
+
     /// Note the items these effects show, and offer a rewind on each turn's
     /// opening message once Codex has named that turn.
     fn track(&mut self, out: &mut Vec<Effect>) {
@@ -1016,6 +1202,16 @@ impl CodexDriver {
                     self.next_effort(settings.model.as_deref(), settings.effort.as_ref())
                 {
                     params["effort"] = effort.into();
+                }
+                if let Some(tier) = &settings.service_tier {
+                    params["serviceTier"] = tier.clone().into();
+                }
+                if let Some(summary) = &settings.summary {
+                    params["summary"] = summary.clone().into();
+                }
+                if let Some(sandbox) = settings.sandbox {
+                    // The chosen sandbox is the configured one from now on.
+                    self.options.codex_sandbox = Some(sandbox);
                 }
                 let mode = settings.mode.or(self.current_mode);
                 let approval_mode = if self.options.codex_sandbox.is_some() {
@@ -1488,6 +1684,7 @@ impl CodexDriver {
             current_mode: self.selected_mode().map(|m| m.id().to_owned()),
             commands: Some(self.commands()),
             rewind_options: Some(rewind_options()),
+            settings: Some(self.settings()),
             ..Default::default()
         })
     }
@@ -1699,6 +1896,21 @@ impl CodexDriver {
 
     /// Codex started a turn with held settings: they are now current.
     fn settings_applied(&mut self, settings: Settings, out: &mut Vec<Effect>) {
+        let staged_setting = settings.service_tier.is_some()
+            || settings.summary.is_some()
+            || settings.sandbox.is_some();
+        if let Some(tier) = settings.service_tier.clone() {
+            self.service_tier = Some(tier);
+        }
+        if let Some(summary) = settings.summary.clone() {
+            self.summary = Some(summary);
+        }
+        if staged_setting {
+            out.push(self.session(SessionInfoUpdate {
+                settings: Some(self.settings()),
+                ..Default::default()
+            }));
+        }
         if let Some(model) = settings.model {
             if let Some(effort) = self.effort_for(&model) {
                 self.effort = Some(effort);
@@ -1794,6 +2006,22 @@ impl CodexDriver {
                             })
                             .unwrap_or_default(),
                         default_effort: m["defaultReasoningEffort"].as_str().map(str::to_owned),
+                        tiers: m["serviceTiers"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|tier| !str_at(tier, "id").is_empty())
+                            .map(|tier| SettingChoice {
+                                id: str_at(tier, "id").to_owned(),
+                                label: Some(str_at(tier, "name"))
+                                    .filter(|name| !name.is_empty())
+                                    .unwrap_or(str_at(tier, "id"))
+                                    .to_owned(),
+                                description: Some(str_at(tier, "description"))
+                                    .filter(|d| !d.is_empty())
+                                    .map(str::to_owned),
+                            })
+                            .collect(),
                     })
                     .collect();
                 let models = shown
@@ -1815,6 +2043,8 @@ impl CodexDriver {
                     current_model: self.selected_model().map(str::to_owned),
                     efforts: (!efforts.is_empty()).then_some(efforts),
                     current_effort: self.effort.clone(),
+                    // The service tiers follow the model.
+                    settings: Some(self.settings()),
                     ..Default::default()
                 }));
                 self.capabilities_event(&before, out);
@@ -2099,6 +2329,9 @@ impl CodexDriver {
                     let id = scoped(scope, &format!("warning-{}", self.warnings));
                     out.push(self.notice(id, NoticeLevel::Warning, text, parent));
                 }
+            }
+            "thread/settings/updated" if parent.is_none() => {
+                self.thread_settings(&params["threadSettings"], out);
             }
             "thread/goal/updated" if parent.is_none() => {
                 if let Some(goal) = params.get("goal").and_then(native_goal) {
@@ -2829,6 +3062,10 @@ impl Driver for CodexDriver {
         let mut out = CodexDriver::compact(self);
         self.track(&mut out);
         Ok(out)
+    }
+
+    fn set_setting(&mut self, id: &str, value: &str) -> Result<Vec<Effect>, DriverError> {
+        self.change_setting(id, value)
     }
 
     fn action(
@@ -3662,6 +3899,15 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
     }
     Some(item)
 }
+
+/// Codex's sentinel for the standard tier: no service tier on purpose.
+const SERVICE_TIER_DEFAULT: &str = "default";
+
+const SANDBOXES: [CodexSandbox; 3] = [
+    CodexSandbox::ReadOnly,
+    CodexSandbox::WorkspaceWrite,
+    CodexSandbox::DangerFullAccess,
+];
 
 /// The one rewind Codex offers (`thread/revert`).
 const REWIND_CONVERSATION: &str = "conversation";
