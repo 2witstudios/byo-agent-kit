@@ -890,11 +890,8 @@ impl CodexDriver {
                 out.push(self.call(Call::StartTurn(settings), "turn/start", params));
             }
             Some(Work::Review { instructions, .. }) => {
-                let target = match instructions {
-                    Some(instructions) => json!({"type": "custom", "instructions": instructions}),
-                    None => json!({"type": "uncommittedChanges"}),
-                };
-                let params = json!({"threadId": thread_id, "target": target});
+                let target = review_target(instructions.as_deref());
+                let params = json!({"threadId": thread_id, "target": target, "delivery": "inline"});
                 out.push(self.call(Call::StartTurn(Settings::default()), "review/start", params));
             }
             Some(Work::Compact(_)) => {
@@ -1529,8 +1526,8 @@ impl CodexDriver {
             },
             SessionCommand {
                 name: "review".into(),
-                description: "Review the current changes".into(),
-                argument_hint: Some("[instructions]".into()),
+                description: "Review uncommitted changes, a base branch, a commit, or with your own instructions".into(),
+                argument_hint: Some("[base <branch> | commit <sha> | instructions]".into()),
                 kind: CommandKind::Command,
             },
         ];
@@ -2808,6 +2805,39 @@ fn diagnostic_advisory(text: &str) -> bool {
         return false;
     };
     matches!((bytes.parse::<usize>(), budget.parse::<usize>()), (Ok(bytes), Ok(budget)) if bytes > budget && budget > 0)
+}
+
+/// The `review/start` target for `/review [arguments]`, as the TUI's review
+/// presets choose it: nothing reviews the uncommitted changes, `base
+/// <branch>` the changes against a branch, `commit <sha> [title]` one commit,
+/// and anything else is custom instructions.
+fn review_target(arguments: Option<&str>) -> Value {
+    let arguments = arguments.map(str::trim).unwrap_or("");
+    if arguments.is_empty() {
+        return json!({"type": "uncommittedChanges"});
+    }
+    let (word, rest) = arguments
+        .split_once(char::is_whitespace)
+        .map(|(word, rest)| (word, rest.trim()))
+        .unwrap_or((arguments, ""));
+    let (name, rest_name) = rest
+        .split_once(char::is_whitespace)
+        .map(|(name, rest)| (name, rest.trim()))
+        .unwrap_or((rest, ""));
+    match word.trim_start_matches("--") {
+        "base" | "branch" if !name.is_empty() && rest_name.is_empty() => {
+            json!({"type": "baseBranch", "branch": name})
+        }
+        "commit" if !name.is_empty() && name.chars().all(|c| c.is_ascii_hexdigit()) => {
+            let mut target = json!({"type": "commit", "sha": name});
+            if !rest_name.is_empty() {
+                target["title"] = rest_name.into();
+            }
+            target
+        }
+        "uncommitted" if rest.is_empty() => json!({"type": "uncommittedChanges"}),
+        _ => json!({"type": "custom", "instructions": arguments}),
+    }
 }
 
 fn id_key(id: &Value) -> Option<String> {

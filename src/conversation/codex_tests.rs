@@ -11,6 +11,7 @@ const USAGE_LIMIT: &str =
     include_str!("../../tests/fixtures/conversation/live/codex-usage-limit.ndjson");
 const WEB: &str = include_str!("../../tests/fixtures/conversation/live/codex-web.ndjson");
 const ELICIT: &str = include_str!("../../tests/fixtures/conversation/live/codex-elicit.ndjson");
+const REVIEW: &str = include_str!("../../tests/fixtures/conversation/live/codex-review.ndjson");
 
 /// The frames Codex sent in a capture, for one method.
 fn incoming<'a>(recording: &'a str, method: &'a str) -> impl Iterator<Item = Value> + 'a {
@@ -538,6 +539,7 @@ fn given_a_resumed_thread_should_read_metadata_and_start_an_inline_review() {
     replay.text("/review Check the tests");
     replay.assert_write(json!({"id": 3, "method": "review/start", "params": {
         "threadId": "saved", "target": {"type": "custom", "instructions": "Check the tests"},
+        "delivery": "inline",
     }}));
     assert_eq!(
         replay.snapshot().thread.native_session_id.as_deref(),
@@ -1674,4 +1676,43 @@ fn given_a_url_elicitation_should_show_the_link_and_accept_once_it_is_opened() {
         replay.writes.pop_front().unwrap()["result"],
         json!({"action": "accept", "content": null})
     );
+}
+
+#[test]
+fn given_review_arguments_should_start_the_recorded_review_targets() {
+    // The targets the capture sent, from the TUI's review presets.
+    let recorded: Vec<Value> = frames(REVIEW)
+        .filter(|line| line["dir"] == "out" && line["frame"]["method"] == "review/start")
+        .map(|line| line["frame"]["params"]["target"].clone())
+        .collect();
+    let sha = recorded[1]["sha"].as_str().unwrap().to_owned();
+    for (arguments, expected) in [
+        ("/review", json!({"type": "uncommittedChanges"})),
+        ("/review base main", recorded[0].clone()),
+        ("/review --base main", recorded[0].clone()),
+        (
+            &*format!("/review commit {sha} Change add"),
+            recorded[1].clone(),
+        ),
+        (
+            &*format!("/review commit {sha}"),
+            json!({"type": "commit", "sha": sha}),
+        ),
+        (
+            "/review base the error handling",
+            json!({"type": "custom", "instructions": "base the error handling"}),
+        ),
+        (
+            "/review commit message wording",
+            json!({"type": "custom", "instructions": "commit message wording"}),
+        ),
+    ] {
+        let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+        replay.play(STARTUP);
+        replay.text(arguments);
+        let start = replay.writes.pop_front().unwrap();
+        assert_eq!(start["method"], "review/start", "{arguments}");
+        assert_eq!(start["params"]["target"], expected, "{arguments}");
+        assert_eq!(start["params"]["delivery"], "inline");
+    }
 }
