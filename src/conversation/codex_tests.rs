@@ -2387,8 +2387,8 @@ fn given_an_open_thread_should_offer_sandbox_service_tier_and_reasoning_summary(
 
     // The model's catalog tiers (model/list serviceTiers), after standard.
     let tier = setting(&replay, "service_tier");
-    // Codex takes flex for every model (supports_service_tier).
-    assert_eq!(choice_ids(&tier), ["default", "priority", "flex"]);
+    // Only what the catalog lists (round-2 decision 1): no unlisted flex.
+    assert_eq!(choice_ids(&tier), ["default", "priority"]);
     assert_eq!(tier.choices[1].label, "Fast");
     assert_eq!(tier.current.as_deref(), Some("default"));
 
@@ -2453,7 +2453,9 @@ fn given_codexs_thread_settings_updates_should_show_what_it_runs_with() {
     replay.play(STARTUP);
     let thread = replay.snapshot().thread.native_session_id.unwrap();
     for (note, tier, sandbox) in [
-        ("serviceTier flex", "flex", "workspace-write"),
+        ("serviceTier priority", "priority", "workspace-write"),
+        // A tier the catalog does not list shows as standard.
+        ("serviceTier flex", "bogus", "workspace-write"),
         ("serviceTier default", "default", "workspace-write"),
         (
             "send with sandboxPolicy readOnly: touch a file",
@@ -2475,7 +2477,7 @@ fn given_codexs_thread_settings_updates_should_show_what_it_runs_with() {
             "{note}"
         );
         // Codex echoes a tier it does not know and drops it from model
-        // requests: shown as standard.
+        // requests, and Speed offers only catalog tiers: shown as standard.
         let shown = if tier == "bogus" { "default" } else { tier };
         assert_eq!(
             setting(&replay, "service_tier").current.as_deref(),
@@ -3169,14 +3171,14 @@ fn given_the_native_slash_commands_should_offer_their_supported_equivalents() {
     let mut replay = Replay::new(PermissionMode::AgentDefault, None);
     replay.play(STARTUP);
     let names = command_names(&replay);
-    for name in [
-        "compact", "review", "plan", "rename", "model", "fast", "flex",
-    ] {
+    for name in ["compact", "review", "plan", "rename", "model", "fast"] {
         assert!(
             names.iter().any(|n| n == name),
             "/{name} missing: {names:?}"
         );
     }
+    // The catalog lists no flex tier, so there is no /flex.
+    assert!(!names.iter().any(|n| n == "flex"));
     // Codex's app-server passes slash text through to the model unchanged
     // (codex-slash: the mock provider saw "/fast" as the user's words), so
     // the driver must never send these as text.
@@ -3196,15 +3198,15 @@ fn given_the_native_slash_commands_should_offer_their_supported_equivalents() {
         setting(&replay, "service_tier").current.as_deref(),
         Some("default")
     );
-    replay.text("/flex");
+    replay.text("/fast");
     assert_eq!(
         setting(&replay, "service_tier").current.as_deref(),
-        Some("flex")
+        Some("priority")
     );
     assert!(
         notices(&replay)
             .iter()
-            .any(|(text, level)| text.contains("Flex") && *level == NoticeLevel::Info)
+            .any(|(text, level)| text.contains("Fast is on") && *level == NoticeLevel::Info)
     );
 
     // /plan alone switches mode; with text it also sends that as a Plan turn.
@@ -3218,7 +3220,7 @@ fn given_the_native_slash_commands_should_offer_their_supported_equivalents() {
     let turn = replay.writes.pop_front().unwrap();
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["input"][0]["text"], "sketch it");
-    assert_eq!(turn["params"]["serviceTier"], "flex");
+    assert_eq!(turn["params"]["serviceTier"], "priority");
     assert_eq!(
         turn["params"]["collaborationMode"]["mode"],
         recorded_turn(PLAN_CAPTURE, "set mode plan; send: plan a test for add()")["collaborationMode"]
@@ -3323,4 +3325,151 @@ fn given_recorded_reasoning_summaries_should_show_each_part_as_reasoning() {
     assert_eq!(shown.len(), 1);
     assert!(shown[0].contains("**Checking the file**\n\nI read app.py."));
     assert!(shown[0].ends_with("Then I answer."));
+}
+
+// ---- cross-review (cli-claude) ------------------------------------------
+
+fn running_turn(replay: &mut Replay) -> String {
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    replay.text("Say hi");
+    let start = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": start["id"], "result": {"turn": {"id": "native-1"}}}));
+    thread
+}
+
+#[test]
+fn given_streamed_summary_parts_should_separate_them_as_the_finished_item_does() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = running_turn(&mut replay);
+    // codex-summary 18-22: two parts streamed, before item/completed.
+    for line in frames(SUMMARY).skip(17).take(5) {
+        let mut frame = line["frame"].clone();
+        frame["params"]["threadId"] = json!(thread);
+        frame["params"]["turnId"] = json!("native-1");
+        replay.feed(frame);
+    }
+    let text = replay
+        .snapshot()
+        .items
+        .iter()
+        .find_map(|item| match &item.body {
+            ItemBody::Reasoning { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        text,
+        "**Checking the file**\n\nI read app.py.\n\nThen I answer."
+    );
+}
+
+#[test]
+fn given_skills_changed_should_read_the_skills_again() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    replay.feed(json!({"method": "skills/changed", "params": {}}));
+    let read = replay.writes.pop_front().expect("a skills/list read");
+    assert_eq!(read["method"], "skills/list");
+    assert_eq!(read["params"], json!({"cwds": ["/work"]}));
+    replay.feed(json!({"id": read["id"], "result": {"data": [{"cwd": "/work", "skills": [
+        {"name": "fresh-skill", "description": "Added mid-chat", "path": "/work/.codex/skills/fresh/SKILL.md", "enabled": true}
+    ], "errors": []}]}}));
+    assert!(command_names(&replay).iter().any(|n| n == "fresh-skill"));
+}
+
+#[test]
+fn given_codex_hook_runs_should_show_each_as_a_hook_item() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = running_turn(&mut replay);
+    let run = |status: &str, entries: Value| {
+        json!({"id": "pre-tool-1", "eventName": "preToolUse", "handlerType": "command",
+            "executionMode": "sync", "scope": "turn", "source": "project",
+            "sourcePath": "/work/.codex/hooks.json", "displayOrder": 0, "startedAt": 1,
+            "status": status, "statusMessage": "Checking the command", "entries": entries})
+    };
+    replay.feed(json!({"method": "hook/started", "params": {
+        "threadId": thread, "turnId": "native-1", "run": run("running", json!([]))
+    }}));
+    let hook = |replay: &Replay| {
+        replay
+            .snapshot()
+            .items
+            .into_iter()
+            .find(|item| matches!(item.body, ItemBody::Hook { .. }))
+            .unwrap()
+    };
+    let started = hook(&replay);
+    assert_eq!(started.status, ItemStatus::Running);
+    assert!(
+        matches!(&started.body, ItemBody::Hook { event, name, outcome: None, .. }
+        if event == "preToolUse" && name == "Checking the command")
+    );
+    replay.feed(json!({"method": "hook/completed", "params": {
+        "threadId": thread, "turnId": "native-1",
+        "run": run("blocked", json!([{"kind": "stop", "text": "rm is not allowed"}]))
+    }}));
+    let done = hook(&replay);
+    assert_eq!(done.status, ItemStatus::Failed);
+    assert!(
+        matches!(&done.body, ItemBody::Hook { output, outcome: Some(HookOutcome::Error), .. }
+        if output == "rm is not allowed")
+    );
+}
+
+#[test]
+fn given_a_rewind_should_forget_the_plan_proposals_it_removed() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    let thread = running_turn(&mut replay);
+    replay.feed(json!({"method": "item/completed", "params": {
+        "threadId": thread, "turnId": "native-1",
+        "item": {"type": "plan", "id": "plan-1", "text": "Do it."}
+    }}));
+    replay.feed(json!({"method": "turn/completed", "params": {
+        "threadId": thread, "turn": {"id": "native-1", "status": "completed"}
+    }}));
+    let proposal = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| matches!(item.body, ItemBody::PlanProposal { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let message = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| matches!(item.body, ItemBody::UserMessage { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Rewind {
+                item_id: message,
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    assert_eq!(revert["method"], "thread/revert");
+    replay.feed(json!({"id": revert["id"], "result": {}}));
+    assert!(
+        !replay
+            .snapshot()
+            .items
+            .iter()
+            .any(|item| item.id == proposal)
+    );
+    let refused = replay.driver.action(
+        ActionToken(2),
+        &ConversationAction::ImplementPlan { item_id: proposal },
+    );
+    assert!(refused.is_err());
 }

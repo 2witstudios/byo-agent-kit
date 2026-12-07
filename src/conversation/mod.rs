@@ -328,7 +328,8 @@ pub enum ItemBody {
         duration_ms: Option<u64>,
     },
     /// A hook the agent ran around one of its own events (Claude
-    /// `hook_started` / `hook_response`). Running until it ends.
+    /// `hook_started` / `hook_response`, Codex `hook/started` /
+    /// `hook/completed`). Running until it ends.
     Hook {
         /// The agent's event name, such as `PreToolUse`.
         event: String,
