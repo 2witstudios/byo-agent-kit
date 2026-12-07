@@ -1682,6 +1682,10 @@ impl AcpDriver {
     /// (`session/set_config_option {configId: effort}`). Shown once the
     /// agent confirms it.
     pub fn set_effort(&mut self, effort: &str) -> Vec<Effect> {
+        // A newer choice replaces one held for the startup model change.
+        if !effort.is_empty() {
+            self.effort_after_model = None;
+        }
         self.setting(Setting::Effort, effort, false)
     }
 
