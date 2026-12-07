@@ -2106,3 +2106,97 @@ fn given_a_rewind_codex_refuses_or_cannot_place_should_say_why_and_keep_the_tran
     assert!(answers[0].as_ref().unwrap_err().contains("thread is busy"));
     assert_eq!(replay.snapshot().items, before);
 }
+
+#[test]
+fn given_a_resumed_thread_should_offer_rewind_on_its_history_and_revert_to_a_listed_turn() {
+    // The three recorded turns, with their real Codex IDs.
+    let turns: Vec<Value> = frames(SESSIONS)
+        .find_map(|line| {
+            let turns = line["frame"]["result"]["thread"]["turns"].as_array()?;
+            (turns.len() == 3).then(|| turns.clone())
+        })
+        .unwrap();
+    let mut replay = Replay::new(PermissionMode::AgentDefault, Some("saved".into()));
+    replay.driver.options.import_history = true;
+    let init = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": init["id"], "result": {}}));
+    replay.writes.pop_front().unwrap();
+    let read = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": read["id"], "result": {"thread": {"id": "saved", "cwd": "/work"}}}));
+    let resume = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": resume["id"], "result": {
+        "thread": {"id": "saved", "cwd": "/work", "historyMode": "paginated"}
+    }}));
+    let page = replay
+        .writes
+        .drain(..)
+        .find(|frame| frame["method"] == "thread/turns/list")
+        .unwrap();
+    // Pages come newest first.
+    let newest_first: Vec<Value> = turns.iter().rev().cloned().collect();
+    let effects = replay
+        .driver
+        .handle(&json!({"id": page["id"], "result": {"data": newest_first, "nextCursor": null}}));
+    let history = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::NativeHistory { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    let openers: Vec<(&Item, &Option<Vec<String>>)> = history
+        .iter()
+        .filter_map(|item| match &item.body {
+            ItemBody::UserMessage { rewind, .. } => Some((item, rewind)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(openers.len(), 3);
+    for (item, rewind) in &openers {
+        assert_eq!(
+            rewind.as_deref(),
+            Some(&["conversation".to_owned()][..]),
+            "{}",
+            item.id
+        );
+    }
+
+    let second = openers[1].0;
+    let at = history
+        .iter()
+        .position(|item| item.id == second.id)
+        .unwrap();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Rewind {
+                item_id: second.id.clone(),
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    let [Effect::Write(revert)] = effects.as_slice() else {
+        panic!("one thread/revert: {effects:?}")
+    };
+    assert_eq!(revert["method"], "thread/revert");
+    assert_eq!(
+        revert["params"],
+        json!({"threadId": "saved", "beforeTurnId": turns[1]["id"]})
+    );
+    let effects = replay
+        .driver
+        .handle(&json!({"id": revert["id"], "result": {"thread": {"id": "saved"}}}));
+    let removed = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Event(event) => match event.as_ref() {
+                Event::ItemsRemoved { item_ids } => Some(item_ids.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    let expected: Vec<String> = history[at..].iter().map(|item| item.id.clone()).collect();
+    assert_eq!(removed, expected);
+}

@@ -25,6 +25,7 @@
 - `Driver::native_id` gives a host the agent's own ID anchoring a transcript item, for actions served through the agent's own API.
 - Take items back out of the transcript after a rewind or undo with `Event::ItemsRemoved`. Items nested under them and the requests they raised are removed too. A redo restores items by sending them again.
 - Show Codex generated images as `GeneratedImage` items with the saved file and the revised prompt. When Codex could not save the file, `data_base64` carries the image inline; a host should keep it as its own copy and strip it before sharing the snapshot.
+- Rewind a Codex conversation to before a sent message with the `rewind` action (option `conversation`), which runs `thread/revert`. The message and everything after it leave the transcript through `Event::ItemsRemoved`. Messages in a resumed chat's history offer it too. Files are not restored, and Codex has no redo.
 - OpenCode over ACP (tested on 2.1.3):
   - Questions are asked as form questions. The driver declares `elicitation.form`, offers each question's own answer and leaves skipped questions out of the reply.
   - Subagents appear as `Subagent` items with live progress. Their replies and tools nest under the subagent through `parent_item_id`, with or without OpenCode's child-session updates.
