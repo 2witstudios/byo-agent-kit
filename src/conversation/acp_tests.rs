@@ -3839,3 +3839,42 @@ fn given_a_fork_to_open_should_be_starting_until_the_copy_is_loaded() {
     assert_eq!(h.last_write()["method"], "session/load");
     assert!(Driver::starting(&h.driver));
 }
+
+#[test]
+fn given_a_newer_effort_while_one_is_held_for_the_model_should_not_send_the_held_one() {
+    // given: `high` is held for the startup model change, and the new
+    // model's effort control arrives before the model change answers.
+    let mut h = Harness::new(options());
+    assert!(h.driver.set_model("a/one").is_empty());
+    assert!(h.driver.set_effort("high").is_empty());
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_agent()}));
+    let mut session = config_session_without_effort("b/two", "build");
+    session["sessionId"] = json!(SESSION);
+    h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": session}));
+    let model_change = h.last_write().clone();
+    h.update(json!({
+        "sessionUpdate": "config_option_update",
+        "configOptions": config_session("a/one", "build", "default")["configOptions"],
+    }));
+
+    // when: the person picks `low`, then the model change is confirmed
+    let effects = h.driver.set_effort("low");
+    h.absorb(effects);
+    assert_eq!(h.last_write()["params"]["value"], "low");
+    let low = h.writes.len();
+    answer(
+        &mut h,
+        &model_change,
+        config_session("a/one", "build", "default"),
+    );
+
+    // then: the newer choice stands; `high` is never sent
+    assert!(
+        h.writes[low..]
+            .iter()
+            .all(|w| w["params"]["configId"] != "effort"),
+        "{:?}",
+        &h.writes[low..]
+    );
+    assert!(h.notices().is_empty());
+}
