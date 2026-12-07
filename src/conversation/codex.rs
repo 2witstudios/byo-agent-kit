@@ -5289,16 +5289,21 @@ impl Ledger {
         if !self.asked.contains(item_id) {
             return Ok(own);
         }
-        let at = self
+        // Turns in the order they began: an item a turn sends late (a diff
+        // after the next turn opened) does not move its turn.
+        let mut began = HashSet::new();
+        let order: Vec<String> = self
             .items
             .iter()
-            .position(|id| id == item_id)
-            .ok_or_else(unknown)?;
-        self.items[..at]
-            .iter()
-            .rev()
             .filter_map(|id| self.native_turn_of_item(id))
-            .find(|native| *native != own)
+            .filter(|native| began.insert(native.clone()))
+            .collect();
+        let at = order
+            .iter()
+            .position(|native| *native == own)
+            .ok_or_else(unknown)?;
+        at.checked_sub(1)
+            .map(|before| order[before].clone())
             .ok_or(DriverError::Unsupported(
                 "forking before the first message: nothing comes before it",
             ))
@@ -5327,8 +5332,22 @@ impl Ledger {
     }
 
     /// Forget everything from `from` on, returning those item IDs.
+    /// Remove the items from `from` on, except those of turns that began
+    /// before it (an earlier turn's late diff stays with its turn).
     fn cut(&mut self, from: usize) -> Vec<String> {
-        let removed: Vec<String> = self.items.drain(from.min(self.items.len())..).collect();
+        let from = from.min(self.items.len());
+        let surviving: HashSet<&String> = self.items[..from]
+            .iter()
+            .filter_map(|id| self.item_turns.get(id))
+            .collect();
+        let (kept, removed): (Vec<String>, Vec<String>) =
+            self.items[from..].iter().cloned().partition(|id| {
+                self.item_turns
+                    .get(id)
+                    .is_some_and(|turn| surviving.contains(turn))
+            });
+        self.items.truncate(from);
+        self.items.extend(kept);
         for id in &removed {
             self.seen.remove(id);
             self.item_turns.remove(id);

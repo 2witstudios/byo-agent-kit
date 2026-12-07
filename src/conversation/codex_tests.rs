@@ -4763,3 +4763,108 @@ fn given_a_plan_in_resumed_history_should_be_implementable() {
     // then
     assert!(implemented.is_ok(), "{implemented:?}");
 }
+
+/// Three finished turns, then a diff for the first that Codex sends late,
+/// after the third. Returns the replay and the three Codex turn IDs.
+fn three_turns_with_a_late_diff_for_the_first() -> (Replay, Vec<String>) {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    let natives: Vec<String> = recorded_three_turns()
+        .iter()
+        .map(|turn| turn["id"].as_str().unwrap().to_owned())
+        .collect();
+    let thread = replay.snapshot().thread.native_session_id.unwrap();
+    replay.feed(json!({"method": "turn/diff/updated", "params": {
+        "threadId": thread, "turnId": natives[0],
+        "diff": "diff --git a/late.txt b/late.txt\nnew file mode 100644\n--- /dev/null\n+++ b/late.txt\n@@ -0,0 +1 @@\n+late\n"
+    }}));
+    (replay, natives)
+}
+
+fn late_diff_id(replay: &Replay) -> String {
+    replay
+        .snapshot()
+        .items
+        .iter()
+        .rev()
+        .find(|item| matches!(item.body, ItemBody::TurnDiff { .. }))
+        .unwrap()
+        .id
+        .clone()
+}
+
+#[test]
+fn given_a_late_diff_for_an_earlier_turn_should_fork_a_message_at_the_turn_just_before_it() {
+    // given: a fourth turn after the late diff of the first
+    let (mut replay, natives) = three_turns_with_a_late_diff_for_the_first();
+    replay.text("fourth");
+    let start = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": start["id"], "result": {"turn": {"id": "native-4"}}}));
+    finish_turn(&mut replay, "native-4");
+    let fourth = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "fourth"))
+        .unwrap()
+        .id
+        .clone();
+
+    // when
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Fork {
+                at_item_id: Some(fourth),
+            },
+        )
+        .unwrap();
+
+    // then: the copy ends at the third turn, not the first
+    match action_results(&effects).pop().unwrap() {
+        Ok(ActionReply::Spawn(SessionOrigin::Fork { native_at, .. })) => {
+            assert_eq!(native_at.as_deref(), Some(natives[2].as_str()));
+        }
+        other => panic!("a spawn: {other:?}"),
+    }
+}
+
+#[test]
+fn given_a_late_diff_for_an_earlier_turn_should_keep_it_when_rewinding_a_later_turn() {
+    // given
+    let (mut replay, _) = three_turns_with_a_late_diff_for_the_first();
+    let late = late_diff_id(&replay);
+    let third = replay
+        .snapshot()
+        .items
+        .iter()
+        .filter(|item| matches!(item.body, ItemBody::UserMessage { .. }))
+        .nth(2)
+        .unwrap()
+        .id
+        .clone();
+
+    // when: the person rewinds to before the third turn
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(1),
+            &ConversationAction::Rewind {
+                item_id: third.clone(),
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    replay.feed(json!({"id": revert["id"], "result": {"thread": {"turns": []}}}));
+
+    // then: the third turn went, the first turn's diff stayed
+    let items = replay.snapshot().items;
+    assert!(items.iter().all(|item| item.id != third));
+    assert!(
+        items.iter().any(|item| item.id == late),
+        "the first turn lost its diff"
+    );
+}
