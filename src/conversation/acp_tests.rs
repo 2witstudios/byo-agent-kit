@@ -15,6 +15,7 @@ use crate::conversation::{
     OptionKind, PreparedAttachment, SendIds, SessionOrigin, Snapshot, Thread, TokenCounts,
     TurnStatus, UserMessage,
 };
+use crate::conversation::{Diagnostic, DiagnosticSeverity, FileChange};
 
 const STARTUP: &str =
     include_str!("../../tests/fixtures/conversation/live/opencode-startup.ndjson");
@@ -2878,4 +2879,101 @@ fn given_a_failed_fork_should_fail_to_open_with_the_agents_reason() {
         "{:?}",
         h.notices()
     );
+}
+
+const TOOLS: &str = include_str!("../../tests/fixtures/conversation/acp-opencode-tools.ndjson");
+
+/// The file OpenCode 1.19.6 wrote in acp-opencode-tools (17-19), its
+/// `rawOutput.metadata.diagnostics` replaced by `diagnostics`.
+fn written_with(diagnostics: Value) -> Vec<FileChange> {
+    let mut h = Harness::open(options(), opencode_agent(), json!({}));
+    h.send(UserMessage {
+        text: "write".into(),
+        ..Default::default()
+    });
+    for line in [17, 18, 19] {
+        let mut update = frame_at(TOOLS, line)["params"]["update"].clone();
+        if line == 19 {
+            update["rawOutput"]["metadata"]["diagnostics"] = diagnostics.clone();
+        }
+        h.update(update);
+    }
+    h.snapshot()
+        .items
+        .iter()
+        .find_map(|i| match &i.body {
+            ItemBody::FileChange { changes } => Some(changes.clone()),
+            _ => None,
+        })
+        .expect("a file change")
+}
+
+#[test]
+fn given_lsp_diagnostics_after_an_opencode_edit_should_show_the_ones_for_that_file() {
+    // given: OpenCode 1.19.6's shape, LSP diagnostics by absolute path
+    // (0-based positions, severity 1-4); 2.1.3 sends none.
+    let diagnostics = json!({
+        "/work/note.txt": [
+            {"range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+             "severity": 1, "message": "Expected ';'", "source": "typescript"},
+            {"range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 3}},
+             "severity": 2, "message": "'x' is declared but never used."},
+            {"range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 1}},
+             "severity": 3, "message": "info"},
+            {"range": {"start": {"line": 4, "character": 0}, "end": {"line": 4, "character": 1}},
+             "severity": 4, "message": "hint"},
+        ],
+        "/work/other.ts": [
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+             "severity": 1, "message": "elsewhere"},
+        ],
+    });
+
+    // when
+    let changes = written_with(diagnostics);
+
+    // then
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].diagnostics,
+        vec![
+            Diagnostic {
+                severity: DiagnosticSeverity::Error,
+                message: "Expected ';'".into(),
+                line: Some(1),
+                column: Some(5),
+                source: Some("typescript".into()),
+            },
+            Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                message: "'x' is declared but never used.".into(),
+                line: Some(3),
+                column: Some(1),
+                source: None,
+            },
+            Diagnostic {
+                severity: DiagnosticSeverity::Info,
+                message: "info".into(),
+                line: Some(4),
+                column: Some(1),
+                source: None,
+            },
+            Diagnostic {
+                severity: DiagnosticSeverity::Hint,
+                message: "hint".into(),
+                line: Some(5),
+                column: Some(1),
+                source: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn given_no_lsp_diagnostics_after_an_opencode_edit_should_show_none() {
+    // given / when: acp-opencode-tools 19 as recorded, `"diagnostics": {}`.
+    let changes = written_with(json!({}));
+
+    // then
+    assert!(changes[0].diagnostics.is_empty());
 }

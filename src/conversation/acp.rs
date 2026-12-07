@@ -21,12 +21,12 @@ use super::driver::{
 /// protocol always accepts a cancelled outcome, so every request can be declined.
 const DECLINE: &str = "pu:decline";
 use super::{
-    Activity, ActivityKind, Capabilities, CommandKind, Cost, Decision, Driver, DriverError,
-    DriverKind, Effect, EffortOption, Event, FailureKind, FileChange, FileChangeKind, Item,
-    ItemBody, ItemStatus, ModeOption, ModelOption, NoticeLevel, OpenOptions, OptionKind,
-    PermissionMode, PlanEntry, PlanStatus, RequestKind, RequestOption, RequestStatus,
-    RuntimeRequest, SendIds, SessionCommand, SessionInfoUpdate, SubagentProgress, Thread,
-    TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage,
+    Activity, ActivityKind, Capabilities, CommandKind, Cost, Decision, Diagnostic,
+    DiagnosticSeverity, Driver, DriverError, DriverKind, Effect, EffortOption, Event, FailureKind,
+    FileChange, FileChangeKind, Item, ItemBody, ItemStatus, ModeOption, ModelOption, NoticeLevel,
+    OpenOptions, OptionKind, PermissionMode, PlanEntry, PlanStatus, RequestKind, RequestOption,
+    RequestStatus, RuntimeRequest, SendIds, SessionCommand, SessionInfoUpdate, SubagentProgress,
+    Thread, TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage,
     action::{ActionReply, ActionToken, ConversationAction, SessionOrigin},
 };
 
@@ -2966,6 +2966,42 @@ fn canonical_dir(cwd: &str) -> String {
         .unwrap_or_else(|_| cwd.to_owned())
 }
 
+/// What a language server found in `path` after the change: OpenCode
+/// 1.19.6's `rawOutput.metadata.diagnostics`, LSP diagnostics keyed by
+/// absolute path (0-based positions, severity 1-4). OpenCode 2.1.3 has no
+/// language-server client and sends none.
+fn lsp_diagnostics(raw_output: &Value, path: &str) -> Vec<Diagnostic> {
+    let Some(by_path) = raw_output["metadata"]["diagnostics"].as_object() else {
+        return Vec::new();
+    };
+    by_path
+        .get(path)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|found| {
+            let message = found["message"].as_str()?.to_owned();
+            let start = &found["range"]["start"];
+            let position = |key: &str| start[key].as_u64().and_then(|n| u32::try_from(n + 1).ok());
+            Some(Diagnostic {
+                severity: match found["severity"].as_u64() {
+                    Some(2) => DiagnosticSeverity::Warning,
+                    Some(3) => DiagnosticSeverity::Info,
+                    Some(4) => DiagnosticSeverity::Hint,
+                    _ => DiagnosticSeverity::Error,
+                },
+                message,
+                line: position("line"),
+                column: position("character"),
+                source: found["source"]
+                    .as_str()
+                    .filter(|source| !source.is_empty())
+                    .map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
 fn session(update: SessionInfoUpdate) -> Effect {
     Effect::event(Event::SessionInfo {
         session: Box::new(update),
@@ -3223,6 +3259,9 @@ fn tool_item(id: &str, tool: &Tool) -> Item {
                     hunks: Vec::new(),
                     diagnostics: Vec::new(),
                 });
+            }
+            for change in &mut changes {
+                change.diagnostics = lsp_diagnostics(&tool.raw_output, &change.path);
             }
             ItemBody::FileChange { changes }
         }
