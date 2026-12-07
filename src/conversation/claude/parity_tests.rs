@@ -878,6 +878,47 @@ fn given_a_model_without_auto_mode_should_leave_auto_out_of_the_cycle() {
 // ----- VIS-A: rate-limit windows
 
 #[test]
+fn given_the_same_limit_while_another_window_moves_should_keep_the_limit_claude_sent() {
+    // given: Claude repeats an allowed five-hour limit while the weekly
+    // window moves to a warning
+    let mut driver = ClaudeDriver::new(options());
+    let mut conversation =
+        Conversation::new("ag-limits", driver.thread.clone(), driver.capabilities());
+    let event = |weekly: &str, used: f64| {
+        json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed", "resetsAt": 1_796_605_200, "rateLimitType": "five_hour",
+            "utilization": 0.2,
+            "unifiedWindows": {"seven_day": {"status": weekly, "utilization": used,
+                "resetsAt": 1_797_000_000}},
+        }})
+    };
+
+    // when
+    for frame in [event("allowed", 0.3), event("allowed_warning", 0.8)] {
+        for effect in driver.handle(&frame) {
+            if let Effect::Event(event) = effect {
+                conversation.apply(&event, 1);
+            }
+        }
+    }
+
+    // then: the limit is the one Claude reported; the weekly window warns
+    let session = &conversation.snapshot().session;
+    assert_eq!(
+        session.rate_limit.as_ref().map(|limit| limit.status),
+        Some(RateLimitStatus::Ok)
+    );
+    assert!(
+        session
+            .rate_limits
+            .iter()
+            .any(|w| w.id == "seven_day" && w.status == RateLimitStatus::Warning),
+        "{:?}",
+        session.rate_limits
+    );
+}
+
+#[test]
 fn given_a_rate_limit_event_should_keep_each_window_it_names() {
     // given
     let mut driver = ClaudeDriver::new(options());
