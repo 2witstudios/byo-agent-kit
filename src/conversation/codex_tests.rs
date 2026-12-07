@@ -1944,3 +1944,165 @@ fn given_a_generated_image_codex_could_not_save_should_carry_the_inline_image() 
     };
     assert_eq!((path, data_base64), (None, None));
 }
+
+/// The sessions capture up to its rename: three sent turns.
+fn three_turns() -> String {
+    SESSIONS
+        .lines()
+        .take_while(|line| !line.contains(r#""call":"thread/name/set""#))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+fn action_results(effects: &[Effect]) -> Vec<Result<ActionReply, String>> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::ActionResult { result, .. } => Some(result.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn given_a_sent_message_should_offer_a_conversation_rewind_that_keeps_files() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    assert!(replay.driver.capabilities().rewind);
+    assert!(!replay.driver.capabilities().redo);
+    replay.play(&three_turns());
+    let session = replay.snapshot().session;
+    let [option] = session.rewind_options.as_slice() else {
+        panic!("one rewind option: {:?}", session.rewind_options)
+    };
+    assert_eq!(option.id, "conversation");
+    assert!(option.rewinds_conversation);
+    assert!(
+        !option.restores_files,
+        "thread/revert leaves files as they are"
+    );
+    assert!(option.description.contains("not restored"));
+    let offered: Vec<(String, Option<Vec<String>>)> = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .filter_map(|item| match item.body {
+            ItemBody::UserMessage { text, rewind, .. } => Some((text, rewind)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offered.len(), 3);
+    for (text, rewind) in offered {
+        assert_eq!(rewind, Some(vec!["conversation".to_owned()]), "{text}");
+    }
+}
+
+#[test]
+fn given_a_rewind_should_revert_codexs_thread_before_that_turn_and_remove_what_followed() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    let items = replay.snapshot().items;
+    let second = items
+        .iter()
+        .position(|item| {
+            matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "create note.txt")
+        })
+        .unwrap();
+    let kept: Vec<String> = items[..second].iter().map(|item| item.id.clone()).collect();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(7),
+            &ConversationAction::Rewind {
+                item_id: items[second].id.clone(),
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    assert!(
+        action_results(&effects).is_empty(),
+        "answered when Codex replies"
+    );
+    replay.apply(effects);
+    let recorded: Vec<Value> = frames(SESSIONS).collect();
+    let at = recorded
+        .iter()
+        .position(|line| line["frame"]["method"] == "thread/revert")
+        .unwrap();
+    replay.assert_write(recorded[at]["frame"].clone());
+
+    let mut answered = Vec::new();
+    for line in &recorded[at + 1..] {
+        if line["call"].is_string() {
+            break;
+        }
+        // The recorded reply, under the ID the driver gave its request.
+        let mut frame = line["frame"].clone();
+        if frame["method"].is_null()
+            && let Some(actual) = id_key(&frame["id"]).and_then(|id| replay.ids.get(&id))
+        {
+            frame["id"] = actual.clone();
+        }
+        let effects = replay.driver.handle(&frame);
+        answered.extend(action_results(&effects));
+        replay.apply(effects);
+    }
+    assert_eq!(answered, [Ok(ActionReply::Result(ActionResult::Ok))]);
+    let left: Vec<String> = replay
+        .snapshot()
+        .items
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(left, kept);
+    assert!(!replay.driver.busy());
+}
+
+#[test]
+fn given_a_rewind_codex_refuses_or_cannot_place_should_say_why_and_keep_the_transcript() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    let before = replay.snapshot().items;
+    let message = before
+        .iter()
+        .find(|item| matches!(item.body, ItemBody::UserMessage { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let rewind = |item_id: &str, option_id: &str| ConversationAction::Rewind {
+        item_id: item_id.into(),
+        option_id: option_id.into(),
+    };
+    assert!(
+        replay
+            .driver
+            .action(ActionToken(1), &rewind("no-such-item", "conversation"))
+            .is_err()
+    );
+    assert!(
+        replay
+            .driver
+            .action(ActionToken(2), &rewind(&message, "files"))
+            .is_err()
+    );
+    assert!(
+        replay
+            .driver
+            .action(ActionToken(3), &ConversationAction::Redo)
+            .is_err()
+    );
+
+    let effects = replay
+        .driver
+        .action(ActionToken(4), &rewind(&message, "conversation"))
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    let effects = replay.driver.handle(
+        &json!({"id": revert["id"], "error": {"code": -32600, "message": "thread is busy"}}),
+    );
+    let answers = action_results(&effects);
+    replay.apply(effects);
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].as_ref().unwrap_err().contains("thread is busy"));
+    assert_eq!(replay.snapshot().items, before);
+}

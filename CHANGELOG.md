@@ -24,6 +24,7 @@
 - Forms answered through the question card accept number and integer fields as typed text, checked against the field's minimum and maximum.
 - Take items back out of the transcript after a rewind or undo with `Event::ItemsRemoved`. Items nested under them and the requests they raised are removed too. A redo restores items by sending them again.
 - Show Codex generated images as `GeneratedImage` items with the saved file and the revised prompt. When Codex could not save the file, `data_base64` carries the image inline; a host should keep it as its own copy and strip it before sharing the snapshot.
+- Rewind a Codex conversation to before a sent message with the `rewind` action (option `conversation`), which runs `thread/revert`. The message and everything after it leave the transcript through `Event::ItemsRemoved`. Files are not restored, and Codex has no redo.
 
 ### Changed
 
