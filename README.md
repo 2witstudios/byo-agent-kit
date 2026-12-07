@@ -48,13 +48,13 @@ To try an approval in Point Guard, install [PurePoint](https://github.com/2witst
 
 ```toml
 [dependencies]
-byo-agent-kit = "0.1.0-alpha.2"
+byo-agent-kit = "0.1.0-alpha.3"
 ```
 
 To pin the exact release commit instead, depend on the release tag:
 
 ```toml
-byo-agent-kit = { version = "=0.1.0-alpha.2", git = "https://github.com/2witstudios/byo-agent-kit.git", tag = "v0.1.0-alpha.2" }
+byo-agent-kit = { version = "=0.1.0-alpha.3", git = "https://github.com/2witstudios/byo-agent-kit.git", tag = "v0.1.0-alpha.3" }
 ```
 
 The optional `ts` feature adds `ts_rs::TS` implementations to the shared conversation types. The minimum supported Rust version is 1.91.
@@ -68,6 +68,17 @@ The [agent chat example](examples/agent_chat.rs) has one [process and conversati
 3. When the snapshot contains a pending approval, render its options and pass the user’s choice to `Driver::respond`. Use the driver’s reported capabilities to decide which controls to show.
 
 To resume a conversation, pass its native session ID as `OpenOptions::resume` and reuse the original working directory. Set `require_exact_resume` when a failed load should leave the original session selected until the user chooses another. Use `AcpDriver::with_client_info` or `CodexDriver::with_client_info` to send your app’s name, title, and version.
+
+### Session controls and actions
+
+Show a control only when the agent offers it. `Snapshot::capabilities` says which controls the agent takes, and `SessionInfo` carries what it offers for them.
+
+- **Model, mode and effort.** Pick from `SessionInfo::models`, `modes` and `efforts`, then call `Driver::set_model`, `set_mode` or `set_effort`. `mode_cycle` is the order Shift+Tab steps through modes.
+- **Settings.** `SessionInfo::settings` lists the agent's own options, such as Claude Code's output style or Codex's sandbox. Each setting has its choices and says whether it applies at once or from the next turn. Change one with `Driver::set_setting`.
+- **Actions.** Hand a `ConversationAction` to `Driver::action` with an `ActionToken` once `Capabilities::allows` accepts it. Actions cover rewind, fork, sessions, review, rename, MCP sign-in and more. The answer comes back as `Effect::ActionResult` with the same token, at once or after the agent replies. A reply of `ActionReply::Spawn` asks your app to open a new chat from its `SessionOrigin`, such as a fork through `OpenOptions::fork`. Give up after a timeout of your choice.
+- **Limits and activity.** `SessionInfo::rate_limits` lists every usage window the agent reports. `SessionInfo::activity` says what the agent is doing between replies, such as retrying or compacting.
+
+`Conversation` applies every transcript change for you. `Event::ItemsRemoved` takes rewound or undone items out of the snapshot. Each question that ends leaves an `ItemBody::Question` with its outcome. A message that asked for a code review carries its target in `ItemBody::UserMessage::review`. `NativeSession::updated_at_ms` and `created_at_ms` give the age of each listed session, when the agent reports it.
 
 ## Provider terms
 
