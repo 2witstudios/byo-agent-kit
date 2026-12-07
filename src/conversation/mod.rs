@@ -521,6 +521,11 @@ pub struct Question {
     pub multi_select: bool,
     #[serde(default)]
     pub allow_custom: bool,
+    /// The answer is a secret (a password or key): a UI should mask the
+    /// input. Only Codex marks questions this way (`isSecret`); Claude's
+    /// `AskUserQuestion` and MCP/ACP form elicitations have no equivalent.
+    #[serde(default)]
+    pub secret: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1815,6 +1820,20 @@ pub enum Event {
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    #[test]
+    fn given_a_question_saved_before_secret_existed_should_load_as_not_secret() {
+        let question: Question = serde_json::from_value(serde_json::json!({
+            "id": "q0", "question": "Which?", "options": []
+        }))
+        .unwrap();
+        assert!(!question.secret);
+        let secret = Question {
+            secret: true,
+            ..question
+        };
+        assert_eq!(serde_json::to_value(&secret).unwrap()["secret"], true);
+    }
 
     #[test]
     fn given_a_review_request_should_carry_its_target_on_the_wire() {

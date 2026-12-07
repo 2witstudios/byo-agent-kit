@@ -274,6 +274,7 @@ impl Field {
             options,
             multi_select,
             allow_custom,
+            secret: false,
         };
         Some(Self {
             question,

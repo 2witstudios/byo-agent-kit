@@ -2924,6 +2924,8 @@ fn given_a_secret_codex_question_should_send_the_answer_but_never_keep_it_in_the
         params["questions"][0]["isSecret"] = json!(true);
     });
     let pending = replay.snapshot().requests.pop().unwrap();
+    // ...which a UI can see, to mask the input
+    assert!(pending.questions[0].secret);
 
     // when: the person types a secret, as a chosen answer and as free text
     let decision = Decision {
@@ -2954,6 +2956,15 @@ fn given_a_secret_codex_question_should_send_the_answer_but_never_keep_it_in_the
         })
         .expect("a question item");
     assert_eq!(answered, QuestionOutcome::Answered);
+}
+
+#[test]
+fn given_a_codex_question_not_marked_secret_should_not_ask_to_mask_it() {
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(STARTUP);
+    ask_recorded_question(&mut replay, |_| {});
+    let pending = replay.snapshot().requests.pop().unwrap();
+    assert!(!pending.questions[0].secret);
 }
 
 #[test]

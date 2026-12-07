@@ -4407,6 +4407,7 @@ fn question(q: &Value) -> Question {
         multi_select: false,
         allow_custom: q["isOther"].as_bool().unwrap_or(false)
             || q["options"].as_array().is_none_or(Vec::is_empty),
+        secret: q["isSecret"].as_bool().unwrap_or(false),
     }
 }
 

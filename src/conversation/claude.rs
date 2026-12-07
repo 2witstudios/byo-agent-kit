@@ -2489,6 +2489,7 @@ fn questions(input: &Value) -> Vec<Question> {
                         .unwrap_or_default(),
                     multi_select: q["multiSelect"].as_bool().unwrap_or(false),
                     allow_custom: true,
+                    secret: false,
                 })
                 .collect()
         })
