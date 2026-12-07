@@ -48,13 +48,13 @@ To try an approval in Point Guard, install [PurePoint](https://github.com/2witst
 
 ```toml
 [dependencies]
-byo-agent-kit = "0.1.0-alpha.3"
+byo-agent-kit = "0.1.0-alpha.4"
 ```
 
 To pin the exact release commit instead, depend on the release tag:
 
 ```toml
-byo-agent-kit = { version = "=0.1.0-alpha.3", git = "https://github.com/2witstudios/byo-agent-kit.git", tag = "v0.1.0-alpha.3" }
+byo-agent-kit = { version = "=0.1.0-alpha.4", git = "https://github.com/2witstudios/byo-agent-kit.git", tag = "v0.1.0-alpha.4" }
 ```
 
 The optional `ts` feature adds `ts_rs::TS` implementations to the shared conversation types. The minimum supported Rust version is 1.91.
