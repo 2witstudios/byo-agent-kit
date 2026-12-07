@@ -167,6 +167,12 @@ pub struct AcpDriver {
     open_error: Option<String>,
     can_load: bool,
     can_list: bool,
+    /// OpenCode titles a session only in `session/list`, a few seconds after
+    /// its first turn: lookups made so far, the one awaiting an answer, and
+    /// whether the generated title has been seen.
+    title_lookups: u64,
+    title_lookup: Option<String>,
+    titled: bool,
     goal_actions: Vec<String>,
     claude_goal_storage: bool,
     goal_state: Option<super::GoalState>,
@@ -251,6 +257,9 @@ impl AcpDriver {
             open_error: None,
             can_load: false,
             can_list: false,
+            title_lookups: 0,
+            title_lookup: None,
+            titled: false,
             goal_actions: Vec::new(),
             claude_goal_storage: false,
             goal_state: None,
@@ -429,6 +438,48 @@ impl AcpDriver {
             let prompt = self.prompt(&message, &attachments, out);
             let params = json!({"sessionId": session_id, "prompt": prompt});
             out.push(self.call(Call::Prompt, "session/prompt", params));
+            self.look_up_title(out);
+        }
+    }
+
+    /// Ask OpenCode for its session list to learn the title it generated.
+    /// A lookup has its own string id, outside the numbered calls, and runs
+    /// until the generated title is seen: after a turn ends and as the next
+    /// message goes out, one at a time.
+    fn look_up_title(&mut self, out: &mut Vec<Effect>) {
+        if !self.opencode
+            || !self.can_list
+            || self.titled
+            || self.title_lookup.is_some()
+            || self.session_id.is_none()
+        {
+            return;
+        }
+        self.title_lookups += 1;
+        let id = format!("title-{}", self.title_lookups);
+        self.title_lookup = Some(id.clone());
+        out.push(Effect::Write(json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/list",
+            "params": {"cwd": self.options.cwd},
+        })));
+    }
+
+    /// This session's title from a lookup, unless it is still OpenCode's
+    /// placeholder, "New session - <time>". A failed lookup is retried later.
+    fn title_listed(&mut self, result: &Value, out: &mut Vec<Effect>) {
+        let title = result["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|session| session["sessionId"].as_str() == self.session_id.as_deref())
+            .map(|session| str_at(session, "title"))
+            .filter(|title| !title.is_empty() && !title.starts_with("New session - "));
+        if let Some(title) = title {
+            self.titled = true;
+            out.push(session(SessionInfoUpdate {
+                title: Some(title.to_owned()),
+                ..Default::default()
+            }));
         }
     }
 
@@ -1727,6 +1778,11 @@ impl AcpDriver {
     }
 
     fn response(&mut self, frame: &Value, out: &mut Vec<Effect>) {
+        if frame["id"].as_str().is_some() && frame["id"].as_str() == self.title_lookup.as_deref() {
+            self.title_lookup = None;
+            self.title_listed(&frame["result"], out);
+            return;
+        }
         let Some(call) = frame["id"].as_u64().and_then(|id| self.calls.remove(&id)) else {
             return;
         };
@@ -1960,6 +2016,10 @@ impl AcpDriver {
                 self.config_options(&result["configOptions"], out);
                 self.legacy_settings(result, out);
                 self.report_capabilities(out);
+                if loading {
+                    // A reopened session may have been titled long ago.
+                    self.look_up_title(out);
+                }
                 // The configured model, then anything asked for while the
                 // session was opening, before the first prompt.
                 let mut settings = std::mem::take(&mut self.held_settings);
@@ -2145,6 +2205,7 @@ impl AcpDriver {
                         usage,
                     }));
                 }
+                self.look_up_title(out);
                 self.pump(out);
             }
             Call::Setting {

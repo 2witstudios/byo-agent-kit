@@ -12,6 +12,17 @@
 - `NativeSession` is now serializable, and a `list_sessions` action returns what `Driver::list_sessions` reports. The ACP and Codex drivers report `Capabilities::list_sessions`.
 - Add transcript items for hooks, denied permissions, turn diffs, generated images and plan proposals. Subagent progress, reasoning summaries, per-message rewind choices, file diagnostics, web result snippets and the MCP server behind an elicitation are new fields.
 - Add `SessionInfo::rewind_options` and `background_tasks`.
+- OpenCode over ACP (tested on 2.1.3):
+  - Questions are asked as form questions. The driver declares `elicitation.form`, offers each question's own answer and leaves skipped questions out of the reply.
+  - Subagents appear as `Subagent` items with live progress. Their replies and tools nest under the subagent through `parent_item_id`, with or without OpenCode's child-session updates.
+  - Retries show as a `Retrying` activity. Provider sign-in, quota and rate-limit errors end the turn as `Auth` or `UsageLimit` with the provider's own message.
+  - Compaction shows a `Compacting` activity and its summary, and declares `session.compaction`.
+  - `usage.total` adds up every turn since the chat opened the session.
+  - Shift+Tab steps through OpenCode's agents.
+  - The generated session title is looked up with `session/list` after each turn until OpenCode has one.
+  - Opening a session retries while OpenCode's background service is still starting.
+  - Sessions open in the canonical working directory, which OpenCode needs for its snapshots.
+  - OpenCode's `_meta` is read only when the agent says it is OpenCode.
 
 ## [0.1.0-alpha.2] · 2026-12-04
 

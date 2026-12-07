@@ -340,6 +340,8 @@ struct Harness {
     conversation: Conversation,
     writes: Vec<Value>,
     unmatched: VecDeque<Value>,
+    /// OpenCode title lookups, kept apart: the recordings made none.
+    lookups: Vec<Value>,
     events: Vec<Event>,
     sends: usize,
     files: tempfile::TempDir,
@@ -361,6 +363,7 @@ impl Harness {
             conversation,
             writes: Vec::new(),
             unmatched: VecDeque::new(),
+            lookups: Vec::new(),
             events: Vec::new(),
             sends: 0,
             files: tempfile::tempdir().unwrap(),
@@ -382,6 +385,13 @@ impl Harness {
                 Effect::Write(mut frame) => {
                     if let Some(version) = frame.pointer_mut("/params/clientInfo/version") {
                         *version = json!("0.0.0");
+                    }
+                    if frame["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("title-"))
+                    {
+                        self.lookups.push(frame);
+                        continue;
                     }
                     self.writes.push(frame.clone());
                     self.unmatched.push_back(frame);
@@ -2541,4 +2551,171 @@ fn given_another_acp_agent_should_leave_shift_tab_and_opencodes_own_meta_alone()
     assert!(h.snapshot().session.mode_cycle.is_empty());
     assert_eq!(h.snapshot().session.activity, None);
     assert_eq!(top_level_replies(&h), vec!["hi".to_owned()]);
+}
+
+const TITLE: &str = include_str!("../../tests/fixtures/conversation/live/opencode-title.ndjson");
+
+/// The OpenCode session listed in opencode-title at this 1-based line,
+/// renamed to the harness session.
+fn listed_session(line: usize) -> Value {
+    let mut listed = frame_at(TITLE, line)["result"]["sessions"][0].clone();
+    listed["sessionId"] = json!(SESSION);
+    listed
+}
+
+/// An OpenCode 2.1.3 chat that has finished one turn.
+fn opencode_after_a_turn() -> Harness {
+    let mut h = Harness::open(options(), opencode_2_1_3(), json!({}));
+    h.send(UserMessage {
+        text: "Reply with the single word: pong".into(),
+        ..Default::default()
+    });
+    h.reply("pong");
+    h.feed(json!({"jsonrpc": "2.0", "id": h.writes.iter().rev()
+        .find(|w| w["method"] == "session/prompt").unwrap()["id"], "result": {"stopReason": "end_turn"}}));
+    h
+}
+
+fn answer_title_lookup(h: &mut Harness, sessions: Vec<Value>) {
+    let id = h.lookups.last().expect("a title lookup")["id"].clone();
+    h.feed(json!({"jsonrpc": "2.0", "id": id, "result": {"sessions": sessions}}));
+}
+
+#[test]
+fn given_an_opencode_turn_that_ends_should_look_up_the_session_title() {
+    // given / when
+    let h = opencode_after_a_turn();
+
+    // then: OpenCode names a session only in `session/list` (opencode-title 18).
+    assert_eq!(
+        h.lookups,
+        vec![
+            json!({"jsonrpc": "2.0", "id": "title-1", "method": "session/list",
+                    "params": {"cwd": "/work"}})
+        ]
+    );
+}
+
+#[test]
+fn given_the_placeholder_title_should_show_no_title_and_look_again_with_the_next_message() {
+    // given: opencode-title 19, still "New session - <time>" as the turn ends.
+    let mut h = opencode_after_a_turn();
+
+    // when
+    answer_title_lookup(&mut h, vec![listed_session(19)]);
+
+    // then
+    assert_eq!(h.snapshot().session.title, None);
+    assert_eq!(h.lookups.len(), 1);
+
+    // when: the next message.
+    h.send(UserMessage {
+        text: "again".into(),
+        ..Default::default()
+    });
+
+    // then
+    assert_eq!(h.lookups.len(), 2);
+    assert_eq!(h.lookups[1]["id"], "title-2");
+}
+
+#[test]
+fn given_a_generated_title_should_show_it_and_stop_looking() {
+    // given: opencode-title 22, the title OpenCode generated after the turn.
+    let mut h = opencode_after_a_turn();
+
+    // when
+    answer_title_lookup(
+        &mut h,
+        vec![
+            json!({"sessionId": "other", "cwd": "/work", "title": "Someone else"}),
+            listed_session(22),
+        ],
+    );
+    h.send(UserMessage {
+        text: "again".into(),
+        ..Default::default()
+    });
+
+    // then
+    assert_eq!(
+        h.snapshot().session.title.as_deref(),
+        Some("Pong response request")
+    );
+    assert_eq!(h.lookups.len(), 1);
+}
+
+#[test]
+fn given_a_lookup_in_flight_should_not_ask_twice() {
+    // given: the lookup after the turn is unanswered.
+    let mut h = opencode_after_a_turn();
+
+    // when
+    h.send(UserMessage {
+        text: "again".into(),
+        ..Default::default()
+    });
+
+    // then
+    assert_eq!(h.lookups.len(), 1);
+}
+
+#[test]
+fn given_a_failed_title_lookup_should_look_again_later_without_a_notice() {
+    // given
+    let mut h = opencode_after_a_turn();
+    let id = h.lookups[0]["id"].clone();
+
+    // when
+    h.feed(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}));
+    h.send(UserMessage {
+        text: "again".into(),
+        ..Default::default()
+    });
+
+    // then
+    assert!(h.notices().is_empty());
+    assert_eq!(h.lookups.len(), 2);
+}
+
+#[test]
+fn given_another_acp_agent_should_never_look_up_a_title() {
+    // given: an agent that lists sessions and is not OpenCode.
+    let mut h = Harness::open(
+        options(),
+        json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"list": {}}}}),
+        json!({}),
+    );
+
+    // when
+    h.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+    h.answer(json!({"stopReason": "end_turn"}));
+
+    // then
+    assert!(h.lookups.is_empty());
+}
+
+#[test]
+fn given_a_reopened_opencode_session_should_show_the_title_it_already_has() {
+    // given
+    let mut h = Harness::new(OpenOptions {
+        resume: Some(SESSION.into()),
+        require_exact_resume: true,
+        ..options()
+    });
+    h.feed(json!({"jsonrpc": "2.0", "id": 1, "result": opencode_2_1_3()}));
+    assert_eq!(h.last_write()["method"], "session/load");
+
+    // when
+    h.feed(json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+    answer_title_lookup(&mut h, vec![listed_session(22)]);
+
+    // then
+    assert_eq!(
+        h.snapshot().session.title.as_deref(),
+        Some("Pong response request")
+    );
 }

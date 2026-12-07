@@ -73,6 +73,12 @@ impl Replay {
                 | Effect::NativeGoalRead { .. }
                 | Effect::NativeHistory { .. }
                 | Effect::ActionResult { .. } => {}
+                // OpenCode title lookups have their own ids and are
+                // answered apart; the recorded client made none.
+                Effect::Write(frame)
+                    if frame["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("title-")) => {}
                 Effect::Write(frame) => {
                     self.writes.push(frame.clone());
                     self.unmatched.push_back(frame);
@@ -787,7 +793,7 @@ fn given_codex_error_kinds_should_tell_a_usage_limit_from_a_sign_in_failure() {
 /// by a scripted client rather than the drivers: see `live/README.md`. They
 /// hold requests today's drivers do not send yet, so they are checked for
 /// shape and scrubbing and folded through the drivers, not replayed exactly.
-const LIVE: [(&str, DriverKind, &str); 37] = [
+const LIVE: [(&str, DriverKind, &str); 39] = [
     (
         "claude-startup",
         DriverKind::Claude,
@@ -972,6 +978,16 @@ const LIVE: [(&str, DriverKind, &str); 37] = [
         "opencode-sessions",
         DriverKind::Acp,
         include_str!("fixtures/conversation/live/opencode-sessions.ndjson"),
+    ),
+    (
+        "opencode-title",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-title.ndjson"),
+    ),
+    (
+        "opencode-title-id",
+        DriverKind::Acp,
+        include_str!("fixtures/conversation/live/opencode-title-id.ndjson"),
     ),
 ];
 
