@@ -4695,6 +4695,79 @@ fn given_a_message_sent_while_a_rewind_is_pending_should_keep_it_after_codex_rev
     assert!(kept, "the prompt disappeared from the transcript");
 }
 
+#[test]
+fn given_plan_text_sent_while_a_rewind_is_pending_should_run_as_plan_after_a_mode_switch() {
+    // given: three finished turns, and a rewind to the second sent to Codex
+    let mut replay = Replay::new(PermissionMode::AgentDefault, None);
+    replay.play(&three_turns());
+    let second = replay
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| {
+            matches!(&item.body, ItemBody::UserMessage { text, .. } if text == "create note.txt")
+        })
+        .unwrap()
+        .id
+        .clone();
+    let effects = replay
+        .driver
+        .action(
+            ActionToken(7),
+            &ConversationAction::Rewind {
+                item_id: second,
+                option_id: "conversation".into(),
+            },
+        )
+        .unwrap();
+    replay.apply(effects);
+    let revert = replay.writes.pop_front().unwrap();
+    assert_eq!(revert["method"], "thread/revert");
+
+    // when: `/plan <text>` waits on the revert, and the person then picks
+    // Accept Edits before Codex answers
+    replay.text("/plan Draft a migration");
+    let effects = replay.driver.set_mode("accept_edits").unwrap();
+    replay.apply(effects);
+    replay.writes.clear();
+    replay.feed(json!({"id": revert["id"], "result": {"thread": {"turns": []}}}));
+
+    // then: the accepted `/plan` still runs as a Plan turn...
+    let start = replay
+        .writes
+        .iter()
+        .find(|w| w["method"] == "turn/start")
+        .expect("the Plan turn starts once the revert is done")
+        .clone();
+    assert_eq!(start["params"]["input"][0]["text"], "Draft a migration");
+    assert_eq!(
+        start["params"]["collaborationMode"]["mode"], "plan",
+        "{start}"
+    );
+    assert_eq!(start["params"]["sandboxPolicy"]["type"], "readOnly");
+    replay.writes.clear();
+    replay.feed(json!({"id": start["id"], "result": {"turn": {"id": "native-plan"}}}));
+    finish_turn(&mut replay, "native-plan");
+
+    // ...and the later selection holds for the work after it
+    replay.text("Implement it");
+    let next = replay
+        .writes
+        .iter()
+        .find(|w| w["method"] == "turn/start")
+        .expect("the next turn starts")
+        .clone();
+    assert_eq!(
+        next["params"]["collaborationMode"]["mode"], "default",
+        "{next}"
+    );
+    assert_eq!(
+        next["params"]["approvalPolicy"],
+        json!("on-request"),
+        "{next}"
+    );
+}
+
 /// A resumed chat that imports history: Codex answers `thread/resume` with
 /// `thread`; returns the history the driver shows, from either path.
 fn resumed_history(thread: Value, pages: Option<Vec<Value>>) -> (Replay, Vec<Item>) {
@@ -5071,6 +5144,94 @@ fn given_a_model_without_service_tiers_should_drop_speed_fast_and_a_staged_tier(
     replay.text("hi");
     let turn = replay.writes.pop_front().unwrap();
     assert!(turn["params"].get("serviceTier").is_none(), "{turn}");
+}
+
+#[test]
+fn given_plan_text_accepted_before_codexs_config_arrives_should_wait_for_it_after_a_mode_switch() {
+    // given: an open thread whose config/read has not answered yet
+    let mut driver = CodexDriver::new(OpenOptions {
+        cwd: "/work".into(),
+        ..Default::default()
+    });
+    let mut writes: VecDeque<Value> = driver
+        .start()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Write(frame) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    let mut config = None;
+    let mut reads = Vec::new();
+    while let Some(frame) = writes.pop_front() {
+        let answer = match frame["method"].as_str() {
+            Some("initialize") => json!({}),
+            Some("thread/start") => json!({
+                "thread": {"id": "t1", "cwd": "/work"}, "model": "gpt-6.2-sol"
+            }),
+            Some("config/read") => {
+                config = Some(frame);
+                continue;
+            }
+            _ => {
+                reads.push(frame);
+                continue;
+            }
+        };
+        for effect in driver.handle(&json!({"id": frame["id"], "result": answer})) {
+            if let Effect::Write(frame) = effect {
+                writes.push_back(frame);
+            }
+        }
+    }
+    let config = config.expect("the driver reads Codex's config");
+
+    // when: `/plan <text>` is accepted, the person picks Accept Edits, and
+    // Codex answers its other reads first
+    let mut sent: Vec<Value> = Vec::new();
+    fn keep(sent: &mut Vec<Value>, effects: Vec<Effect>) {
+        sent.extend(effects.into_iter().filter_map(|effect| match effect {
+            Effect::Write(frame) => Some(frame),
+            _ => None,
+        }));
+    }
+    keep(
+        &mut sent,
+        driver
+            .send_message(&UserMessage {
+                text: "/plan Draft a migration".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+    );
+    keep(&mut sent, driver.set_mode("accept_edits").unwrap());
+    for read in reads {
+        keep(
+            &mut sent,
+            driver.handle(&json!({"id": read["id"], "result": {"data": []}})),
+        );
+    }
+    assert!(
+        sent.iter().all(|w| w["method"] != "turn/start"),
+        "a Plan turn went before Plan's effort was known: {sent:?}"
+    );
+    keep(
+        &mut sent,
+        driver.handle(&json!({"id": config["id"], "result": {
+            "config": {"plan_mode_reasoning_effort": "high"}
+        }})),
+    );
+
+    // then: the Plan turn runs at the configured Plan effort
+    let turn = sent
+        .iter()
+        .find(|w| w["method"] == "turn/start")
+        .expect("the Plan turn starts once the config is read");
+    assert_eq!(turn["params"]["collaborationMode"]["mode"], "plan");
+    assert_eq!(
+        turn["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "high"
+    );
 }
 
 #[test]
