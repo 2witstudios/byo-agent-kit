@@ -765,7 +765,12 @@ impl ClaudeDriver {
                         }
                     ));
                 }
-                self.conversation_rewound(&item_id, &option, cutoff, out);
+                // The record the conversation now ends at, as Claude says
+                // (`claude-rewind:169`); null when nothing is left before it.
+                let preceding = reply
+                    .get("precedingAssistantUuid")
+                    .map(|uuid| uuid.as_str().filter(|u| !u.is_empty()).map(str::to_owned));
+                self.conversation_rewound(&item_id, &option, cutoff, preceding, out);
                 done
             }
             ActionAsk::StopTask => done,
@@ -874,6 +879,7 @@ impl ClaudeDriver {
         item_id: &str,
         option: &str,
         cutoff: Box<Cutoff>,
+        preceding: Option<Option<String>>,
         out: &mut Vec<Effect>,
     ) {
         let text = match &cutoff.sent.item.body {
@@ -882,8 +888,9 @@ impl ClaudeDriver {
         };
         // The message, what followed it in its turn and every turn after
         // it: Claude no longer has them (`claude-rewind:169`).
-        // A fork after this point resumes from what Claude still has.
-        self.parity.last_assistant_uuid = cutoff.sent.before.clone();
+        // A fork after this point resumes from what Claude still has: the
+        // record Claude names, else the one seen before the message.
+        self.parity.last_assistant_uuid = preceding.unwrap_or_else(|| cutoff.sent.before.clone());
         let parity = &self.parity;
         let target_turn = cutoff.sent.item.turn_id.as_ref();
         let turns_before = cutoff

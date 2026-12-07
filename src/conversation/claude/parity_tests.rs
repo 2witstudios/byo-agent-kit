@@ -2041,6 +2041,53 @@ fn given_a_second_rewind_while_one_runs_should_refuse_it_and_answer_the_first() 
 }
 
 #[test]
+fn given_claude_confirms_a_rewind_should_fork_from_the_record_it_names() {
+    // given: the conversation rewound to the second message
+    // (`claude-rewind:169`), with Claude's reply naming the record before it,
+    // naming none, or leaving the field out
+    for (preceding, expected) in [
+        (
+            Some(json!("confirmed-by-claude")),
+            Some("confirmed-by-claude"),
+        ),
+        (Some(Value::Null), None),
+        (None, Some("9d67a3f2-a586-4a90-9cc6-a40fc948d686")),
+    ] {
+        let (mut replay, reply) = rewind_ready();
+        replay.act(
+            "rewind",
+            ConversationAction::Rewind {
+                item_id: FIRST_MESSAGE.into(),
+                option_id: REWIND_CONVERSATION.into(),
+            },
+        );
+        let id = replay.written("rewind_conversation")[0]["request_id"].clone();
+        let mut frame = reply(169, &id);
+        let answer = frame["response"]["response"].as_object_mut().unwrap();
+        match &preceding {
+            Some(value) => answer.insert("precedingAssistantUuid".into(), value.clone()),
+            None => answer.remove("precedingAssistantUuid"),
+        };
+        let effects = replay.driver.handle(&frame);
+        replay.absorb(effects);
+        assert_eq!(replay.outcomes("rewind"), [ok()], "{preceding:?}");
+
+        // when: the whole conversation is forked
+        let session = replay.snapshot().thread.native_session_id.clone().unwrap();
+
+        // then: it resumes where Claude said the conversation now ends
+        assert_eq!(
+            fork(&mut replay, None),
+            Ok(SessionOrigin::Fork {
+                session_id: session,
+                native_at: expected.map(str::to_owned),
+            }),
+            "{preceding:?}"
+        );
+    }
+}
+
+#[test]
 fn given_a_message_sent_while_a_rewind_runs_should_keep_it() {
     // given: a conversation rewind asked for, then a new message at once.
     let (mut replay, reply) = rewind_ready();
