@@ -2283,6 +2283,33 @@ fn given_remote_control_refused_for_the_sign_in_should_warn_once_and_say_how_to_
     );
 }
 
+#[test]
+fn given_a_bridge_failure_while_remote_control_waits_should_report_it_if_claude_exits() {
+    // given: the bridge fails while the launch request waits
+    let (mut driver, _) = remote_control_driver(None);
+    let failed = effect_events(driver.handle(&json!({
+        "type": "system", "subtype": "bridge_state", "state": "failed", "detail": "/login",
+        "failure_kind": "auth", "uuid": "b744f8bf-b134-414e-9555-826f44964b13", "session_id": "s-1"
+    })));
+    assert!(notices(&failed).is_empty(), "the reply would say it");
+
+    // when: Claude exits before replying
+    let closed = effect_events(driver.closed(Some(1)));
+
+    // then: the failure is reported, once
+    let remote: Vec<_> = notices(&closed)
+        .into_iter()
+        .filter(|(_, text)| text.starts_with("Remote Control"))
+        .collect();
+    assert_eq!(
+        remote,
+        [(
+            NoticeLevel::Warning,
+            "Remote Control didn't start: sign in to Claude Code again (/login).".to_owned()
+        )]
+    );
+}
+
 /// A driver opened with `allow_safety_checks`, launched as Claude reports in
 /// `mode` (`system/init.permissionMode`).
 fn safety_checked(allow_safety_checks: bool, mode: &str) -> ClaudeDriver {

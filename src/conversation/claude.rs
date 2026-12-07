@@ -113,6 +113,10 @@ pub struct ClaudeDriver {
     control_seq: u64,
     /// Control requests this driver sent and is waiting on, by request ID.
     controls: HashMap<String, Value>,
+    /// A `bridge_state` failure seen while our `remote_control` request
+    /// waits: Claude's reply says the same, but if Claude exits first this
+    /// is the only word of it (the reason, if any).
+    bridge_failed: Option<Option<String>>,
     initialized: bool,
     /// The last usage-limit notice: whether the request was refused, and when the limit resets.
     limit: Option<(bool, Option<i64>)>,
@@ -181,6 +185,7 @@ impl ClaudeDriver {
             pending: HashMap::new(),
             control_seq: 0,
             controls: HashMap::new(),
+            bridge_failed: None,
             initialized: false,
             limit: None,
             auth_failed: false,
@@ -2353,6 +2358,9 @@ impl Driver for ClaudeDriver {
             .map(Effect::event)
             .collect();
         self.streams.clear();
+        if let Some(notice) = self.remote_control_unanswered() {
+            out.push(notice);
+        }
         self.controls.clear();
         let reason = match exit_code {
             Some(code) => format!("Claude Code exited with code {code}"),
