@@ -314,6 +314,10 @@ pub enum ItemBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         summary: Option<String>,
+        /// What started it and what it freed, as far as the agent says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        stats: Option<CompactionStats>,
     },
     /// Work handed to another agent. Its own items name this one in
     /// `parent_item_id`.
@@ -1047,6 +1051,39 @@ pub struct Cost {
     pub currency: String,
 }
 
+/// One compaction's facts, as the agent reports them (Claude
+/// `compact_metadata`). Every field is absent when the agent does not say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CompactionStats {
+    /// Whether the agent compacted by itself or was asked to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub trigger: Option<CompactionTrigger>,
+    /// Tokens in the context before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub tokens_before: Option<u64>,
+    /// Tokens in the context after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub tokens_after: Option<u64>,
+    /// How long it took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTrigger {
+    /// The agent compacted by itself as the context filled.
+    Auto,
+    /// Someone asked for it (`/compact`, Compact now).
+    Manual,
+}
+
 /// Tokens used, how full the context is, and what it cost.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1067,6 +1104,12 @@ pub struct Usage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
     pub context_window: Option<u64>,
+    /// The tokens in the context at which the agent compacts by itself, as
+    /// the agent reports it (Claude `autoCompactThreshold`). Absent when the
+    /// agent does not say or auto-compaction is off: never estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub compact_at: Option<u64>,
     /// What the session has cost so far, only when the agent reports cost
     /// (`Capabilities::cost`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

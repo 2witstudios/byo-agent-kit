@@ -17,13 +17,13 @@ use super::driver::{
     GoalCommand, Turns, content_text, pretty, replace_diff, scoped, slash_command, str_at,
 };
 use super::{
-    Account, Capabilities, CommandKind, Cost, Decision, Driver, DriverError, DriverKind, Effect,
-    Event, FailureKind, FileChange, FileChangeKind, Hunk, Item, ItemBody, ItemStatus, McpServer,
-    McpServerStatus, ModeOption, ModelOption, NoticeLevel, OpenOptions, OptionKind, PermissionMode,
-    PlanEntry, PlanStatus, Question, QuestionOption, QueueState, QueuedMessage, RateLimit,
-    RateLimitStatus, RequestKind, RequestOption, RequestStatus, RuntimeRequest, SendIds,
-    SessionCommand, SessionInfo, SessionInfoUpdate, Thread, TokenCounts, ToolCategory, TurnStatus,
-    Usage, UserMessage, WebResult,
+    Account, Capabilities, CommandKind, CompactionStats, CompactionTrigger, Cost, Decision, Driver,
+    DriverError, DriverKind, Effect, Event, FailureKind, FileChange, FileChangeKind, Hunk, Item,
+    ItemBody, ItemStatus, McpServer, McpServerStatus, ModeOption, ModelOption, NoticeLevel,
+    OpenOptions, OptionKind, PermissionMode, PlanEntry, PlanStatus, Question, QuestionOption,
+    QueueState, QueuedMessage, RateLimit, RateLimitStatus, RequestKind, RequestOption,
+    RequestStatus, RuntimeRequest, SendIds, SessionCommand, SessionInfo, SessionInfoUpdate, Thread,
+    TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage, WebResult,
 };
 
 const ALLOW: &str = "allow";
@@ -149,6 +149,13 @@ pub struct ClaudeDriver {
     total: Option<TokenCounts>,
     context_used: u64,
     context_window: Option<u64>,
+    /// Where Claude compacts by itself (`get_context_usage`
+    /// `autoCompactThreshold`); `None` when it has not said or auto-compact
+    /// is off.
+    compact_at: Option<u64>,
+    /// The model and window `compact_at` was last asked for: a change asks
+    /// again, since the threshold follows both.
+    compact_asked: Option<(Option<String>, Option<u64>)>,
     cost: Option<Cost>,
     /// Subagent items by the native ID of the tool call that started them.
     subagents: HashMap<String, Item>,
@@ -207,6 +214,8 @@ impl ClaudeDriver {
             total: None,
             context_used: 0,
             context_window: None,
+            compact_at: None,
+            compact_asked: None,
             cost: None,
             subagents: HashMap::new(),
             tasks: HashMap::new(),
@@ -731,6 +740,7 @@ impl ClaudeDriver {
             last: self.last_call,
             context_used: self.context_used,
             context_window: self.context_window,
+            compact_at: self.compact_at,
             cost: self.cost.clone(),
         }
     }
@@ -801,6 +811,7 @@ impl ClaudeDriver {
         };
         self.publish(update, out);
         out.push(self.read_settings());
+        self.refresh_compact_at(out);
     }
 
     /// `system/init`, sent on every turn (`claude-startup:22`).
@@ -871,6 +882,38 @@ impl ClaudeDriver {
             ..self.parity_frame(frame)
         };
         self.publish(update, out);
+        self.refresh_compact_at(out);
+    }
+
+    /// Ask Claude where it compacts (`get_context_usage`) once the session is
+    /// initialized, and again whenever the model or its window changes.
+    fn refresh_compact_at(&mut self, out: &mut Vec<Effect>) {
+        if !self.initialized {
+            return;
+        }
+        let key = (self.model_resolved.clone(), self.context_window);
+        if self.compact_asked.as_ref() == Some(&key) {
+            return;
+        }
+        self.compact_asked = Some(key);
+        out.push(self.ask_compact_at());
+    }
+
+    /// `get_context_usage`'s `isAutoCompactEnabled` and `autoCompactThreshold`
+    /// (`claude-startup:35`): publishes a changed compaction point.
+    fn compact_at_reported(&mut self, reply: &Value, out: &mut Vec<Effect>) {
+        let compact_at = match reply["isAutoCompactEnabled"].as_bool() {
+            Some(false) => None,
+            _ => reply["autoCompactThreshold"].as_u64().filter(|at| *at > 0),
+        };
+        if compact_at != self.compact_at {
+            self.compact_at = compact_at;
+            let update = SessionInfoUpdate {
+                usage: Some(self.usage()),
+                ..Default::default()
+            };
+            self.publish(update, out);
+        }
     }
 
     fn set_queue_controls(&mut self, steer: bool, native_follow_up: bool, out: &mut Vec<Effect>) {
@@ -1321,8 +1364,13 @@ impl ClaudeDriver {
         if frame["isSynthetic"].as_bool() == Some(true)
             && let Some(mut item) = self.compaction.take()
         {
+            let stats = match item.body {
+                ItemBody::Compaction { stats, .. } => stats,
+                _ => None,
+            };
             item.body = ItemBody::Compaction {
                 summary: Some(text.to_owned()),
+                stats,
             };
             out.push(Effect::event(Event::Item { item }));
             return;
@@ -1509,7 +1557,10 @@ impl ClaudeDriver {
             self.id(&native),
             self.turn(),
             ItemStatus::Completed,
-            ItemBody::Compaction { summary: None },
+            ItemBody::Compaction {
+                summary: None,
+                stats: compaction_stats(&frame["compact_metadata"]),
+            },
         );
         item.ended_at_ms = written_at(frame);
         out.push(Effect::event(Event::Item { item: item.clone() }));
@@ -1827,6 +1878,7 @@ impl ClaudeDriver {
         }
         let update = self.parity_frame(frame);
         self.publish(update, out);
+        self.refresh_compact_at(out);
 
         // Send now can interrupt Claude without an explicit stop request.
         let steered = self
@@ -2882,3 +2934,19 @@ mod remote;
 pub mod sessions;
 #[cfg(test)]
 mod tests;
+
+/// `compact_boundary.compact_metadata` (`claude-controls:216`): what started
+/// the compaction, tokens before and after, and how long it took.
+fn compaction_stats(meta: &Value) -> Option<CompactionStats> {
+    let stats = CompactionStats {
+        trigger: match meta["trigger"].as_str() {
+            Some("auto") => Some(CompactionTrigger::Auto),
+            Some("manual") => Some(CompactionTrigger::Manual),
+            _ => None,
+        },
+        tokens_before: meta["pre_tokens"].as_u64(),
+        tokens_after: meta["post_tokens"].as_u64(),
+        duration_ms: meta["duration_ms"].as_u64(),
+    };
+    (stats != CompactionStats::default()).then_some(stats)
+}

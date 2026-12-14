@@ -2540,7 +2540,7 @@ fn compaction_item<'a>(
 ) -> (&'a crate::conversation::Item, Option<&'a str>) {
     let item = item(h, id);
     match &item.body {
-        ItemBody::Compaction { summary } => (item, summary.as_deref()),
+        ItemBody::Compaction { summary, .. } => (item, summary.as_deref()),
         other => panic!("not a compaction: {other:?}"),
     }
 }

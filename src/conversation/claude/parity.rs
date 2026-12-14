@@ -121,6 +121,8 @@ pub(super) enum Ask {
     Title,
     /// `mcp_status` after an MCP action.
     McpStatus,
+    /// `get_context_usage` for where Claude compacts by itself.
+    CompactAt,
     Action(ActionToken, ActionAsk),
 }
 
@@ -497,6 +499,10 @@ impl ClaudeDriver {
         }))
     }
 
+    pub(super) fn ask_compact_at(&mut self) -> Effect {
+        self.ask("get_context_usage", json!({}), Ask::CompactAt)
+    }
+
     pub(super) fn read_settings(&mut self) -> Effect {
         self.ask("get_settings", json!({}), Ask::Settings)
     }
@@ -710,7 +716,8 @@ impl ClaudeDriver {
                 };
                 self.publish(update, out);
             }
-            Ask::Settings | Ask::Title | Ask::McpStatus => {}
+            Ask::CompactAt if ok => self.compact_at_reported(reply, out),
+            Ask::Settings | Ask::Title | Ask::McpStatus | Ask::CompactAt => {}
             Ask::Action(token, action) => {
                 let files_restored = files_restored(&action);
                 let mut result = if ok {
@@ -790,6 +797,7 @@ impl ClaudeDriver {
             }
             ActionAsk::StopTask => done,
             ActionAsk::ContextBreakdown => {
+                self.compact_at_reported(reply, out);
                 let categories = reply["categories"]
                     .as_array()
                     .into_iter()

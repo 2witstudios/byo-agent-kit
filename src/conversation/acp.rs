@@ -1250,7 +1250,10 @@ impl AcpDriver {
                 scoped(&self.options.id_scope, &id),
                 self.turn(),
                 status,
-                ItemBody::Compaction { summary: None },
+                ItemBody::Compaction {
+                    summary: None,
+                    stats: None,
+                },
             ),
         }));
     }
@@ -1333,7 +1336,10 @@ impl AcpDriver {
                 scoped(&self.options.id_scope, &format!("compaction:{native}")),
                 self.turn(),
                 status,
-                ItemBody::Compaction { summary },
+                ItemBody::Compaction {
+                    summary,
+                    stats: None,
+                },
             ),
         })
     }

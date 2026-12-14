@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Usage::compact_at`: the tokens in the context at which the agent compacts by itself, as the agent reports it. Claude Code reports it (`get_context_usage`'s `autoCompactThreshold`, asked for once the session starts and again when the model or its window changes); it is absent while Claude's auto-compact is off. Codex and ACP agents do not report one, so it stays absent for them rather than estimated.
+- `ItemBody::Compaction::stats` (`CompactionStats`): what started a compaction (`CompactionTrigger::Auto` or `Manual`), tokens before and after, and how long it took. Claude Code reports all four in `compact_boundary`. Code that builds a compaction with a struct literal needs `stats: None`; a pattern without `..` needs it too.
+
 ## [0.1.0-alpha.5] · 2026-12-14
 
 ### Added

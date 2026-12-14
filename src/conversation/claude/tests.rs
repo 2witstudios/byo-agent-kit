@@ -125,14 +125,7 @@ impl Live {
                     if frame["type"] == "user" && frame.get("priority").is_none() {
                         frame.as_object_mut().unwrap().remove("uuid");
                     }
-                    // Settings read-backs and the AI title, which the
-                    // recorded client did not ask for (`parity_tests`).
-                    if frame["type"] == "control_request"
-                        && matches!(
-                            frame["request"]["subtype"].as_str(),
-                            Some("get_settings" | "generate_session_title")
-                        )
-                    {
+                    if housekeeping(&frame) {
                         self.housekeeping.push(frame);
                         continue;
                     }
@@ -386,11 +379,13 @@ fn writes(effects: &[Effect]) -> Vec<&Value> {
         .collect()
 }
 
+/// Settings read-backs, the AI title and the compaction point, which the
+/// recorded client did not ask for (`parity_tests`).
 fn housekeeping(frame: &Value) -> bool {
     frame["type"] == "control_request"
         && matches!(
             frame["request"]["subtype"].as_str(),
-            Some("get_settings" | "generate_session_title")
+            Some("get_settings" | "generate_session_title" | "get_context_usage")
         )
 }
 
@@ -671,6 +666,85 @@ fn given_the_initialize_reply_should_hold_session_info_before_any_message() {
     );
 }
 
+/// The driver's own `get_context_usage` asks among `effects`.
+fn compact_at_asks(effects: &[Effect]) -> Vec<String> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Write(frame) if frame["request"]["subtype"] == "get_context_usage" => {
+                Some(frame["request_id"].as_str().unwrap().to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn context_usage_reply(id: &str, enabled: bool, threshold: u64) -> Value {
+    json!({"type": "control_response", "response": {"subtype": "success", "request_id": id,
+        "response": {"categories": [], "totalTokens": 40_000, "maxTokens": 1_000_000,
+            "isAutoCompactEnabled": enabled, "autoCompactThreshold": threshold}}})
+}
+
+#[test]
+fn given_the_initialize_reply_should_ask_where_claude_compacts_and_publish_it() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let asks = compact_at_asks(&driver.handle(&frame(STARTUP, 10)));
+    assert_eq!(asks.len(), 1, "asked once the session is initialized");
+
+    // when
+    let events = effect_events(driver.handle(&context_usage_reply(&asks[0], true, 967_000)));
+
+    // then
+    let usage = session_updates(&events)
+        .iter()
+        .find_map(|u| u.usage.clone())
+        .unwrap();
+    assert_eq!(usage.compact_at, Some(967_000));
+}
+
+#[test]
+fn given_auto_compact_off_should_report_no_compaction_point() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let asks = compact_at_asks(&driver.handle(&frame(STARTUP, 10)));
+    driver.handle(&context_usage_reply(&asks[0], true, 967_000));
+
+    // when: asked again after init names the model, and auto-compact is off
+    let asks = compact_at_asks(&driver.handle(&frame(STARTUP, 22)));
+    let events = effect_events(driver.handle(&context_usage_reply(&asks[0], false, 967_000)));
+
+    // then
+    let usage = session_updates(&events)
+        .iter()
+        .find_map(|u| u.usage.clone())
+        .unwrap();
+    assert_eq!(
+        usage.compact_at, None,
+        "never a point while auto-compact is off"
+    );
+}
+
+#[test]
+fn given_the_same_model_and_window_should_not_ask_again() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let first = compact_at_asks(&driver.handle(&frame(STARTUP, 10)));
+
+    // when: init on a later turn with the model the session started on
+    let init = frame(STARTUP, 22);
+    let after_first_init = compact_at_asks(&driver.handle(&init));
+    let after_second_init = compact_at_asks(&driver.handle(&init));
+
+    // then: a changed model asks once; the same one never again
+    assert_eq!(first.len(), 1);
+    assert_eq!(after_first_init.len(), 1, "init named the model");
+    assert!(after_second_init.is_empty());
+}
+
 #[test]
 fn given_system_init_on_every_turn_should_merge_it_and_not_repeat_what_did_not_change() {
     // when
@@ -904,8 +978,21 @@ fn given_a_compact_request_should_send_claudes_own_command_as_a_turn_and_show_a_
         .unwrap();
     assert!(matches!(
         &compaction.body,
-        ItemBody::Compaction { summary: Some(s) } if s.starts_with("This session is being continued")
+        ItemBody::Compaction { summary: Some(s), .. } if s.starts_with("This session is being continued")
     ));
+    let ItemBody::Compaction { stats, .. } = &compaction.body else {
+        unreachable!()
+    };
+    assert_eq!(
+        stats.as_ref(),
+        Some(&CompactionStats {
+            trigger: Some(CompactionTrigger::Manual),
+            tokens_before: Some(38_596),
+            tokens_after: Some(13_557),
+            duration_ms: Some(5_339),
+        }),
+        "compact_metadata, kept with the summary"
+    );
     let usage = session_updates(&shown)
         .iter()
         .rev()

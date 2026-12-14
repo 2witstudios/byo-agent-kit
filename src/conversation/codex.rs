@@ -4224,6 +4224,10 @@ fn usage(token_usage: &Value) -> Usage {
         last: last.is_object().then(|| token_counts(last)),
         context_used,
         context_window: token_usage["modelContextWindow"].as_u64(),
+        // Codex's app-server does not report where it compacts: the limit
+        // follows the model's full window, its config and scope, none of
+        // which it sends, so it is left unknown rather than estimated.
+        compact_at: None,
         cost: None,
     }
 }
@@ -4863,7 +4867,10 @@ fn item(scope: &str, native: &Value, completed: bool, turn_id: Option<String>) -
                 revised_prompt: non_empty("revisedPrompt").map(str::to_owned),
             }
         }
-        "contextCompaction" => ItemBody::Compaction { summary: None },
+        "contextCompaction" => ItemBody::Compaction {
+            summary: None,
+            stats: None,
+        },
         // The banners Codex's TUI shows; the review itself is the reply.
         "enteredReviewMode" => ItemBody::Notice {
             level: NoticeLevel::Info,

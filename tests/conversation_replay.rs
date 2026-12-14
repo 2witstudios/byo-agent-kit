@@ -91,7 +91,9 @@ impl Replay {
                         if frame["type"] == "control_request"
                             && matches!(
                                 frame["request"]["subtype"].as_str(),
-                                Some("get_settings" | "generate_session_title")
+                                Some(
+                                    "get_settings" | "generate_session_title" | "get_context_usage"
+                                )
                             )
                         {
                             self.writes.push(frame);

@@ -1730,6 +1730,11 @@ fn given_a_context_breakdown_request_should_answer_with_claudes_categories() {
     );
     assert_eq!(Some(*total), reply["totalTokens"].as_u64());
     assert_eq!(*window, reply["maxTokens"].as_u64());
+    assert_eq!(
+        replay.snapshot().session.usage.as_ref().unwrap().compact_at,
+        reply["autoCompactThreshold"].as_u64(),
+        "the breakdown also says where Claude compacts"
+    );
 }
 
 // ----- CL-C: subagent progress (see `tests.rs`, `claude-tools`)
