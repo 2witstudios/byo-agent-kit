@@ -209,6 +209,9 @@ pub(super) struct Parity {
     task_facts: HashMap<String, (Option<i64>, Option<String>)>,
     pub asks: HashMap<String, Ask>,
     seq: u64,
+    /// The driver's own `get_context_usage` asks, numbered apart from `seq` so
+    /// they never shift the IDs of the requests a client makes.
+    compact_at_seq: u64,
     /// Messages handed to Claude that rewind and fork can go back to. One
     /// rewound away or older than the transcript keeps is dropped.
     sent: HashMap<String, Sent>,
@@ -500,7 +503,14 @@ impl ClaudeDriver {
     }
 
     pub(super) fn ask_compact_at(&mut self) -> Effect {
-        self.ask("get_context_usage", json!({}), Ask::CompactAt)
+        self.parity.compact_at_seq += 1;
+        let id = format!("pu-compact-at-{}", self.parity.compact_at_seq);
+        self.parity.asks.insert(id.clone(), Ask::CompactAt);
+        Effect::Write(json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {"subtype": "get_context_usage"},
+        }))
     }
 
     pub(super) fn read_settings(&mut self) -> Effect {
