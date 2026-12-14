@@ -1415,6 +1415,7 @@ fn given_attributed_prompts_should_pass_model_context_without_changing_native_sl
             id: Some("ag-42".into()),
             name: Some("Builder".into()),
             worktree_id: Some("wt-42".into()),
+            machine: None,
         };
         h.send(UserMessage {
             text: text.into(),

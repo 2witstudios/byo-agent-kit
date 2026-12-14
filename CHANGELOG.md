@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Sender::machine` and `SenderSource::MeshPeer`, for a message sent from another computer: `machine` names that computer, filled in by the receiving side from the caller's verified identity, and the agent `id` the caller gave is informational. Both are optional on the wire; a sender without `machine` reads and writes exactly as before. Code that builds a `Sender` with a struct literal needs `machine: None`.
+
 ## [0.1.0-alpha.4] · 2026-12-07
 
 ### Fixed

@@ -1468,6 +1468,7 @@ fn given_a_listed_slash_skill_should_keep_literal_history_and_send_native_skill_
             id: Some("ag-sender".into()),
             name: Some("Builder".into()),
             worktree_id: None,
+            machine: None,
         }),
         ..Default::default()
     });
