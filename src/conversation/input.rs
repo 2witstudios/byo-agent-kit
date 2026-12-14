@@ -41,6 +41,14 @@ pub struct Sender {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub worktree_id: Option<String>,
+    /// The computer the message came from, for a message sent from another
+    /// computer ([`SenderSource::MeshPeer`]). The receiving computer fills
+    /// it from the caller's verified identity, never from the message
+    /// itself; `id` and `name` are then what the caller claimed. Absent on
+    /// a message from this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +60,10 @@ pub enum SenderSource {
     Cli,
     Ui,
     Trigger,
+    /// Sent from another computer. `machine` names that computer; the
+    /// agent `id` it gives is informational, since only the computer is
+    /// verified.
+    MeshPeer,
 }
 
 impl Sender {
@@ -61,6 +73,7 @@ impl Sender {
             id: None,
             name: None,
             worktree_id: None,
+            machine: None,
         }
     }
 }
@@ -112,6 +125,55 @@ pub struct Mention {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_sender_from_before_machine_should_read_and_write_the_same_shape() {
+        // given: a sender as an older version writes it
+        let old = r#"{"source":"managed_agent","id":"ag-1","name":"Builder","worktree_id":"wt-1"}"#;
+
+        // when
+        let sender: Sender = serde_json::from_str(old).unwrap();
+
+        // then: no machine, and it writes back byte for byte
+        assert_eq!(sender.machine, None);
+        assert_eq!(serde_json::to_string(&sender).unwrap(), old);
+        assert_eq!(
+            serde_json::to_string(&Sender::from_source(SenderSource::Cli)).unwrap(),
+            r#"{"source":"cli"}"#
+        );
+    }
+
+    #[test]
+    fn given_a_sender_from_another_computer_should_round_trip_its_machine() {
+        // given
+        let sender = Sender {
+            source: SenderSource::MeshPeer,
+            id: Some("ag-1".into()),
+            name: None,
+            worktree_id: None,
+            machine: Some("m-mini".into()),
+        };
+
+        // when
+        let json = serde_json::to_string(&sender).unwrap();
+
+        // then
+        assert_eq!(
+            json,
+            r#"{"source":"mesh_peer","id":"ag-1","machine":"m-mini"}"#
+        );
+        assert_eq!(serde_json::from_str::<Sender>(&json).unwrap(), sender);
+        let message = UserMessage {
+            sender: Some(sender),
+            ..Default::default()
+        };
+        assert_eq!(
+            message.sender_context().unwrap(),
+            format!(
+                r#"{SENDER_CONTEXT_PREFIX}{{"id":"ag-1","machine":"m-mini","source":"mesh_peer"}}"#
+            )
+        );
+    }
 
     #[test]
     fn given_a_message_with_attachments_and_mentions_should_round_trip_through_json() {

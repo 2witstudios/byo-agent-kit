@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.0-alpha.5] · 2026-12-14
+
+### Added
+
+- `Sender::machine` and `SenderSource::MeshPeer`, for a message sent from another computer: `machine` names that computer, filled in by the receiving side from the caller's verified identity, and the agent `id` the caller gave is informational. Both are optional on the wire; a sender without `machine` reads and writes exactly as before. Code that builds a `Sender` with a struct literal needs `machine: None`.
+
 ## [0.1.0-alpha.4] · 2026-12-07
 
 ### Fixed
@@ -137,6 +143,7 @@
 - Embed a native ACP agent in a Rust application through the driver and shared conversation types.
 - Open existing native sessions by ID and working directory, with support for history replay, permission requests, and optional agent controls.
 
+[0.1.0-alpha.5]: https://github.com/2witstudios/byo-agent-kit/releases/tag/v0.1.0-alpha.5
 [0.1.0-alpha.4]: https://github.com/2witstudios/byo-agent-kit/releases/tag/v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/2witstudios/byo-agent-kit/releases/tag/v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/2witstudios/byo-agent-kit/releases/tag/v0.1.0-alpha.2
