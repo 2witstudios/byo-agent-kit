@@ -121,6 +121,8 @@ pub(super) enum Ask {
     Title,
     /// `mcp_status` after an MCP action.
     McpStatus,
+    /// `get_context_usage` for where Claude compacts by itself.
+    CompactAt,
     Action(ActionToken, ActionAsk),
 }
 
@@ -207,6 +209,9 @@ pub(super) struct Parity {
     task_facts: HashMap<String, (Option<i64>, Option<String>)>,
     pub asks: HashMap<String, Ask>,
     seq: u64,
+    /// The driver's own `get_context_usage` asks, numbered apart from `seq` so
+    /// they never shift the IDs of the requests a client makes.
+    compact_at_seq: u64,
     /// Messages handed to Claude that rewind and fork can go back to. One
     /// rewound away or older than the transcript keeps is dropped.
     sent: HashMap<String, Sent>,
@@ -497,6 +502,17 @@ impl ClaudeDriver {
         }))
     }
 
+    pub(super) fn ask_compact_at(&mut self) -> Effect {
+        self.parity.compact_at_seq += 1;
+        let id = format!("pu-compact-at-{}", self.parity.compact_at_seq);
+        self.parity.asks.insert(id.clone(), Ask::CompactAt);
+        Effect::Write(json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {"subtype": "get_context_usage"},
+        }))
+    }
+
     pub(super) fn read_settings(&mut self) -> Effect {
         self.ask("get_settings", json!({}), Ask::Settings)
     }
@@ -710,7 +726,14 @@ impl ClaudeDriver {
                 };
                 self.publish(update, out);
             }
-            Ask::Settings | Ask::Title | Ask::McpStatus => {}
+            // Only the latest ask's reply: an earlier one answers for a model
+            // or window that no longer applies.
+            Ask::CompactAt
+                if ok && id == format!("pu-compact-at-{}", self.parity.compact_at_seq) =>
+            {
+                self.compact_at_reported(reply, out)
+            }
+            Ask::Settings | Ask::Title | Ask::McpStatus | Ask::CompactAt => {}
             Ask::Action(token, action) => {
                 let files_restored = files_restored(&action);
                 let mut result = if ok {
@@ -790,6 +813,7 @@ impl ClaudeDriver {
             }
             ActionAsk::StopTask => done,
             ActionAsk::ContextBreakdown => {
+                self.compact_at_reported(reply, out);
                 let categories = reply["categories"]
                     .as_array()
                     .into_iter()

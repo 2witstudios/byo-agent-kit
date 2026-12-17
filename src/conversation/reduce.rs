@@ -1126,7 +1126,13 @@ mod tests {
                     results: vec![],
                 },
             ),
-            ("c", ItemBody::Compaction { summary: None }),
+            (
+                "c",
+                ItemBody::Compaction {
+                    summary: None,
+                    stats: None,
+                },
+            ),
             (
                 "s",
                 ItemBody::Subagent {

@@ -1703,7 +1703,13 @@ fn given_a_background_shell_should_list_it_stop_it_and_drop_it() {
 
 #[test]
 fn given_a_context_breakdown_request_should_answer_with_claudes_categories() {
-    let replay = Replay::play(BACKGROUND);
+    let mut replay = Replay::new(BACKGROUND, options());
+    // Up to and including the breakdown's reply (line 57).
+    for _ in 0..=57 {
+        replay.step();
+    }
+    let compact_at_after_breakdown = replay.snapshot().session.usage.as_ref().unwrap().compact_at;
+    let replay = replay.finish();
     let outcomes = replay.outcomes("get_context_usage");
     let [
         Outcome::Answered(Ok(ActionReply::Result(ActionResult::ContextBreakdown {
@@ -1730,6 +1736,16 @@ fn given_a_context_breakdown_request_should_answer_with_claudes_categories() {
     );
     assert_eq!(Some(*total), reply["totalTokens"].as_u64());
     assert_eq!(*window, reply["maxTokens"].as_u64());
+    assert_eq!(
+        compact_at_after_breakdown,
+        reply["autoCompactThreshold"].as_u64(),
+        "the breakdown also says where Claude compacts"
+    );
+    assert_eq!(
+        replay.snapshot().session.usage.as_ref().unwrap().compact_at,
+        None,
+        "the switch to another model withdraws the old point"
+    );
 }
 
 // ----- CL-C: subagent progress (see `tests.rs`, `claude-tools`)
