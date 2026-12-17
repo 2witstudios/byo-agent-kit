@@ -713,18 +713,55 @@ fn given_auto_compact_off_should_report_no_compaction_point() {
     driver.handle(&context_usage_reply(&asks[0], true, 967_000));
 
     // when: asked again after init names the model, and auto-compact is off
-    let asks = compact_at_asks(&driver.handle(&frame(STARTUP, 22)));
-    let events = effect_events(driver.handle(&context_usage_reply(&asks[0], false, 967_000)));
+    let effects = driver.handle(&frame(STARTUP, 22));
+    let asks = compact_at_asks(&effects);
+    let mut events = effect_events(effects);
+    events.extend(effect_events(
+        driver.handle(&context_usage_reply(&asks[0], false, 967_000)),
+    ));
 
     // then
     let usage = session_updates(&events)
         .iter()
+        .rev()
         .find_map(|u| u.usage.clone())
         .unwrap();
     assert_eq!(
         usage.compact_at, None,
         "never a point while auto-compact is off"
     );
+}
+
+#[test]
+fn given_a_changed_model_should_withdraw_the_old_compaction_point_until_the_new_one_is_reported() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let first = compact_at_asks(&driver.handle(&frame(STARTUP, 10)));
+    driver.handle(&context_usage_reply(&first[0], true, 967_000));
+
+    // when: init names the model, so the point is asked again
+    let effects = driver.handle(&frame(STARTUP, 22));
+    let second = compact_at_asks(&effects);
+    let withdrawn = session_updates(&effect_events(effects))
+        .iter()
+        .find_map(|u| u.usage.clone())
+        .unwrap();
+    let stale = effect_events(driver.handle(&context_usage_reply(&first[0], true, 967_000)));
+    let fresh = effect_events(driver.handle(&context_usage_reply(&second[0], true, 155_000)));
+
+    // then
+    assert_eq!(second.len(), 1);
+    assert_eq!(withdrawn.compact_at, None, "the old point is withdrawn");
+    assert!(
+        session_updates(&stale).iter().all(|u| u.usage.is_none()),
+        "an earlier ask's reply is not applied"
+    );
+    let usage = session_updates(&fresh)
+        .iter()
+        .find_map(|u| u.usage.clone())
+        .unwrap();
+    assert_eq!(usage.compact_at, Some(155_000));
 }
 
 #[test]

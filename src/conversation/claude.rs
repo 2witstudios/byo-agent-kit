@@ -895,6 +895,15 @@ impl ClaudeDriver {
         if self.compact_asked.as_ref() == Some(&key) {
             return;
         }
+        // The old point belonged to the old model or window: withdraw it
+        // until Claude reports the new one.
+        if self.compact_asked.is_some() && self.compact_at.take().is_some() {
+            let update = SessionInfoUpdate {
+                usage: Some(self.usage()),
+                ..Default::default()
+            };
+            self.publish(update, out);
+        }
         self.compact_asked = Some(key);
         out.push(self.ask_compact_at());
     }

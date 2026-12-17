@@ -726,7 +726,13 @@ impl ClaudeDriver {
                 };
                 self.publish(update, out);
             }
-            Ask::CompactAt if ok => self.compact_at_reported(reply, out),
+            // Only the latest ask's reply: an earlier one answers for a model
+            // or window that no longer applies.
+            Ask::CompactAt
+                if ok && id == format!("pu-compact-at-{}", self.parity.compact_at_seq) =>
+            {
+                self.compact_at_reported(reply, out)
+            }
             Ask::Settings | Ask::Title | Ask::McpStatus | Ask::CompactAt => {}
             Ask::Action(token, action) => {
                 let files_restored = files_restored(&action);
