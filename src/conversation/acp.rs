@@ -1,8 +1,11 @@
 //! Any agent that speaks the Agent Client Protocol (ACP): JSON-RPC 2.0 as
-//! newline-delimited JSON over stdio. OpenCode (`opencode acp`), Gemini
-//! (`gemini --experimental-acp`), Cursor and others work through this one
-//! driver with no agent-specific code. The agent's own option IDs are passed
-//! through unchanged and nothing it does not advertise is emulated.
+//! newline-delimited JSON over stdio. Every agent in [`AGENTS`](super::AGENTS)
+//! that speaks ACP works through this one driver. The agent's own option IDs
+//! are passed through unchanged and nothing it does not advertise is emulated.
+//!
+//! What agents add to the protocol is read where it is offered: OpenCode's
+//! child sessions and retries, Cursor's questions and plans, MiniMax's
+//! steering, Antigravity's questions.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -24,9 +27,10 @@ use super::{
     Activity, ActivityKind, Capabilities, CommandKind, Cost, Decision, Diagnostic,
     DiagnosticSeverity, Driver, DriverError, DriverKind, Effect, EffortOption, Event, FailureKind,
     FileChange, FileChangeKind, Item, ItemBody, ItemStatus, ModeOption, ModelOption, NoticeLevel,
-    OpenOptions, OptionKind, PermissionMode, PlanEntry, PlanStatus, RequestKind, RequestOption,
-    RequestStatus, RuntimeRequest, SendIds, SessionCommand, SessionInfoUpdate, SubagentProgress,
-    Thread, TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage,
+    OpenOptions, OptionKind, PermissionMode, PlanEntry, PlanStatus, Question, QuestionOption,
+    RequestKind, RequestOption, RequestStatus, RuntimeRequest, SendIds, SessionCommand,
+    SessionInfoUpdate, SessionSetting, SettingApplies, SettingChoice, SettingKind,
+    SubagentProgress, Thread, TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage,
     action::{ActionReply, ActionToken, ConversationAction, SessionOrigin},
 };
 
@@ -63,8 +67,31 @@ const OPEN_RETRIES: u8 = 6;
 /// is not looked up for ever.
 const TITLE_LOOKUPS: u64 = 6;
 
+/// Sign-in methods that only pick up what an earlier sign-in saved, so they
+/// can be used without a person: Cursor, Grok (saved login, `XAI_API_KEY`)
+/// and Qoder. Others may open a browser or want a terminal.
+const SAVED_SIGN_INS: [&str; 4] = [
+    "cursor_login",
+    "cached_token",
+    "xai.api_key",
+    "qodercli-login",
+];
+/// Antigravity's Google sign-in. It uses the saved one, or opens a browser.
+const ANTIGRAVITY_SIGN_IN: &str = "oauth-personal";
+
+/// MiniMax Code's extension list, and its request that adds a message to the
+/// running turn: `{sessionId, text, clientRequestId?}`, answered
+/// `{turnId, mode: "steered"}` or an error saying nothing was queued.
+const MINIMAX_EXTENSIONS: &str = "minimax-code/extensions";
+const MINIMAX_STEER: &str = "mcode/session/steer";
+
+/// The question ID of a permission request that is really a question.
+const ANSWER: &str = "answer";
+
 enum Call {
     Initialize,
+    /// `authenticate`, sent when a session was refused for want of it.
+    SignIn,
     /// The host's `session/list`. `also` is the folder as given, listed next
     /// when it differs from the canonical one; `found` holds what the
     /// listing so far returned. `as_given` is that second folder while it
@@ -97,6 +124,10 @@ enum Call {
         setting: Setting,
         legacy_value: Option<String>,
         startup_plan: bool,
+    },
+    /// One of the agent's own options ([`SessionInfoUpdate::settings`]).
+    Option {
+        label: String,
     },
 }
 
@@ -170,11 +201,50 @@ struct OpenMessage {
     parent: Option<String>,
 }
 
+/// How a request is answered.
+enum Asked {
+    /// With the option picked. `cancel_option` is one this driver added.
+    Permission {
+        cancel_option: Option<String>,
+    },
+    /// A question asked as a permission: each choice's label and option ID.
+    Choice(Vec<(String, String)>),
+    Form(Form),
+    /// `cursor/ask_question`.
+    CursorQuestions(Vec<CursorQuestion>),
+    /// `cursor/create_plan`.
+    CursorPlan,
+}
+
+struct CursorQuestion {
+    id: String,
+    /// Each choice's label and ID.
+    choices: Vec<(String, String)>,
+}
+
 struct Pending {
     rpc_id: Value,
     request: RuntimeRequest,
-    form: Option<Form>,
-    cancel_option: Option<String>,
+    asked: Asked,
+}
+
+impl Pending {
+    /// The answer that ends the request without one.
+    fn cancelled(&self) -> Value {
+        match self.asked {
+            Asked::Form(_) => json!({"action": "cancel"}),
+            _ => json!({"outcome": {"outcome": "cancelled"}}),
+        }
+    }
+}
+
+/// How the agent takes instructions of its own for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemPrompt {
+    /// ACP's `systemPrompt`.
+    Standard,
+    /// `_meta.antigravity.systemPrompt`.
+    Antigravity,
 }
 
 /// A state machine for an ACP agent connection.
@@ -186,6 +256,8 @@ pub struct AcpDriver {
     session_id: Option<String>,
     open_error: Option<String>,
     can_load: bool,
+    /// `sessionCapabilities.resume`: reopen without replaying the history.
+    can_resume: bool,
     can_list: bool,
     /// `sessionCapabilities.fork`: `session/fork` copies a whole session.
     can_fork: bool,
@@ -222,6 +294,17 @@ pub struct AcpDriver {
     /// Times opening the session was retried while the service started.
     open_retries: u8,
     auth_hint: String,
+    auth_methods: Vec<String>,
+    /// Signing in was tried, so a second refusal is final.
+    signed_in: bool,
+    system_prompt: Option<SystemPrompt>,
+    antigravity: bool,
+    /// The agent reports a model on opening that need not be the one it runs.
+    model_unsure: bool,
+    /// Options outside the model, mode and effort.
+    settings: Vec<SessionSetting>,
+    /// Cursor's to-do list, by ID: an update can hold only what changed.
+    todos: Vec<(String, PlanEntry)>,
     /// True while the agent replays an earlier session's history on load.
     replaying: bool,
     replay: Option<super::Conversation>,
@@ -237,6 +320,8 @@ pub struct AcpDriver {
     prompt_image: bool,
     prompt_embedded: bool,
     native_follow_up: bool,
+    /// Following up goes through [`MINIMAX_STEER`].
+    minimax_steer: bool,
     assistant_workspace_context: bool,
     model_control: Option<Control>,
     mode_control: Option<Control>,
@@ -293,6 +378,7 @@ impl AcpDriver {
             session_id: None,
             open_error: None,
             can_load: false,
+            can_resume: false,
             can_list: false,
             can_fork: false,
             title_lookups: 0,
@@ -314,6 +400,13 @@ impl AcpDriver {
             initialized: false,
             open_retries: 0,
             auth_hint: String::new(),
+            auth_methods: Vec::new(),
+            signed_in: false,
+            system_prompt: None,
+            antigravity: false,
+            model_unsure: false,
+            settings: Vec::new(),
+            todos: Vec::new(),
             replaying: false,
             replay: None,
             unsent: None,
@@ -322,6 +415,7 @@ impl AcpDriver {
             prompt_image: false,
             prompt_embedded: false,
             native_follow_up: false,
+            minimax_steer: false,
             assistant_workspace_context: false,
             model_control: None,
             mode_control: None,
@@ -448,7 +542,7 @@ impl AcpDriver {
         if self
             .calls
             .values()
-            .any(|call| matches!(call, Call::Setting { .. }))
+            .any(|call| matches!(call, Call::Setting { .. } | Call::Option { .. }))
         {
             return;
         }
@@ -942,11 +1036,7 @@ impl AcpDriver {
                             .iter()
                             .map(|e| PlanEntry {
                                 text: str_at(e, "content").to_owned(),
-                                status: match str_at(e, "status") {
-                                    "completed" => PlanStatus::Completed,
-                                    "in_progress" => PlanStatus::InProgress,
-                                    _ => PlanStatus::Pending,
-                                },
+                                status: plan_status(e),
                             })
                             .collect()
                     })
@@ -1423,6 +1513,7 @@ impl AcpDriver {
         let mut update = SessionInfoUpdate::default();
         let mut current_model = None;
         let mut saw_effort = false;
+        let mut settings = Vec::new();
         for option in options {
             let category = match str_at(option, "category") {
                 "" => str_at(option, "id"),
@@ -1432,7 +1523,10 @@ impl AcpDriver {
                 "model" => Setting::Model,
                 "mode" => Setting::Mode,
                 "thought_level" => Setting::Effort,
-                _ => continue,
+                _ => {
+                    settings.extend(agent_setting(option));
+                    continue;
+                }
             };
             let id = str_at(option, "id");
             if id.is_empty() {
@@ -1500,6 +1594,10 @@ impl AcpDriver {
             self.effort_control = None;
             self.efforts.clear();
             update.efforts = Some(Vec::new());
+        }
+        if settings != self.settings {
+            self.settings.clone_from(&settings);
+            update.settings = Some(settings);
         }
         if update != SessionInfoUpdate::default() {
             out.push(session(update));
@@ -1863,6 +1961,19 @@ impl AcpDriver {
 
     fn open_session(&mut self, out: &mut Vec<Effect>) {
         let mut params = json!({"cwd": self.options.cwd, "mcpServers": []});
+        if let (Some(channel), Some(note)) =
+            (self.system_prompt, &self.options.workspace_instructions)
+        {
+            match channel {
+                SystemPrompt::Standard => {
+                    params["systemPrompt"] =
+                        json!({"mode": "append", "content": [{"type": "text", "text": note}]});
+                }
+                SystemPrompt::Antigravity => {
+                    params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": note}}});
+                }
+            }
+        }
         if let Some(SessionOrigin::Fork {
             session_id,
             native_at,
@@ -1900,6 +2011,15 @@ impl AcpDriver {
                     ));
                 }
                 out.push(self.call(Call::OpenSession { loading: true }, "session/load", params));
+                return;
+            }
+            if self.can_resume && !self.options.import_history {
+                params["sessionId"] = session_id.into();
+                out.push(self.call(
+                    Call::OpenSession { loading: true },
+                    "session/resume",
+                    params,
+                ));
                 return;
             }
             if self.options.require_exact_resume {
@@ -1958,12 +2078,63 @@ impl AcpDriver {
         true
     }
 
+    /// Sign in when the agent refuses a session for want of it (-32000), and
+    /// open the session after. Tried once. Only the host's own choice, or a
+    /// method known to use a saved sign-in, is used: a session can open with
+    /// nobody there to finish a new one.
+    fn sign_in(&mut self, frame: &Value, out: &mut Vec<Effect>) -> bool {
+        let error = &frame["error"];
+        if self.signed_in
+            || !(error["code"].as_i64() == Some(-32000)
+                || str_at(error, "message").starts_with("Authentication required"))
+        {
+            return false;
+        }
+        let offered = |id: &str| self.auth_methods.iter().any(|method| method == id);
+        let method = match self.options.auth_method.as_deref() {
+            Some(chosen) => Some(chosen).filter(|id| offered(id)),
+            None => SAVED_SIGN_INS
+                .into_iter()
+                .find(|id| offered(id))
+                .or_else(|| {
+                    Some(ANTIGRAVITY_SIGN_IN)
+                        .filter(|id| self.antigravity && !self.options.restore_only && offered(id))
+                }),
+        };
+        let Some(method) = method.map(str::to_owned) else {
+            return false;
+        };
+        self.signed_in = true;
+        self.replay = None;
+        let mut params = json!({"methodId": method});
+        if matches!(method.as_str(), "cached_token" | "xai.api_key") {
+            params["_meta"] = json!({"headless": true});
+        }
+        if method == ANTIGRAVITY_SIGN_IN {
+            out.push(self.notice(
+                &scoped(&self.options.id_scope, "sign-in"),
+                NoticeLevel::Info,
+                "Signing in with Google. If your browser opens, finish there.".into(),
+            ));
+        }
+        out.push(self.call(Call::SignIn, "authenticate", params));
+        true
+    }
+
     /// The folder OpenCode lists this chat's session under: where a reopened
     /// session was found, else the canonical folder it was made in.
     fn list_cwd(&self) -> String {
         self.verified_resume_cwd
             .clone()
             .unwrap_or_else(|| self.options.cwd.clone())
+    }
+
+    fn sign_in_hint(&self) -> String {
+        if self.auth_hint.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", self.auth_hint)
+        }
     }
 
     fn response(&mut self, frame: &Value, out: &mut Vec<Effect>) {
@@ -2005,6 +2176,7 @@ impl AcpDriver {
                 let agent = &result["agentCapabilities"];
                 self.initialized = true;
                 self.can_load = agent["loadSession"].as_bool().unwrap_or(false);
+                self.can_resume = agent["sessionCapabilities"]["resume"].is_object();
                 self.can_list = agent["sessionCapabilities"]["list"].is_object();
                 self.can_fork = agent["sessionCapabilities"]["fork"].is_object();
                 self.can_delete = agent["sessionCapabilities"]["delete"].is_object();
@@ -2031,6 +2203,19 @@ impl AcpDriver {
                 self.claude_goal_storage = info["name"] == "@agentclientprotocol/claude-agent-acp"
                     && !self.goal_actions.is_empty();
                 self.opencode = info["name"] == "OpenCode";
+                let antigravity = &agent["_meta"]["antigravity"];
+                self.antigravity = antigravity.is_object()
+                    || str_at(info, "name")
+                        .to_ascii_lowercase()
+                        .contains("antigravity");
+                self.model_unsure = info["name"] == "Copilot";
+                self.system_prompt = if agent["sessionCapabilities"]["systemPrompt"].is_object() {
+                    Some(SystemPrompt::Standard)
+                } else if antigravity["systemPrompt"]["append"] == true {
+                    Some(SystemPrompt::Antigravity)
+                } else {
+                    None
+                };
                 self.opencode_goal_plugin = info["name"] == "OpenCode"
                     && info["version"]
                         .as_str()
@@ -2038,7 +2223,8 @@ impl AcpDriver {
                         .is_some_and(|version| {
                             version.as_slice() >= &[2, 3, 0] && version.first() == Some(&2)
                         });
-                self.assistant_workspace_context = self.prompt_embedded
+                self.assistant_workspace_context = self.system_prompt.is_none()
+                    && self.prompt_embedded
                     && info["name"].as_str() == Some("OpenCode")
                     && info["version"]
                         .as_str()
@@ -2053,6 +2239,13 @@ impl AcpDriver {
                         Some("OpenCode" | "openma-pi-acp" | "pi-acp")
                     )
                     && result["_meta"]["steering"]["supported"].as_bool() == Some(true);
+                self.minimax_steer = !self.options.require_exact_resume
+                    && [&result["_meta"], &agent["_meta"]].iter().any(|meta| {
+                        meta[MINIMAX_EXTENSIONS]["methods"]
+                            .as_array()
+                            .is_some_and(|methods| methods.iter().any(|m| m == MINIMAX_STEER))
+                    });
+                self.native_follow_up |= self.minimax_steer;
                 // Only now is it known what this agent can do.
                 self.report_capabilities(out);
                 self.auth_hint = result["authMethods"]
@@ -2060,6 +2253,21 @@ impl AcpDriver {
                     .and_then(|methods| methods.first())
                     .map(|m| str_at(m, "description").to_owned())
                     .unwrap_or_default();
+                self.auth_methods = result["authMethods"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|method| method["id"].as_str())
+                    .map(str::to_owned)
+                    .collect();
+                self.open_session(out);
+            }
+            Call::SignIn => {
+                if let Some(error) = error {
+                    let hint = self.sign_in_hint();
+                    self.open_failed(format!("The agent could not sign in: {error}{hint}"), out);
+                    return;
+                }
                 self.open_session(out);
             }
             Call::ListSessions {
@@ -2123,7 +2331,7 @@ impl AcpDriver {
             }
             Call::Fork => {
                 let id = str_at(result, "sessionId");
-                if self.retry_opening(frame, out) {
+                if self.retry_opening(frame, out) || self.sign_in(frame, out) {
                     return;
                 }
                 if let Some(error) = error {
@@ -2148,6 +2356,9 @@ impl AcpDriver {
                 remaining_pages,
                 cwd: listed,
             } => {
+                if self.sign_in(frame, out) {
+                    return;
+                }
                 let cwd = result["sessions"]
                     .as_array()
                     .into_iter()
@@ -2184,15 +2395,11 @@ impl AcpDriver {
             }
             Call::OpenSession { loading } => {
                 self.replaying = false;
-                if self.retry_opening(frame, out) {
+                if self.retry_opening(frame, out) || self.sign_in(frame, out) {
                     return;
                 }
                 if let Some(error) = error {
-                    let hint = if self.auth_hint.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", self.auth_hint)
-                    };
+                    let hint = self.sign_in_hint();
                     self.open_failed(
                         format!("The agent could not open a session: {error}{hint}"),
                         out,
@@ -2284,7 +2491,7 @@ impl AcpDriver {
                 // session was opening, before the first prompt.
                 let mut settings = std::mem::take(&mut self.held_settings);
                 if let Some(model) = self.options.model.clone()
-                    && model != model_now(result)
+                    && (self.model_unsure || model != model_now(result))
                     && !settings.iter().any(|(s, _)| *s == Setting::Model)
                 {
                     settings.insert(0, (Setting::Model, model));
@@ -2316,10 +2523,17 @@ impl AcpDriver {
                 self.pump(out);
             }
             Call::FollowUp { item } => {
-                let owned = error.is_none() && result["outcome"] == "injected";
+                let owned = error.is_none()
+                    && (result["outcome"] == "injected"
+                        || (self.minimax_steer && result["mode"] == "steered"));
                 let method_missing = frame.get("result").is_none()
                     && frame["error"]["code"].as_i64() == Some(-32601);
                 let fallback = method_missing
+                    || (self.minimax_steer
+                        && (frame["error"]["code"].as_i64() == Some(-32602)
+                            || error
+                                .as_ref()
+                                .is_some_and(|error| error.contains("nothing was queued"))))
                     || (error.is_none()
                         && result["outcome"] == "promptRequired"
                         && result["reason"] == "noRunningTurn");
@@ -2481,6 +2695,14 @@ impl AcpDriver {
                 self.look_up_title(out);
                 self.pump(out);
             }
+            Call::Option { label } => {
+                if let Some(error) = error {
+                    out.push(self.warn(format!("{label} was not changed: {error}")));
+                } else {
+                    self.config_options(&result["configOptions"], out);
+                }
+                self.pump(out);
+            }
             Call::Setting {
                 setting,
                 legacy_value,
@@ -2596,7 +2818,7 @@ impl AcpDriver {
             "edit" | "delete" | "move" => RequestKind::FileChange,
             _ => RequestKind::Tool,
         };
-        let command = str_at(&call["rawInput"], "command");
+        let command = command_of(&call["rawInput"]);
         let path = str_at(&call["locations"][0], "path");
         let title = str_at(call, "title");
         let request = RuntimeRequest {
@@ -2610,12 +2832,18 @@ impl AcpDriver {
                 _ if title.is_empty() => "Use a tool".to_owned(),
                 _ => title.to_owned(),
             },
-            detail: [command, path, title]
+            detail: [command.as_str(), path, title]
                 .into_iter()
                 .find(|s| !s.is_empty())
                 .unwrap_or("")
                 .to_owned(),
-            reason: None,
+            // Antigravity warns when an "always" would cover too much.
+            reason: params["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|option| option["_meta"]["agy.security.warning"].as_str())
+                .map(str::to_owned),
             options: params["options"]
                 .as_array()
                 .map(|options| {
@@ -2640,6 +2868,23 @@ impl AcpDriver {
             url: None,
         };
         let mut request = request;
+        // Antigravity asks its questions as permissions, one option per answer.
+        if self.antigravity && tool_id.starts_with("interaction_") {
+            let choices = labelled(
+                request
+                    .options
+                    .drain(..)
+                    .map(|option| (option.label, option.id)),
+            );
+            request.kind = RequestKind::Question;
+            request.title = title.to_owned();
+            request.questions = vec![question(ANSWER, title, &choices, false)];
+            self.ask(rpc_id, request, Asked::Choice(choices), out);
+            if stop_held {
+                out.extend(self.interrupt());
+            }
+            return;
+        }
         let cancel_option =
             (!request.options.iter().any(|o| o.kind == OptionKind::Deny)).then(|| {
                 let mut id = DECLINE.to_owned();
@@ -2653,6 +2898,13 @@ impl AcpDriver {
                 });
                 id
             });
+        self.ask(rpc_id, request, Asked::Permission { cancel_option }, out);
+        if stop_held {
+            out.extend(self.interrupt());
+        }
+    }
+
+    fn ask(&mut self, rpc_id: Value, request: RuntimeRequest, asked: Asked, out: &mut Vec<Effect>) {
         out.push(Effect::event(Event::Request {
             request: request.clone(),
         }));
@@ -2661,12 +2913,211 @@ impl AcpDriver {
             Pending {
                 rpc_id,
                 request,
-                form: None,
-                cancel_option,
+                asked,
             },
         );
-        if stop_held {
-            out.extend(self.interrupt());
+    }
+
+    /// `cursor/ask_question {toolCallId, title?, questions: [{id, prompt,
+    /// options: [{id, label}], allowMultiple?}]}` and `cursor/create_plan
+    /// {toolCallId, name?, overview?, plan}`. The turn waits for the answer.
+    fn cursor_request(&mut self, frame: &Value, out: &mut Vec<Effect>) {
+        let params = &frame["params"];
+        let rpc_id = frame["id"].clone();
+        let asking = frame["method"] == "cursor/ask_question";
+        let mut questions = Vec::new();
+        let mut asked = Vec::new();
+        for native in params["questions"].as_array().into_iter().flatten() {
+            let id = str_at(native, "id");
+            let choices = labelled(
+                native["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|option| !str_at(option, "id").is_empty())
+                    .map(|option| {
+                        (
+                            first(option, &["label", "id"]).to_owned(),
+                            str_at(option, "id").to_owned(),
+                        )
+                    }),
+            );
+            if id.is_empty() || choices.is_empty() {
+                continue;
+            }
+            questions.push(question(
+                id,
+                str_at(native, "prompt"),
+                &choices,
+                native["allowMultiple"] == true,
+            ));
+            asked.push(CursorQuestion {
+                id: id.to_owned(),
+                choices,
+            });
+        }
+        let plan = str_at(params, "plan");
+        let usable = if asking {
+            !questions.is_empty()
+        } else {
+            !plan.is_empty()
+        };
+        if self.replaying || self.session_id.is_none() || self.turn().is_none() || !usable {
+            out.push(Effect::Write(json!({
+                "jsonrpc": "2.0", "id": rpc_id, "result": {"outcome": {"outcome": "cancelled"}},
+            })));
+            return;
+        }
+        let Some(id) = self.point_guard_request_id(&rpc_id) else {
+            return;
+        };
+        let option = |id: &str, label: &str, kind| RequestOption {
+            id: id.into(),
+            label: label.into(),
+            kind,
+        };
+        let title = first(params, &["title", "name"]);
+        let request = RuntimeRequest {
+            id,
+            turn_id: self.turn(),
+            item_id: params["toolCallId"]
+                .as_str()
+                .map(|id| scoped(&self.options.id_scope, id)),
+            kind: if asking {
+                RequestKind::Question
+            } else {
+                RequestKind::Plan
+            },
+            title: if !title.is_empty() {
+                title.to_owned()
+            } else if asking {
+                "Cursor has a question".into()
+            } else {
+                "Approve the plan".into()
+            },
+            detail: plan.to_owned(),
+            reason: None,
+            options: if asking {
+                Vec::new()
+            } else {
+                vec![
+                    option("accept", "Approve", OptionKind::AllowOnce),
+                    option("reject", "Reject", OptionKind::Deny),
+                ]
+            },
+            questions,
+            status: RequestStatus::Pending,
+            server: None,
+            url: None,
+        };
+        let asked = if asking {
+            Asked::CursorQuestions(asked)
+        } else {
+            Asked::CursorPlan
+        };
+        self.ask(rpc_id, request, asked, out);
+        self.acknowledge_request(out);
+    }
+
+    /// Cursor's `cursor/update_todos`, `cursor/task` and
+    /// `cursor/generate_image`. Its documentation calls them notifications;
+    /// it sends them as requests.
+    fn cursor_update(&mut self, frame: &Value, out: &mut Vec<Effect>) {
+        if let Some(id) = frame.get("id") {
+            out.push(Effect::Write(
+                json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+            ));
+        }
+        let Some(turn_id) = self.turn().filter(|_| !self.replaying) else {
+            return;
+        };
+        let params = &frame["params"];
+        let call = str_at(params, "toolCallId");
+        match str_at(frame, "method") {
+            "cursor/update_todos" => {
+                if params["merge"] != true {
+                    self.todos.clear();
+                }
+                for todo in params["todos"].as_array().into_iter().flatten() {
+                    let id = str_at(todo, "id");
+                    let dropped = matches!(str_at(todo, "status"), "cancelled" | "canceled");
+                    let at = self.todos.iter().position(|(known, _)| known == id);
+                    match at {
+                        Some(at) if dropped => {
+                            self.todos.remove(at);
+                        }
+                        Some(at) => {
+                            let entry = &mut self.todos[at].1;
+                            entry.status = plan_status(todo);
+                            let text = str_at(todo, "content");
+                            if !text.is_empty() {
+                                entry.text = text.to_owned();
+                            }
+                        }
+                        None if dropped => {}
+                        None => self.todos.push((
+                            id.to_owned(),
+                            PlanEntry {
+                                text: str_at(todo, "content").to_owned(),
+                                status: plan_status(todo),
+                            },
+                        )),
+                    }
+                }
+                let entries = self.todos.iter().map(|(_, entry)| entry.clone()).collect();
+                out.push(Effect::event(Event::Item {
+                    item: Item::new(
+                        format!("plan:{turn_id}"),
+                        Some(turn_id),
+                        ItemStatus::Completed,
+                        ItemBody::Plan { entries },
+                    ),
+                }));
+            }
+            // A subagent ran: say so on the tool call that started it.
+            "cursor/task" if !call.is_empty() => {
+                let agent = params["subagentType"]
+                    .as_str()
+                    .or_else(|| params["subagentType"]["custom"].as_str())
+                    .filter(|agent| *agent != "unspecified")
+                    .unwrap_or("subagent");
+                let status = match self.tools.get(call) {
+                    Some(tool) if !tool.status.is_empty() => tool.status.clone(),
+                    _ => "completed".to_owned(),
+                };
+                let update = json!({
+                    "toolCallId": call,
+                    "kind": "think",
+                    "status": status,
+                    "rawInput": {
+                        "agent": agent,
+                        "description": params["description"],
+                        "prompt": params["prompt"],
+                    },
+                });
+                self.tool_update(&update, out);
+            }
+            "cursor/generate_image" => {
+                let text = |key: &str| {
+                    Some(str_at(params, key))
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                };
+                out.push(Effect::event(Event::Item {
+                    item: Item::new(
+                        scoped(&self.options.id_scope, &format!("image:{call}")),
+                        Some(turn_id),
+                        ItemStatus::Completed,
+                        ItemBody::GeneratedImage {
+                            path: text("filePath"),
+                            prompt: text("description"),
+                            revised_prompt: None,
+                            data_base64: None,
+                        },
+                    ),
+                }));
+            }
+            _ => {}
         }
     }
 
@@ -2718,18 +3169,7 @@ impl AcpDriver {
             server: None,
             url: None,
         };
-        out.push(Effect::event(Event::Request {
-            request: request.clone(),
-        }));
-        self.pending.insert(
-            request.id.clone(),
-            Pending {
-                rpc_id,
-                request,
-                form: Some(form),
-                cancel_option: None,
-            },
-        );
+        self.ask(rpc_id, request, Asked::Form(form), out);
         self.acknowledge_request(out);
     }
 }
@@ -2745,7 +3185,7 @@ impl Driver for AcpDriver {
             interrupt: true,
             approvals: true,
             questions: true,
-            resume: self.can_load,
+            resume: self.can_load || self.can_resume,
             list_sessions: self.can_list,
             // The copy is loaded to show its history.
             fork: self.can_fork && self.can_load,
@@ -2780,8 +3220,9 @@ impl Driver for AcpDriver {
                 // with the child's status. Other agents ignore the key.
                 "_meta": {CHILD_UPDATES_OPT_IN: true},
                 // Compaction progress and its summary (`compaction_update`,
-                // `compaction_summary_chunk`) instead of a bare divider.
-                "session": {"compaction": {}},
+                // `compaction_summary_chunk`) instead of a bare divider, and
+                // on/off options among the agent's `configOptions`.
+                "session": {"compaction": {}, "configOptions": {"boolean": {}}},
             },
             "clientInfo": self.client_info,
         });
@@ -2801,7 +3242,7 @@ impl Driver for AcpDriver {
             && !self
                 .calls
                 .values()
-                .any(|call| matches!(call, Call::OpenSession { .. }))
+                .any(|call| matches!(call, Call::OpenSession { .. } | Call::SignIn))
         {
             self.open_session(&mut out);
         }
@@ -2822,7 +3263,10 @@ impl Driver for AcpDriver {
             || self.calls.values().any(|call| {
                 matches!(
                     call,
-                    Call::OpenSession { .. } | Call::VerifyResumeScope { .. } | Call::Fork
+                    Call::OpenSession { .. }
+                        | Call::VerifyResumeScope { .. }
+                        | Call::Fork
+                        | Call::SignIn
                 )
             })
     }
@@ -2832,6 +3276,12 @@ impl Driver for AcpDriver {
         match (frame.get("method").and_then(Value::as_str), frame.get("id")) {
             (Some("session/request_permission"), Some(_)) => self.permission(frame, &mut out),
             (Some("elicitation/create"), Some(_)) => self.elicit(frame, &mut out),
+            (Some("cursor/ask_question" | "cursor/create_plan"), Some(_)) => {
+                self.cursor_request(frame, &mut out)
+            }
+            (Some("cursor/update_todos" | "cursor/task" | "cursor/generate_image"), _) => {
+                self.cursor_update(frame, &mut out)
+            }
             (Some(_), Some(id)) => out.push(Effect::Write(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -2885,6 +3335,9 @@ impl Driver for AcpDriver {
             && !self.following_up()
             && !message.text.trim().is_empty()
             && !message.text.trim_start().starts_with(['/', '!'])
+            // MiniMax's takes text alone.
+            && (!self.minimax_steer
+                || (message.attachments.is_empty() && message.mentions.is_empty()))
     }
 
     fn can_mutate_active_goal(&self, message: &UserMessage) -> bool {
@@ -2945,7 +3398,26 @@ impl Driver for AcpDriver {
             return Ok(None);
         }
         let mut out = Vec::new();
-        let prompt = self.prompt(message, attachments, &mut out);
+        let (method, params) = if self.minimax_steer {
+            let text = match message.sender_context() {
+                Some(context) => format!("{}\n\n{context}", message.text),
+                None => message.text.clone(),
+            };
+            (
+                MINIMAX_STEER,
+                json!({
+                    "sessionId": self.session_id,
+                    "text": text,
+                    "clientRequestId": ids.message_id,
+                }),
+            )
+        } else {
+            let prompt = self.prompt(message, attachments, &mut out);
+            (
+                "_session/steering",
+                json!({"sessionId": self.session_id, "prompt": prompt}),
+            )
+        };
         let mut item = Item::new(
             ids.message_id,
             None,
@@ -2959,12 +3431,11 @@ impl Driver for AcpDriver {
             },
         );
         item.sender.clone_from(&message.sender);
-        let params = json!({"sessionId": self.session_id, "prompt": prompt});
         out.push(self.call(
             Call::FollowUp {
                 item: Box::new(item),
             },
-            "_session/steering",
+            method,
             params,
         ));
         Ok(Some(out))
@@ -2989,6 +3460,26 @@ impl Driver for AcpDriver {
 
     fn compact(&mut self) -> Result<Vec<Effect>, DriverError> {
         Ok(AcpDriver::compact(self))
+    }
+
+    fn set_setting(&mut self, id: &str, value: &str) -> Result<Vec<Effect>, DriverError> {
+        let (Some(session_id), Some(setting)) = (
+            &self.session_id,
+            self.settings.iter().find(|setting| setting.id == id),
+        ) else {
+            return Err(DriverError::Unsupported("changing this setting"));
+        };
+        let mut params = json!({"sessionId": session_id, "configId": id, "value": value});
+        if setting.kind == SettingKind::Toggle {
+            params["type"] = "boolean".into();
+            params["value"] = (value == "true").into();
+        }
+        let label = setting.label.clone();
+        Ok(vec![self.call(
+            Call::Option { label },
+            "session/set_config_option",
+            params,
+        )])
     }
 
     fn interrupt(&mut self) -> Vec<Effect> {
@@ -3016,11 +3507,7 @@ impl Driver for AcpDriver {
             out.push(Effect::Write(json!({
                 "jsonrpc": "2.0",
                 "id": pending.rpc_id,
-                "result": if pending.form.is_some() {
-                    json!({"action": "cancel"})
-                } else {
-                    json!({"outcome": {"outcome": "cancelled"}})
-                },
+                "result": pending.cancelled(),
             })));
             out.extend(pending.request.end(None).into_iter().map(Effect::event));
         }
@@ -3036,10 +3523,8 @@ impl Driver for AcpDriver {
             .pending
             .get(request_id)
             .ok_or_else(|| DriverError::UnknownRequest(request_id.to_owned()))?;
-        let result = if let Some(form) = &pending.form {
-            form.answer(decision)?
-        } else {
-            let option = decision
+        let option = || {
+            decision
                 .option_id
                 .as_deref()
                 .filter(|id| pending.request.options.iter().any(|o| o.id == *id))
@@ -3048,11 +3533,51 @@ impl Driver for AcpDriver {
                         "request {request_id} has no option {:?}",
                         decision.option_id
                     ))
-                })?;
-            if pending.cancel_option.as_deref() == Some(option) {
-                json!({"outcome": {"outcome": "cancelled"}})
-            } else {
-                json!({"outcome": {"outcome": "selected", "optionId": option}})
+                })
+        };
+        let result = match &pending.asked {
+            Asked::Form(form) => form.answer(decision)?,
+            Asked::Permission { cancel_option } => {
+                let option = option()?;
+                if cancel_option.as_deref() == Some(option) {
+                    pending.cancelled()
+                } else {
+                    json!({"outcome": {"outcome": "selected", "optionId": option}})
+                }
+            }
+            Asked::Choice(choices) => match picked(decision, ANSWER, choices, false)?.first() {
+                Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
+                None => pending.cancelled(),
+            },
+            Asked::CursorQuestions(questions) => {
+                let mut answers = Vec::new();
+                for (question, shown) in questions.iter().zip(&pending.request.questions) {
+                    let ids = picked(
+                        decision,
+                        &question.id,
+                        &question.choices,
+                        shown.multi_select,
+                    )?;
+                    if !ids.is_empty() {
+                        answers.push(json!({"questionId": question.id, "selectedOptionIds": ids}));
+                    }
+                }
+                if answers.is_empty() {
+                    json!({"outcome": {"outcome": "skipped"}})
+                } else {
+                    json!({"outcome": {"outcome": "answered", "answers": answers}})
+                }
+            }
+            Asked::CursorPlan => {
+                if option()? == "accept" {
+                    json!({"outcome": {"outcome": "accepted"}})
+                } else {
+                    let mut outcome = json!({"outcome": "rejected"});
+                    if let Some(reason) = decision.text.as_deref().filter(|text| !text.is_empty()) {
+                        outcome["reason"] = reason.into();
+                    }
+                    json!({"outcome": outcome})
+                }
             }
         };
         let pending = self.pending.remove(request_id).expect("checked above");
@@ -3260,6 +3785,118 @@ fn lsp_diagnostics(raw_output: &Value, path: &str) -> Vec<Diagnostic> {
         .collect()
 }
 
+/// An option of the agent's own, when it is one a person can pick from.
+fn agent_setting(option: &Value) -> Option<SessionSetting> {
+    let id = Some(str_at(option, "id")).filter(|id| !id.is_empty())?;
+    let (kind, choices, current) = if let Some(on) = option["currentValue"].as_bool() {
+        (SettingKind::Toggle, Vec::new(), Some(on.to_string()))
+    } else {
+        let choices: Vec<SettingChoice> = select_options(&option["options"])
+            .into_iter()
+            .map(|(id, label, description)| SettingChoice {
+                id,
+                label,
+                description,
+            })
+            .collect();
+        if choices.is_empty() {
+            return None;
+        }
+        let current = option["currentValue"].as_str().map(str::to_owned);
+        (SettingKind::Choice, choices, current)
+    };
+    Some(SessionSetting {
+        id: id.to_owned(),
+        label: label(option, "id"),
+        description: description(option),
+        kind,
+        choices,
+        current,
+        applies: SettingApplies::NextTurn,
+    })
+}
+
+/// Choices with labels of their own: answers come back as labels.
+fn labelled(choices: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (label, id) in choices {
+        let mut label = if label.is_empty() { id.clone() } else { label };
+        if out.iter().any(|(known, _)| *known == label) {
+            label = format!("{label} ({id})");
+        }
+        out.push((label, id));
+    }
+    out
+}
+
+fn question(id: &str, text: &str, choices: &[(String, String)], multi_select: bool) -> Question {
+    Question {
+        id: id.to_owned(),
+        header: String::new(),
+        question: text.to_owned(),
+        options: choices
+            .iter()
+            .map(|(label, _)| QuestionOption {
+                label: label.clone(),
+                description: String::new(),
+            })
+            .collect(),
+        multi_select,
+        allow_custom: false,
+        secret: false,
+    }
+}
+
+/// The IDs of the choices picked for a question; none when it was skipped.
+fn picked(
+    decision: &Decision,
+    question: &str,
+    choices: &[(String, String)],
+    multi_select: bool,
+) -> Result<Vec<String>, DriverError> {
+    let labels = decision
+        .answers
+        .get(question)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let ids: Option<Vec<String>> = labels
+        .iter()
+        .map(|label| {
+            choices
+                .iter()
+                .find(|(known, _)| known == label)
+                .map(|(_, id)| id.clone())
+        })
+        .collect();
+    ids.filter(|ids| multi_select || ids.len() <= 1)
+        .ok_or_else(|| DriverError::InvalidDecision("The answer is not one of the choices.".into()))
+}
+
+fn plan_status(entry: &Value) -> PlanStatus {
+    match str_at(entry, "status") {
+        "completed" => PlanStatus::Completed,
+        "in_progress" => PlanStatus::InProgress,
+        _ => PlanStatus::Pending,
+    }
+}
+
+/// The command a tool runs. Antigravity spells the key its own way, and some
+/// agents send the program and its arguments apart.
+fn command_of(input: &Value) -> String {
+    if let Some(parts) = input["command"].as_array() {
+        return parts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    first(
+        input,
+        &["command", "CommandLine", "command_line", "commandLine"],
+    )
+    .to_owned()
+}
+
 fn session(update: SessionInfoUpdate) -> Effect {
     Effect::event(Event::SessionInfo {
         session: Box::new(update),
@@ -3447,7 +4084,17 @@ fn tool_item(id: &str, tool: &Tool) -> Item {
     let output = {
         let shown = content_text(&tool.content);
         if shown.is_empty() {
-            first(&tool.raw_output, &["output", "stdout", "text"]).to_owned()
+            first(
+                &tool.raw_output,
+                &[
+                    "output",
+                    "stdout",
+                    "text",
+                    "combinedOutput",
+                    "combined_output",
+                ],
+            )
+            .to_owned()
         } else {
             shown
         }
@@ -3462,12 +4109,12 @@ fn tool_item(id: &str, tool: &Tool) -> Item {
     };
     let body = match tool.kind.as_str() {
         "execute" => {
-            let command = str_at(&tool.raw_input, "command");
+            let command = command_of(&tool.raw_input);
             ItemBody::Command {
                 command: if command.is_empty() {
                     tool.title.clone()
                 } else {
-                    command.to_owned()
+                    command
                 },
                 output,
                 exit_code: tool.raw_output["metadata"]["exit"]

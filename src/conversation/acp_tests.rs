@@ -19,6 +19,10 @@ use crate::conversation::{
     Diagnostic, DiagnosticSeverity, FileChange, NativeSession, QuestionOutcome,
 };
 
+/// What single agents add to ACP.
+#[path = "acp_agent_tests.rs"]
+mod agents;
+
 const STARTUP: &str =
     include_str!("../../tests/fixtures/conversation/live/opencode-startup.ndjson");
 const INPUTS: &str = include_str!("../../tests/fixtures/conversation/live/opencode-inputs.ndjson");
@@ -632,7 +636,7 @@ impl Harness {
 fn added_client_capabilities(recorded: &mut Value) {
     recorded["elicitation"] = json!({"form": {}});
     recorded["_meta"] = json!({"opencode/child-session-updates": true});
-    recorded["session"] = json!({"compaction": {}});
+    recorded["session"] = json!({"compaction": {}, "configOptions": {"boolean": {}}});
 }
 
 fn opencode_agent() -> Value {
@@ -2550,7 +2554,7 @@ fn given_any_acp_chat_should_ask_for_compaction_progress_and_summaries() {
     let h = Harness::new(options());
     assert_eq!(
         h.writes[0]["params"]["clientCapabilities"]["session"],
-        json!({"compaction": {}})
+        json!({"compaction": {}, "configOptions": {"boolean": {}}})
     );
 }
 

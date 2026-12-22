@@ -4,8 +4,17 @@
 
 ### Added
 
+- pi: `DriverKind::Pi` and `PiDriver` drive pi's own protocol (`pi --mode rpc`, 0.80.4 or later): streaming, reasoning, steering, stop, models, effort, compaction, images, rename, stats, resume with history, and fork from a message. pi runs tools without asking, so a host writes `pi::APPROVAL_EXTENSION` to a file and passes its path as `OpenOptions::approval_extension`; without it only `Auto` and `AgentDefault` open. `pi::sessions` lists and reads pi's saved sessions. Checked against pi 1.1.0 with a scripted model. A `match` on `DriverKind` needs the new arm.
+- `AGENTS`, `AgentInfo` and `Checked`: the known agents, with each one's program, structured-mode arguments, sign-in command and how far it was checked. `DriverKind::for_agent` and `default_protocol_args` read it, and so now know Antigravity, MiniMax Code, GitHub Copilot, Grok Build, Kimi Code, Qwen Code, Droid, Kilo Code, Qoder, Auggie, Goose, Kiro, Cline, Devin and Mistral Vibe. None of these has been tried in a signed-in session.
+- ACP: signing in. A session refused for want of it is retried once after `authenticate`, with `OpenOptions::auth_method` or a method known to use a saved sign-in.
+- ACP: `session/resume` for agents that cannot load a session or when the history is not wanted; workspace instructions as a system prompt where the agent takes one; the agent's own options as `SessionInfo::settings`.
+- Cursor's questions, plans, to-dos, subagents and generated images. Before, its questions and plans were refused. Antigravity's questions and approval warnings. Steering for MiniMax Code. Typed answers beside a choice for Antigravity and Droid.
 - `Usage::compact_at`: the tokens in the context at which the agent compacts by itself, as the agent reports it. Claude Code reports it (`get_context_usage`'s `autoCompactThreshold`, asked for once the session starts and again when the model or its window changes); it is absent while Claude's auto-compact is off. Codex and ACP agents do not report one, so it stays absent for them rather than estimated.
 - `ItemBody::Compaction::stats` (`CompactionStats`): what started a compaction (`CompactionTrigger::Auto` or `Manual`), tokens before and after, and how long it took. Claude Code reports all four in `compact_boundary`. Code that builds a compaction with a struct literal needs `stats: None`; a pattern without `..` needs it too.
+
+### Changed
+
+- Gemini CLI starts with `--acp`; `--experimental-acp` is deprecated.
 
 ## [0.1.0-alpha.5] · 2026-12-14
 

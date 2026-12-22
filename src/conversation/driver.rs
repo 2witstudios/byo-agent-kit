@@ -202,6 +202,16 @@ pub struct OpenOptions {
     /// usual. For a host that launched the agent in bypass permissions and
     /// wants it not to stop. Only the Claude driver uses it.
     pub allow_safety_checks: bool,
+    /// The sign-in method (`authMethods[].id`) an ACP agent should use when
+    /// it refuses a session until the person signs in. Without one the
+    /// driver tries only methods known to use a saved sign-in, so that
+    /// nothing opens a browser with nobody there. Only the ACP driver uses it.
+    pub auth_method: Option<String>,
+    /// Where the host wrote [`pi::APPROVAL_EXTENSION`](super::pi::APPROVAL_EXTENSION).
+    /// pi runs every tool without asking unless this is loaded, and a pi
+    /// session asked to [`PermissionMode::Ask`] or `AcceptEdits` without it
+    /// fails to open. Only the pi driver uses it.
+    pub approval_extension: Option<String>,
 }
 
 /// Remote Control asked for at launch.
@@ -689,6 +699,27 @@ pub fn pretty(value: &Value) -> String {
         Value::String(s) => s.clone(),
         other => serde_json::to_string_pretty(other).unwrap_or_default(),
     }
+}
+
+/// The text with each mention as `@path`, unless the text already names it.
+pub(super) fn with_mentions(text: &str, mentions: &[Mention]) -> String {
+    let mut out = text.to_owned();
+    for mention in mentions {
+        let path = &mention.path;
+        let token = if path.contains(char::is_whitespace) {
+            format!("@\"{path}\"")
+        } else {
+            format!("@{path}")
+        };
+        if out.contains(&token) {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        out.push_str(&token);
+    }
+    out
 }
 
 /// A plain before/after diff: every old line removed, every new line added.

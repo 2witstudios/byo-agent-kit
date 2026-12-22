@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::PreparedAttachment;
 use super::driver::{
     GoalCommand, Turns, content_text, pretty, replace_diff, scoped, slash_command, str_at,
+    with_mentions,
 };
 use super::{
     Account, Capabilities, CommandKind, CompactionStats, CompactionTrigger, Cost, Decision, Driver,
@@ -2543,27 +2544,6 @@ fn withdrawn(message: &Outgoing) -> Effect {
             },
         ),
     })
-}
-
-/// The text with each mention as `@path`, unless the text already names it.
-fn with_mentions(text: &str, mentions: &[super::Mention]) -> String {
-    let mut out = text.to_owned();
-    for mention in mentions {
-        let path = &mention.path;
-        let token = if path.contains(char::is_whitespace) {
-            format!("@\"{path}\"")
-        } else {
-            format!("@{path}")
-        };
-        if out.contains(&token) {
-            continue;
-        }
-        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
-            out.push(' ');
-        }
-        out.push_str(&token);
-    }
-    out
 }
 
 /// An image content block from an uploaded file (`claude-commands:90`). The

@@ -15,6 +15,9 @@ Clone this repository and install Rust 1.91 or later. Put the agent you want to 
 | Claude Code | Native `stream-json` | `cargo run --locked --example agent_chat -- claude "Reply with a short greeting."` |
 | Codex | Native `codex app-server` | `cargo run --locked --example agent_chat -- codex "Reply with a short greeting."` |
 | OpenCode | Agent Client Protocol (`opencode acp`) | `cargo run --locked --example agent_chat -- opencode "Reply with a short greeting."` |
+| pi | Native `pi --mode rpc` | `cargo run --locked --example agent_chat -- pi "Reply with a short greeting."` |
+
+The example also takes the ID of any agent under [Supported agents](#supported-agents).
 
 To try an approval with OpenCode, set a default model in OpenCode, then ask it to edit the demo file. The example configures OpenCode to ask before edits. [OpenCode ACP setup](https://opencode.ai/docs/cli/acp/#authentication)
 
@@ -43,6 +46,22 @@ To try an approval in Point Guard, install [PurePoint](https://github.com/2witst
 
 2. In **Settings → Point Guard**, choose **Custom ACP agent**. Set the command to the absolute path of OpenCode and enter `acp` as the argument. See [Point Guard setup](https://github.com/2witstudios/PurePoint/blob/main/docs/product/point-guard-setup.md#choosing-an-acp-backend).
 3. Open Point Guard in the test workspace and send “Use the edit tool to change `demo.txt` to `Hello from OpenCode.`” Review the permission request in the chat and approve it to continue the edit.
+
+## Supported agents
+
+`AGENTS` lists every agent the kit knows: its program, the arguments that start its structured mode, how to sign in, and how far it has been checked. Read it instead of keeping your own list.
+
+| Checked | Agents |
+| --- | --- |
+| Whole conversations with the real program | Claude Code, Codex, OpenCode, pi (with a scripted model) |
+| The opening handshake only, signed out | Antigravity, MiniMax Code, Cursor, GitHub Copilot, Grok Build, Gemini CLI, Kimi Code, Qwen Code, Droid, Kilo Code, Qoder, Auggie |
+| Its documented command only, never run | Goose, Kiro, Cline, Devin, Mistral Vibe |
+
+For the last two rows, replies, tools and approvals follow the protocol and each agent's documentation. They have not been tried in a signed-in session.
+
+**Signing in.** When an ACP agent refuses a session because nobody is signed in, the driver signs in once with a saved login. Set `OpenOptions::auth_method` to choose the method. Antigravity can open a browser to finish.
+
+**pi runs tools without asking.** To get approvals, write `pi::APPROVAL_EXTENSION` to a file and pass its path as `OpenOptions::approval_extension`. Without it, a pi session opens only with `PermissionMode::Auto` or `AgentDefault`. pi 0.80.4 or later is needed.
 
 ## Install
 

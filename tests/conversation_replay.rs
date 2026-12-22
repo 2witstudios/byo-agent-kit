@@ -193,7 +193,8 @@ impl Replay {
                 // OpenCode's child-session updates.
                 capabilities["elicitation"] = json!({"form": {}});
                 capabilities["_meta"] = json!({"opencode/child-session-updates": true});
-                capabilities["session"] = json!({"compaction": {}});
+                capabilities["session"] =
+                    json!({"compaction": {}, "configOptions": {"boolean": {}}});
             }
             assert_eq!(
                 written, expected,
@@ -281,6 +282,8 @@ fn fixture(kind: DriverKind) -> &'static str {
         DriverKind::Claude => CLAUDE,
         DriverKind::Codex => CODEX,
         DriverKind::Acp => ACP,
+        // Its recordings are replayed in `src/conversation/pi/tests.rs`.
+        DriverKind::Pi => unreachable!("not in `ALL`"),
     }
 }
 

@@ -4616,7 +4616,7 @@ fn turn_diff(diff: &str) -> Vec<FileChange> {
 }
 
 /// The hunks of a unified diff, from each `@@ -a,b +c,d @@` header.
-fn parse_hunks(diff: &str) -> Vec<Hunk> {
+pub(super) fn parse_hunks(diff: &str) -> Vec<Hunk> {
     let mut hunks: Vec<Hunk> = Vec::new();
     for line in diff.lines() {
         if let Some(header) = line.strip_prefix("@@ ") {

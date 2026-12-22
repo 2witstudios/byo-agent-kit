@@ -5,9 +5,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use byo_agent_kit::{
-    CodexSandbox, Conversation, Decision, Driver, DriverKind, Effect, Event, Item, ItemBody,
-    OpenOptions, OptionKind, PermissionMode, RequestStatus, RuntimeRequest, SendIds, Thread,
-    TurnStatus,
+    AGENTS, CodexSandbox, Conversation, Decision, Driver, DriverKind, Effect, Event, Item,
+    ItemBody, OpenOptions, OptionKind, PermissionMode, RequestStatus, RuntimeRequest, SendIds,
+    Thread, TurnStatus, pi,
 };
 use serde_json::json;
 
@@ -20,9 +20,14 @@ pub fn run(agent: &str, prompt: &str) -> Result<()> {
     if prompt.trim().is_empty() {
         return Err("Pass a prompt after -- to cargo run.".into());
     }
-    let kind = DriverKind::for_agent(agent)
-        .filter(|_| matches!(agent, "claude" | "codex" | "opencode"))
-        .ok_or("Choose claude, codex, or opencode.")?;
+    let info = AGENTS
+        .iter()
+        .find(|known| known.id == agent)
+        .ok_or_else(|| {
+            let known: Vec<_> = AGENTS.iter().map(|known| known.id).collect();
+            format!("Choose one of: {}.", known.join(", "))
+        })?;
+    let kind = info.driver;
 
     let workspace = tempfile::tempdir()?;
     let cwd = workspace.path().canonicalize()?;
@@ -37,6 +42,10 @@ pub fn run(agent: &str, prompt: &str) -> Result<()> {
             .to_string(),
         )?;
     }
+    // pi asks before tools only with this extension loaded.
+    let extension = tempfile::tempdir()?;
+    let approvals = extension.path().join("approvals.ts");
+    std::fs::write(&approvals, pi::APPROVAL_EXTENSION)?;
     eprintln!("Temporary workspace: {}", cwd.display());
 
     let mut driver = kind.open(OpenOptions {
@@ -46,15 +55,20 @@ pub fn run(agent: &str, prompt: &str) -> Result<()> {
             .into(),
         permission: PermissionMode::Ask,
         codex_sandbox: (kind == DriverKind::Codex).then_some(CodexSandbox::ReadOnly),
+        approval_extension: (kind == DriverKind::Pi)
+            .then(|| approvals.to_string_lossy().into_owned()),
         ..Default::default()
     });
-    let mut child = Command::new(agent)
-        .args(DriverKind::default_protocol_args(agent))
-        .args(driver.launch_args())
-        .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
+    let mut child = start(info.programs, |program| {
+        let mut command = Command::new(program);
+        command
+            .args(info.protocol_args)
+            .args(driver.launch_args())
+            .current_dir(&cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        command
+    })?;
 
     let result = chat(&mut child, driver.as_mut(), prompt);
     let _ = child.kill();
@@ -62,6 +76,17 @@ pub fn run(agent: &str, prompt: &str) -> Result<()> {
     result?;
     reaped?;
     Ok(())
+}
+
+/// Start the first of an agent's programs that is installed.
+fn start(programs: &[&str], command: impl Fn(&str) -> Command) -> Result<Child> {
+    for program in programs {
+        match command(program).spawn() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            started => return Ok(started?),
+        }
+    }
+    Err(format!("Install {} and put it on your PATH.", programs.join(" or ")).into())
 }
 
 fn chat(child: &mut Child, driver: &mut dyn Driver, prompt: &str) -> Result<()> {
@@ -98,7 +123,10 @@ fn chat(child: &mut Child, driver: &mut dyn Driver, prompt: &str) -> Result<()> 
     }
 
     for line in BufReader::new(output).lines() {
-        let frame = serde_json::from_str(&line?)?;
+        // Some agents print a line of plain text among their frames.
+        let Ok(frame) = serde_json::from_str(&line?) else {
+            continue;
+        };
         let effects = driver.handle(&frame);
         if apply(
             effects,
