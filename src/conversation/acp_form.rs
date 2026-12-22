@@ -260,7 +260,12 @@ impl Field {
                     }
                 } else if let Some(entries) = choices["enum"].as_array() {
                     for entry in entries {
-                        add(entry.as_str()?, "", entry.clone())?;
+                        let value = entry.as_str()?;
+                        if custom.is_some() && value == OTHER {
+                            other = true;
+                            continue;
+                        }
+                        add(value, "", entry.clone())?;
                     }
                 } else if multi_select {
                     return None;

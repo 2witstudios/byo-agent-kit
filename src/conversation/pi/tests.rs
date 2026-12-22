@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::conversation::{Attachment, Conversation, QuestionOutcome, Snapshot, SteerOutcome};
 
+#[cfg(unix)]
 const TOOLS: &str = include_str!("../../../tests/fixtures/conversation/live/pi-tools.ndjson");
 const CONTROL: &str = include_str!("../../../tests/fixtures/conversation/live/pi-control.ndjson");
 const RESUME: &str = include_str!("../../../tests/fixtures/conversation/live/pi-resume.ndjson");
@@ -322,6 +323,7 @@ impl Harness {
     }
 }
 
+#[cfg(unix)]
 fn file_change(body: &ItemBody) -> &FileChange {
     match body {
         ItemBody::FileChange { changes } => &changes[0],
@@ -782,6 +784,8 @@ fn given_a_steer_pi_never_read_should_take_it_back_and_send_it() {
     h.settle();
     assert_eq!(h.count("clear_queue"), 1);
     assert!(h.driver.busy());
+    // pi 1.1.0 empties the queue first, then answers.
+    h.feed(json!({"type": "queue_update", "steering": [], "followUp": []}));
     h.answer("clear_queue", json!({"steering": ["one more thing"]}));
 
     // then
@@ -845,6 +849,7 @@ fn given_a_stop_with_a_steer_unread_should_drop_it_and_say_so() {
 
     // when
     h.interrupt();
+    h.feed(json!({"type": "queue_update", "steering": [], "followUp": []}));
     h.answer("clear_queue", json!({"steering": ["more"]}));
     h.feed(json!({"type": "agent_settled", "aborted": true}));
 

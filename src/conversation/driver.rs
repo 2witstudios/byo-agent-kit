@@ -205,7 +205,10 @@ pub struct OpenOptions {
     /// The sign-in method (`authMethods[].id`) an ACP agent should use when
     /// it refuses a session until the person signs in. Without one the
     /// driver tries only methods known to use a saved sign-in, so that
-    /// nothing opens a browser with nobody there. Only the ACP driver uses it.
+    /// nothing opens a browser with nobody there. Antigravity is the
+    /// exception: one method both uses the saved sign-in and, without one,
+    /// opens a browser. `restore_only` leaves it out. Only the ACP driver
+    /// uses it.
     pub auth_method: Option<String>,
     /// Where the host wrote [`pi::APPROVAL_EXTENSION`](super::pi::APPROVAL_EXTENSION).
     /// pi runs every tool without asking unless this is loaded, and a pi

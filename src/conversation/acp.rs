@@ -3031,6 +3031,8 @@ impl AcpDriver {
         let Some(turn_id) = self.turn().filter(|_| !self.replaying) else {
             return;
         };
+        // Cursor is at work on the turn: a held stop can go out.
+        self.acknowledge(out);
         let params = &frame["params"];
         let call = str_at(params, "toolCallId");
         match str_at(frame, "method") {
@@ -3821,7 +3823,7 @@ fn labelled(choices: impl Iterator<Item = (String, String)>) -> Vec<(String, Str
     let mut out: Vec<(String, String)> = Vec::new();
     for (label, id) in choices {
         let mut label = if label.is_empty() { id.clone() } else { label };
-        if out.iter().any(|(known, _)| *known == label) {
+        while out.iter().any(|(known, _)| *known == label) {
             label = format!("{label} ({id})");
         }
         out.push((label, id));

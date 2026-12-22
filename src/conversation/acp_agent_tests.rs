@@ -530,6 +530,58 @@ fn given_a_choice_with_typed_text_beside_it_should_send_what_each_agent_expects(
 }
 
 #[test]
+fn given_plain_values_with_other_beside_them_should_send_other_with_the_typed_text() {
+    // given
+    let mut h = prompted(gemini_agent());
+    h.feed(json!({
+        "jsonrpc": "2.0", "id": 9, "method": "elicitation/create",
+        "params": {"mode": "form", "sessionId": SESSION, "message": "Pick", "requestedSchema": {
+            "type": "object", "required": ["q"],
+            "properties": {
+                "q": {"type": "string", "enum": ["a", "other"]},
+                "q_other": {"type": "string"},
+            },
+        }},
+    }));
+
+    // when
+    let result = respond(&mut h, &answers("q", &["typed"]));
+
+    // then
+    assert_eq!(result["content"], json!({"q": "other", "q_other": "typed"}));
+}
+
+#[test]
+fn given_choices_with_clashing_labels_should_give_each_its_own() {
+    let choices = [("Same (b)", "x"), ("Same", "a"), ("Same", "b")];
+    let labels = super::super::labelled(
+        choices
+            .iter()
+            .map(|(label, id)| ((*label).to_owned(), (*id).to_owned())),
+    );
+
+    let unique: HashSet<&String> = labels.iter().map(|(label, _)| label).collect();
+    assert_eq!(unique.len(), 3, "{labels:?}");
+}
+
+#[test]
+fn given_a_stop_before_cursors_first_update_should_go_out_with_it() {
+    // given: Stop pressed before Cursor has shown it took the turn
+    let mut h = prompted(gemini_agent());
+    let stop = h.driver.interrupt();
+    assert!(!format!("{stop:?}").contains("session/cancel"));
+
+    // when
+    h.feed(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "cursor/update_todos",
+        "params": {"toolCallId": "t", "todos": []}}),
+    );
+
+    // then
+    assert_eq!(h.last_write()["method"], "session/cancel");
+}
+
+#[test]
 fn given_droids_many_choices_should_keep_other_beside_the_picked_ones() {
     // given
     let mut h = prompted(gemini_agent());

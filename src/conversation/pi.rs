@@ -1225,16 +1225,17 @@ impl PiDriver {
         }
     }
 
+    /// `clear_queue` is not answered yet.
+    fn clearing(&self) -> bool {
+        self.calls
+            .values()
+            .any(|call| matches!(call, Call::Recover | Call::DropQueue))
+    }
+
     /// A message that reached pi as its run ended waits there for the next
     /// one, and would then be read after it. Take it back and send it now.
     fn recover(&mut self, out: &mut Vec<Effect>) {
-        if !self.running
-            && !self.steered.is_empty()
-            && !self
-                .calls
-                .values()
-                .any(|call| matches!(call, Call::Recover | Call::DropQueue))
-        {
+        if !self.running && !self.steered.is_empty() && !self.clearing() {
             out.push(self.call(Call::Recover, json!({"type": "clear_queue"})));
         }
     }
@@ -1356,7 +1357,7 @@ impl PiDriver {
                 "Edit a file".to_owned(),
                 str_at(input, "path").to_owned(),
                 if inside {
-                    "Allow edits in this folder for the session"
+                    "Allow edits in this workspace for the session"
                 } else {
                     "Allow edits to this file for the session"
                 },
@@ -1636,7 +1637,11 @@ impl Driver for PiDriver {
             }
             "queue_update" => {
                 self.queued = frame["steering"].as_array().map_or(0, Vec::len);
-                self.trim_steered();
+                // pi empties the queue before it answers `clear_queue`: those
+                // messages were taken back, not read.
+                if !self.clearing() {
+                    self.trim_steered();
+                }
             }
             "compaction_start" | "compaction_end" => self.compaction(frame, &mut out),
             "auto_retry_start" | "summarization_retry_scheduled" => self.retry(frame, &mut out),

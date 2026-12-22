@@ -48,8 +48,10 @@ pub fn list_sessions(config_dir: &Path, cwd: &str) -> std::io::Result<Vec<Native
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| cwd.to_owned());
     let mut names = vec![project_folder(&real)];
-    if real != cwd {
-        names.push(project_folder(cwd));
+    // `/w/a-b` linked to `/w/a/b` is another path in the same folder.
+    let given = project_folder(cwd);
+    if !names.contains(&given) {
+        names.push(given);
     }
     let mut found = Vec::new();
     for name in names {
@@ -224,5 +226,27 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn given_a_link_that_encodes_like_its_target_should_list_each_session_once() {
+        // given
+        let work = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(work.path()).unwrap();
+        let target = root.join("a/b");
+        let link = root.join("a-b");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let real = target.to_str().unwrap();
+        let dir = root.join("sessions").join(project_folder(real));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("1_x.jsonl"), file("x", real, &[said("hi")])).unwrap();
+
+        // when
+        let sessions = list_sessions(&root, link.to_str().unwrap()).unwrap();
+
+        // then
+        assert_eq!(sessions.len(), 1);
     }
 }
