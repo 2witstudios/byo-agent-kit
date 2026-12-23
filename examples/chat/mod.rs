@@ -53,7 +53,14 @@ pub fn run(agent: &str, prompt: &str) -> Result<()> {
             .to_str()
             .ok_or("The workspace path must be UTF-8.")?
             .into(),
-        permission: PermissionMode::Ask,
+        agent: Some(info.id.into()),
+        // An ACP agent not known to have an asking mode refuses to open with
+        // `Ask`, so it runs with its own settings.
+        permission: if kind == DriverKind::Acp && info.ask_mode.is_none() {
+            PermissionMode::AgentDefault
+        } else {
+            PermissionMode::Ask
+        },
         codex_sandbox: (kind == DriverKind::Codex).then_some(CodexSandbox::ReadOnly),
         approval_extension: (kind == DriverKind::Pi)
             .then(|| approvals.to_string_lossy().into_owned()),

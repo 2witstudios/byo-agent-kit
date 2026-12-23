@@ -17,7 +17,7 @@ Clone this repository and install Rust 1.91 or later. Put the agent you want to 
 | OpenCode | Agent Client Protocol (`opencode acp`) | `cargo run --locked --example agent_chat -- opencode "Reply with a short greeting."` |
 | pi | Native `pi --mode rpc` | `cargo run --locked --example agent_chat -- pi "Reply with a short greeting."` |
 
-The example also takes the ID of any agent under [Supported agents](#supported-agents).
+The example also takes the ID of any agent under [Supported agents](#supported-agents). It asks before edits and commands where the kit knows how to make the agent do so (`AgentInfo::ask_mode`); the others run with their own settings.
 
 To try an approval with OpenCode, set a default model in OpenCode, then ask it to edit the demo file. The example configures OpenCode to ask before edits. [OpenCode ACP setup](https://opencode.ai/docs/cli/acp/#authentication)
 

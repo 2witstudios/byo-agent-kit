@@ -689,6 +689,8 @@ fn given_ask_should_enter_the_agents_own_asking_mode_before_the_first_prompt() {
             let key = if as_option { "value" } else { "modeId" };
             assert_eq!(request["params"][key], mode, "{agent}");
             assert_eq!(prompts(&h), 0, "{agent}");
+            // The mode it started in is not told: a host would save it.
+            assert_eq!(h.snapshot().session.current_mode, None, "{agent}");
             h.answer(if as_option {
                 modes(mode, &["auto", mode], true)
             } else {
@@ -752,7 +754,32 @@ fn given_an_asking_mode_that_cannot_be_entered_should_send_no_prompt() {
         assert!(h.driver.broken());
         assert_eq!(prompts(&h), 0);
         assert!(!h.driver.session_opened());
+        // Or the host asks for it when it tries again.
+        assert_eq!(h.snapshot().session.current_mode, None);
     }
+}
+
+#[test]
+fn given_the_agents_own_mode_repeated_before_the_asking_one_should_not_report_it() {
+    // given
+    let mut h = asking(Some("goose"), PermissionMode::Ask);
+    h.answer(json!({"protocolVersion": 1, "agentCapabilities": {}}));
+    h.answer(modes("auto", &["auto", "approve"], false));
+    let update =
+        |mode: &str| json!({"sessionUpdate": "current_mode_update", "currentModeId": mode});
+
+    // when / then
+    h.update(update("auto"));
+    assert_eq!(h.snapshot().session.current_mode, None);
+    h.answer(json!({}));
+    assert_eq!(
+        h.snapshot().session.current_mode.as_deref(),
+        Some("approve")
+    );
+
+    // A later change is shown.
+    h.update(update("auto"));
+    assert_eq!(h.snapshot().session.current_mode.as_deref(), Some("auto"));
 }
 
 #[test]
@@ -774,14 +801,28 @@ fn given_a_gemini_without_acp_should_say_to_update() {
     });
     let effects = unknown.driver.closed(Some(1));
     unknown.absorb(effects);
+    // One new enough that leaves at once has another reason.
+    let mut recent = old(Some("0.74.2"));
+    recent.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+    let effects = recent.driver.closed(Some(1));
+    recent.absorb(effects);
 
     // then
     assert!(known.writes.is_empty());
     assert!(known.notices()[0].contains("0.33.0"));
-    let error = unknown.events.iter().find_map(|event| match event {
-        Event::TurnEnded { error, .. } => error.clone(),
-        _ => None,
-    });
-    assert!(error.unwrap().contains("0.33.0"));
+    let error = |h: &Harness| {
+        h.events
+            .iter()
+            .find_map(|event| match event {
+                Event::TurnEnded { error, .. } => error.clone(),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(error(&unknown).contains("0.33.0"));
+    assert_eq!(error(&recent), "The agent exited with code 1");
     assert!(!old(Some("0.33.0")).driver.broken());
 }

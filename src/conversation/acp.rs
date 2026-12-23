@@ -335,6 +335,11 @@ pub struct AcpDriver {
     usage: Usage,
     /// Model and mode changes asked for before the session was open.
     held_settings: Vec<(Setting, String)>,
+    /// The mode the host required is not confirmed yet. Until then the
+    /// agent's own is kept in `held_mode`, not reported: a host that saved
+    /// it would ask for it again on the next open.
+    mode_unconfirmed: bool,
+    held_mode: Option<String>,
     /// The capabilities last reported, so a change is reported once.
     reported: Option<Capabilities>,
     notices: u64,
@@ -363,6 +368,10 @@ impl AcpDriver {
     }
 
     fn with_client(mut options: OpenOptions, client_info: ClientInfo) -> Self {
+        let mode_unconfirmed = !matches!(
+            options.permission,
+            PermissionMode::AgentDefault | PermissionMode::Auto
+        );
         let canonical = canonical_dir(&options.cwd);
         let given_cwd = (canonical != options.cwd).then(|| std::mem::take(&mut options.cwd));
         options.cwd = canonical;
@@ -428,6 +437,8 @@ impl AcpDriver {
             commands: Vec::new(),
             usage: Usage::default(),
             held_settings: Vec::new(),
+            mode_unconfirmed,
+            held_mode: None,
             reported: None,
             notices: 0,
             next_id: 0,
@@ -1620,7 +1631,7 @@ impl AcpDriver {
                         })
                         .collect();
                     update.modes = Some(self.modes.clone());
-                    update.current_mode = current;
+                    update.current_mode = current.and_then(|mode| self.reported_mode(mode));
                     // OpenCode's Shift+Tab (`agent.cycle`) steps to the next
                     // primary agent, wrapping, in the order this option lists
                     // them: both come from its agent list without subagents
@@ -1687,7 +1698,7 @@ impl AcpDriver {
             update.modes = Some(self.modes.clone());
             let current = str_at(modes, "currentModeId");
             if !current.is_empty() {
-                update.current_mode = Some(current.to_owned());
+                update.current_mode = self.reported_mode(current.to_owned());
             }
         }
         let models = &result["models"];
@@ -1715,6 +1726,23 @@ impl AcpDriver {
         }
     }
 
+    /// `mode`, unless the one the host required is still to be confirmed.
+    fn reported_mode(&mut self, mode: String) -> Option<String> {
+        if self.mode_unconfirmed {
+            self.held_mode = Some(mode);
+            return None;
+        }
+        Some(mode)
+    }
+
+    /// The required mode is confirmed, or none is required after all.
+    fn mode_confirmed(&mut self, out: &mut Vec<Effect>) {
+        self.mode_unconfirmed = false;
+        if let Some(mode) = self.held_mode.take() {
+            self.confirm(Setting::Mode, &mode, out);
+        }
+    }
+
     /// The agent confirmed a model or mode.
     fn confirm(&mut self, setting: Setting, value: &str, out: &mut Vec<Effect>) {
         match setting {
@@ -1726,10 +1754,12 @@ impl AcpDriver {
                 self.set_thread_model(value.to_owned(), out);
             }
             Setting::Mode => {
-                out.push(session(SessionInfoUpdate {
-                    current_mode: Some(value.to_owned()),
-                    ..Default::default()
-                }));
+                if let Some(mode) = self.reported_mode(value.to_owned()) {
+                    out.push(session(SessionInfoUpdate {
+                        current_mode: Some(mode),
+                        ..Default::default()
+                    }));
+                }
             }
             Setting::Effort => {
                 out.push(session(SessionInfoUpdate {
@@ -2578,6 +2608,8 @@ impl AcpDriver {
                         return;
                     }
                     out.extend(request);
+                } else {
+                    self.mode_confirmed(out);
                 }
                 let model_change = self.model_control.is_some()
                     && settings
@@ -2791,19 +2823,27 @@ impl AcpDriver {
                 } else if let Some(value) = legacy_value {
                     // The legacy RPC confirms the requested value with an empty result.
                     self.confirm(setting, &value, out);
+                    if required.is_some() {
+                        self.mode_confirmed(out);
+                    }
                 } else {
                     let options = &result["configOptions"];
                     self.config_options(options, out);
-                    if let Some(mode) = required
-                        && !options.as_array().is_some_and(|options| {
+                    if let Some(mode) = required {
+                        let confirmed = options.as_array().is_some_and(|options| {
                             options.iter().any(|option| {
                                 first(option, &["category", "id"]) == "mode"
                                     && str_at(option, "currentValue") == mode
                             })
-                        })
-                    {
-                        self.open_failed(format!("The agent did not confirm {mode} mode."), out);
-                        return;
+                        });
+                        if !confirmed {
+                            self.open_failed(
+                                format!("The agent did not confirm {mode} mode."),
+                                out,
+                            );
+                            return;
+                        }
+                        self.mode_confirmed(out);
                     }
                 }
                 if setting == Setting::Model
@@ -3689,8 +3729,11 @@ impl Driver for AcpDriver {
             Some(code) => format!("The agent exited with code {code}"),
             None => "The agent exited".into(),
         };
-        // An older version does not know the flag that starts ACP.
+        // An older version does not know the flag that starts ACP. One known
+        // to be new enough left for another reason.
+        let version = self.options.agent_version.as_deref();
         if !self.initialized
+            && version.and_then(super::version_parts).is_none()
             && let Some(AgentInfo {
                 name,
                 min_version: Some(needed),

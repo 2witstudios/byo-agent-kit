@@ -16,7 +16,7 @@
 
 ### Changed
 
-- **ACP: `PermissionMode::Ask` and `AcceptEdits` are no longer ignored.** They select the agent's own mode for it (`AgentInfo::ask_mode`, `accept_edits_mode`), and nothing is sent until the agent confirms. An agent whose mode is not known, including one started without the new `OpenOptions::agent`, does not open. Before, such a session could edit and run commands without asking. A host that passed either one to OpenCode, Cursor or an agent of its own should pass `AgentDefault`.
+- **ACP: `PermissionMode::Ask` and `AcceptEdits` are no longer ignored.** They select the agent's own mode for it (`AgentInfo::ask_mode`, `accept_edits_mode`), and nothing is sent, nor the mode it started in reported, until the agent confirms. An agent whose mode is not known, including one started without the new `OpenOptions::agent`, does not open. Before, such a session could edit and run commands without asking. A host that passed either one to OpenCode, Cursor or an agent of its own should pass `AgentDefault`.
 - Gemini CLI starts with `--acp`, not the deprecated `--experimental-acp`, so it needs 0.33.0 or later. An older one gets a message to update (`AgentInfo::min_version`, `AgentInfo::outdated`).
 
 ## [0.1.0-alpha.5] · 2026-12-14

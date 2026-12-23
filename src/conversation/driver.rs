@@ -110,7 +110,8 @@ pub enum PermissionMode {
     #[default]
     AgentDefault,
     /// Ask before edits and commands. An ACP agent that is not known to have
-    /// such a mode does not open.
+    /// such a mode does not open. For ACP agents the mode is enforced at
+    /// opening; later changes are shown, not reverted.
     Ask,
     /// Edit files freely; ask before commands. An ACP agent that is not known
     /// to have such a mode does not open.
