@@ -172,6 +172,9 @@ pub struct OpenOptions {
     /// Import history when explicitly switching to another native session.
     pub import_history: bool,
     /// Materialize a user-requested empty session so its identity survives restart.
+    /// pi writes nothing to disk before its first reply. Its driver reports the
+    /// ID at once, but until the agent has spoken reopen it with `session_id`,
+    /// which makes the session if it is missing, not with `resume`.
     pub persist_fresh: bool,
     /// A session ID chosen up front, for agents that accept one.
     pub session_id: Option<String>,
