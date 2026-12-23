@@ -4,8 +4,20 @@
 
 ### Added
 
+- pi: `DriverKind::Pi` and `PiDriver` drive pi's own protocol (`pi --mode rpc`, 0.99.0 or later; an older one is refused with a message to update): streaming, reasoning, steering, stop, models, effort, compaction, images, rename, stats, resume with history, and fork from a message. pi runs tools without asking, so a host writes `pi::APPROVAL_EXTENSION` to a file and passes its path as `OpenOptions::approval_extension`; without it only `Auto` and `AgentDefault` open. `pi::sessions` lists and reads pi's saved sessions. Checked against pi 1.1.0 with a scripted model. A `match` on `DriverKind` needs the new arm.
+- `AGENTS`, `AgentInfo` and `Checked`: the known agents, with each one's program, structured-mode arguments, sign-in command and how far it was checked. `DriverKind::for_agent` and `default_protocol_args` read it, and so now know Antigravity, MiniMax Code, GitHub Copilot, Grok Build, Kimi Code, Qwen Code, Droid, Kilo Code, Qoder, Auggie, Goose, Kiro, Cline, Devin and Mistral Vibe. None of these has been tried in a signed-in session.
+- ACP: signing in. A session refused for want of it is retried once after `authenticate`, with `OpenOptions::auth_method` or a method known to use a saved sign-in.
+- ACP: `session/resume` for agents that cannot load a session or when the history is not wanted; workspace instructions as a system prompt where the agent takes one; the agent's own options as `SessionInfo::settings`.
+- Cursor's questions, plans, to-dos, subagents and generated images. Before, its questions and plans were refused. Antigravity's questions and approval warnings. Steering for MiniMax Code. Typed answers beside a choice for Antigravity and Droid.
 - `Usage::compact_at`: the tokens in the context at which the agent compacts by itself, as the agent reports it. Claude Code reports it (`get_context_usage`'s `autoCompactThreshold`, asked for once the session starts and again when the model or its window changes); it is absent while Claude's auto-compact is off. Codex and ACP agents do not report one, so it stays absent for them rather than estimated.
 - `ItemBody::Compaction::stats` (`CompactionStats`): what started a compaction (`CompactionTrigger::Auto` or `Manual`), tokens before and after, and how long it took. Claude Code reports all four in `compact_boundary`. Code that builds a compaction with a struct literal needs `stats: None`; a pattern without `..` needs it too.
+
+- `Driver::stderr`: a host passes the end of the program's stderr just before `closed`, so pi can tell a missing sign-in from a missing session.
+
+### Changed
+
+- **ACP: `PermissionMode::Ask` and `AcceptEdits` are no longer ignored.** They select the agent's own mode for it (`AgentInfo::ask_mode`, `accept_edits_mode`), and nothing is sent, nor the mode it started in reported, until the agent confirms. An agent whose mode is not known, including one started without the new `OpenOptions::agent`, does not open. Before, such a session could edit and run commands without asking. A host that passed either one to OpenCode, Cursor or an agent of its own should pass `AgentDefault`.
+- Gemini CLI starts with `--acp`, not the deprecated `--experimental-acp`, so it needs 0.33.0 or later. An older one gets a message to update (`AgentInfo::min_version`, `AgentInfo::outdated`).
 
 ## [0.1.0-alpha.5] · 2026-12-14
 

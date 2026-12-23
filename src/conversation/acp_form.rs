@@ -19,13 +19,20 @@ struct Field {
     /// every question `q{i}` with a free-text `q{i}_custom`, which it takes
     /// over the choice when it is not empty.
     custom: Option<String>,
+    /// Typed text goes with the choice [`OTHER`].
+    other: bool,
     /// A number typed as text: whole numbers only when `integer`, within
     /// the schema's `minimum` and `maximum`.
     number: Option<Number>,
 }
 
-/// The suffix of OpenCode's free-text companion to a choice property.
-const CUSTOM_SUFFIX: &str = "_custom";
+/// The suffixes of a free-text companion to a choice property: OpenCode's,
+/// then Antigravity's and Droid's.
+const CUSTOM_SUFFIXES: [&str; 3] = ["_custom", "__other", "_other"];
+
+/// The choice Droid needs beside the typed text. The text stands for it, so
+/// it is not offered.
+const OTHER: &str = "other";
 
 /// A string property with no choices of its own, so it takes typed text.
 fn is_text(schema: &Value) -> bool {
@@ -92,19 +99,21 @@ impl Form {
         // own answer, not a question of its own. Any other `_custom` field,
         // such as one beside a number, is a question of its own.
         let companion = |id: &str| {
-            id.strip_suffix(CUSTOM_SUFFIX)
-                .filter(|base| properties.get(*base).is_some_and(is_choice))
-                .is_some_and(|_| is_text(&properties[id]) && !required.contains(id))
+            CUSTOM_SUFFIXES
+                .iter()
+                .filter_map(|suffix| id.strip_suffix(suffix))
+                .any(|base| properties.get(base).is_some_and(is_choice))
+                && is_text(&properties[id])
+                && !required.contains(id)
         };
         let fields = properties
             .iter()
             .filter(|(id, _)| !companion(id))
             .map(|(id, field)| {
-                let custom = format!("{id}{CUSTOM_SUFFIX}");
-                let custom = properties
-                    .contains_key(&custom)
-                    .then_some(custom)
-                    .filter(|custom| companion(custom));
+                let custom = CUSTOM_SUFFIXES
+                    .iter()
+                    .map(|suffix| format!("{id}{suffix}"))
+                    .find(|custom| properties.contains_key(custom) && companion(custom));
                 Field::parse(id, field, required.contains(id.as_str()), custom)
             })
             .collect::<Option<Vec<_>>>()?;
@@ -166,6 +175,18 @@ impl Form {
                     content.insert(id.clone(), value);
                 }
                 if !typed.is_empty() {
+                    if field.other {
+                        if field.question.multi_select {
+                            if let Value::Array(values) = content
+                                .entry(id.clone())
+                                .or_insert_with(|| Value::Array(Vec::new()))
+                            {
+                                values.push(json!(OTHER));
+                            }
+                        } else {
+                            content.insert(id.clone(), json!(OTHER));
+                        }
+                    }
                     content.insert(custom.clone(), Value::String(typed));
                 }
                 continue;
@@ -199,6 +220,7 @@ impl Form {
 
 impl Field {
     fn parse(id: &str, schema: &Value, required: bool, custom: Option<String>) -> Option<Self> {
+        let mut other = false;
         let mut options = Vec::new();
         let mut values = HashMap::new();
         let multi_select = schema["type"] == "array";
@@ -229,12 +251,21 @@ impl Field {
                 {
                     for choice in entries {
                         let value = choice["const"].as_str()?;
+                        if custom.is_some() && value == OTHER {
+                            other = true;
+                            continue;
+                        }
                         let title = choice["title"].as_str().unwrap_or(value);
                         add(title, str_at(choice, "description"), json!(value))?;
                     }
                 } else if let Some(entries) = choices["enum"].as_array() {
                     for entry in entries {
-                        add(entry.as_str()?, "", entry.clone())?;
+                        let value = entry.as_str()?;
+                        if custom.is_some() && value == OTHER {
+                            other = true;
+                            continue;
+                        }
+                        add(value, "", entry.clone())?;
                     }
                 } else if multi_select {
                     return None;
@@ -282,6 +313,7 @@ impl Field {
             required,
             skip,
             custom,
+            other,
             number,
         })
     }

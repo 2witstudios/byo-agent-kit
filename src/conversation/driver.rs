@@ -109,11 +109,14 @@ pub enum PermissionMode {
     /// Leave approvals to the agent's own configuration.
     #[default]
     AgentDefault,
-    /// Ask before edits and commands.
+    /// Ask before edits and commands. An ACP agent that is not known to have
+    /// such a mode does not open. For ACP agents the mode is enforced at
+    /// opening; later changes are shown, not reverted.
     Ask,
-    /// Edit files freely; ask before commands.
+    /// Edit files freely; ask before commands. An ACP agent that is not known
+    /// to have such a mode does not open.
     AcceptEdits,
-    /// Never ask.
+    /// Never ask. ACP agents keep their own setting, so they may still ask.
     Auto,
     /// Use the agent’s native planning mode.
     Plan,
@@ -162,6 +165,10 @@ impl CodexSandbox {
 
 #[derive(Debug, Clone, Default)]
 pub struct OpenOptions {
+    /// The agent's type, as in [`AGENTS`](super::AGENTS). The ACP driver
+    /// reads it to know which of the agent's modes asks before it acts, and
+    /// refuses `Ask` and `AcceptEdits` when that is not known.
+    pub agent: Option<String>,
     pub cwd: String,
     /// The agent's own session ID to reopen.
     pub resume: Option<String>,
@@ -172,6 +179,9 @@ pub struct OpenOptions {
     /// Import history when explicitly switching to another native session.
     pub import_history: bool,
     /// Materialize a user-requested empty session so its identity survives restart.
+    /// pi writes nothing to disk before its first reply. Its driver reports the
+    /// ID at once, but until the agent has spoken reopen it with `session_id`,
+    /// which makes the session if it is missing, not with `resume`.
     pub persist_fresh: bool,
     /// A session ID chosen up front, for agents that accept one.
     pub session_id: Option<String>,
@@ -202,6 +212,19 @@ pub struct OpenOptions {
     /// usual. For a host that launched the agent in bypass permissions and
     /// wants it not to stop. Only the Claude driver uses it.
     pub allow_safety_checks: bool,
+    /// The sign-in method (`authMethods[].id`) an ACP agent should use when
+    /// it refuses a session until the person signs in. Without one the
+    /// driver tries only methods known to use a saved sign-in, so that
+    /// nothing opens a browser with nobody there. Antigravity is the
+    /// exception: one method both uses the saved sign-in and, without one,
+    /// opens a browser. `restore_only` leaves it out. Only the ACP driver
+    /// uses it.
+    pub auth_method: Option<String>,
+    /// Where the host wrote [`pi::APPROVAL_EXTENSION`](super::pi::APPROVAL_EXTENSION).
+    /// pi runs every tool without asking unless this is loaded, and a pi
+    /// session asked to [`PermissionMode::Ask`] or `AcceptEdits` without it
+    /// fails to open. Only the pi driver uses it.
+    pub approval_extension: Option<String>,
 }
 
 /// Remote Control asked for at launch.
@@ -360,6 +383,10 @@ pub trait Driver: Send {
         request_id: &str,
         decision: &Decision,
     ) -> Result<Vec<Effect>, DriverError>;
+    /// The last lines the program wrote to stderr, given just before
+    /// [`closed`](Self::closed) by a host that keeps them. Only the pi driver
+    /// reads them, to tell a missing sign-in from a missing session.
+    fn stderr(&mut self, _tail: &str) {}
     /// The process exited.
     fn closed(&mut self, exit_code: Option<i32>) -> Vec<Effect>;
     /// True while a turn is running or messages are queued.
@@ -689,6 +716,27 @@ pub fn pretty(value: &Value) -> String {
         Value::String(s) => s.clone(),
         other => serde_json::to_string_pretty(other).unwrap_or_default(),
     }
+}
+
+/// The text with each mention as `@path`, unless the text already names it.
+pub(super) fn with_mentions(text: &str, mentions: &[Mention]) -> String {
+    let mut out = text.to_owned();
+    for mention in mentions {
+        let path = &mention.path;
+        let token = if path.contains(char::is_whitespace) {
+            format!("@\"{path}\"")
+        } else {
+            format!("@{path}")
+        };
+        if out.contains(&token) {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        out.push_str(&token);
+    }
+    out
 }
 
 /// A plain before/after diff: every old line removed, every new line added.

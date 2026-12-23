@@ -6,10 +6,12 @@
 pub mod acp;
 mod acp_form;
 pub mod action;
+pub mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod driver;
 pub mod input;
+pub mod pi;
 mod reduce;
 
 use std::collections::BTreeMap;
@@ -20,6 +22,7 @@ pub use action::{
     ActionReply, ActionResult, ActionToken, ContextCategory, ConversationAction, ModelUsage,
     PermissionAction, ReviewTarget, SavedPermission, SessionOrigin, SessionStats, ToolUsage,
 };
+pub use catalog::{AGENTS, AgentInfo, Checked};
 pub use driver::{
     CodexSandbox, Driver, DriverError, Effect, NativeSession, OpenOptions, PermissionMode,
     PreparedAttachment, RemoteControl, SendIds,
@@ -42,6 +45,8 @@ pub enum DriverKind {
     Codex,
     /// Agent Client Protocol: OpenCode, Gemini, Cursor and any other ACP agent.
     Acp,
+    /// pi's RPC mode.
+    Pi,
 }
 
 /// The first dotted number in a version string, as comparable parts.
@@ -58,27 +63,18 @@ impl DriverKind {
             Self::Claude => Box::new(claude::ClaudeDriver::new(options)),
             Self::Codex => Box::new(codex::CodexDriver::new(options)),
             Self::Acp => Box::new(acp::AcpDriver::new(options)),
+            Self::Pi => Box::new(pi::PiDriver::new(options)),
         }
     }
 
-    /// The driver an agent type uses by default, if it has one.
+    /// The driver an agent type uses by default, if it has one ([`AGENTS`]).
     pub fn for_agent(agent_type: &str) -> Option<Self> {
-        match agent_type {
-            "claude" => Some(Self::Claude),
-            "codex" => Some(Self::Codex),
-            "opencode" | "gemini" | "cursor" => Some(Self::Acp),
-            _ => None,
-        }
+        catalog::agent(agent_type).map(|agent| agent.driver)
     }
 
     /// Args that put the agent's own command into its structured mode.
     pub fn default_protocol_args(agent_type: &str) -> &'static [&'static str] {
-        match agent_type {
-            "codex" => &["app-server"],
-            "opencode" | "cursor" => &["acp"],
-            "gemini" => &["--experimental-acp"],
-            _ => &[],
-        }
+        catalog::agent(agent_type).map_or(&[], |agent| agent.protocol_args)
     }
 }
 

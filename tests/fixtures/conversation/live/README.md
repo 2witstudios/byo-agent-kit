@@ -44,6 +44,17 @@ Recorded 2026-12-07 with Claude Code 2.1.335 in a scratch git repo by a scripted
 | `claude-tui-shift-tab` | **Claude Code 2.1.337's interactive TUI**, run in a pty with no message sent: the footer mode after each Shift+Tab, for a plain launch, `--permission-mode default` and `--allow-dangerously-skip-permissions`. Lines are `{"call":"launch"\|"key"\|"screen"}`. Auto sits after plan (and after bypassPermissions when that is allowed) because the account's models say `supportsAutoMode: true` |
 | `claude-modes` | **Claude Code 2.1.337 through a real PurePoint daemon**, launched from the launchArgs `--dangerously-skip-permissions --chrome --rc` with the account's own login (Remote Control refuses a token-only login). Claude starts in `bypassPermissions`. The driver's `remote_control` request gets the session link, and `bridge_state` goes ready → connected. `echo plain-ok` runs with no ask, while `rm -rf $(cat stale.txt)` asks anyway (`decision_reason_type: safetyCheck`) and is denied. Then Plan is chosen and the plan approved, and Claude reports `bypassPermissions` on `system/status` by itself. Calls are the daemon's: `send`, `set_mode`, `respond`, and `launch` (the argv, with no `--chrome` or `--rc`). Written by PurePoint's `live_modes.py` |
 
+## pi captures
+
+Recorded 2026-12-22 by the kit's own `PiDriver` running the real pi 1.1.0 (`pi --mode rpc`) with an isolated config folder; MOCK PROVIDER, a local server that scripts the replies. System prompts, the skill list and the messages repeated in `agent_end` were taken out. Calls are the driver's. `src/conversation/pi/tests.rs` replays them.
+
+| File | Covers |
+|---|---|
+| `pi-tools` | a reply with reasoning; a command allowed for the session; steering; a write denied, then allowed; accept-edits; an edit and a read |
+| `pi-control` | stops while writing, asking and retrying; a 401; `/compact`; model and effort changes; rename, stats, automatic compaction |
+| `pi-resume` | `--session` with the history of `pi-tools` |
+| `pi-fork` | `--fork`, cut before the second message, then a new message |
+
 ## OpenCode captures (CLI-parity gap round)
 
 Recorded 2026-12-07 by the scripted ACP client in `/tmp`-scratch repos, scrubbed to `/work`.
