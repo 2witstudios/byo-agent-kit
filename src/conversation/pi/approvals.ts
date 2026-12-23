@@ -4,6 +4,9 @@
 // `pi --mode rpc` before each one. The program decides what needs a person: this
 // file holds no policy, so every tool call is reported. A call that gets no
 // answer, or runs where nobody can answer, is blocked.
+//
+// pi runs extensions in the order they were loaded, this one first. Another one
+// can still change a call after it was approved here.
 export default function (pi: any) {
   pi.on("session_start", async (_event: any, ctx: any) => {
     ctx.ui.setStatus("byo-agent-kit/approvals", "1");

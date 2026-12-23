@@ -42,6 +42,42 @@ pub struct AgentInfo {
     pub checked: Checked,
     /// The version it was checked with.
     pub version: Option<&'static str>,
+    /// The oldest version this package can drive, where one is known.
+    pub min_version: Option<&'static str>,
+    /// The ACP session mode in which the agent asks before it edits a file
+    /// or runs a command, read from its source. Without one,
+    /// [`PermissionMode::Ask`](super::PermissionMode::Ask) is refused: the
+    /// agent may act without asking. Always absent for agents with a driver
+    /// of their own, which sets this itself.
+    pub ask_mode: Option<&'static str>,
+    /// The same for [`PermissionMode::AcceptEdits`](super::PermissionMode::AcceptEdits):
+    /// edits run, commands are asked about.
+    pub accept_edits_mode: Option<&'static str>,
+}
+
+impl AgentInfo {
+    /// What to tell the person when `version` is too old to drive. None
+    /// when it is new enough, or either version is not known.
+    pub fn outdated(&self, version: &str) -> Option<String> {
+        let needed = self.min_version?;
+        (super::version_parts(version)? < super::version_parts(needed)?).then(|| {
+            format!(
+                "{} {version} is too old. Update it to {needed} or later.",
+                self.name
+            )
+        })
+    }
+
+    const fn asks(mut self, ask: &'static str, accept_edits: Option<&'static str>) -> Self {
+        self.ask_mode = Some(ask);
+        self.accept_edits_mode = accept_edits;
+        self
+    }
+
+    const fn since(mut self, version: &'static str) -> Self {
+        self.min_version = Some(version);
+        self
+    }
 }
 
 const fn acp(
@@ -63,6 +99,9 @@ const fn acp(
         docs,
         checked: checked.0,
         version: checked.1,
+        min_version: None,
+        ask_mode: None,
+        accept_edits_mode: None,
     }
 }
 
@@ -84,6 +123,9 @@ pub const AGENTS: &[AgentInfo] = &[
         docs: "https://code.claude.com/docs",
         checked: Checked::Conversation,
         version: None,
+        min_version: None,
+        ask_mode: None,
+        accept_edits_mode: None,
     },
     AgentInfo {
         id: "codex",
@@ -95,6 +137,9 @@ pub const AGENTS: &[AgentInfo] = &[
         docs: "https://developers.openai.com/codex/cli",
         checked: Checked::Conversation,
         version: None,
+        min_version: None,
+        ask_mode: None,
+        accept_edits_mode: None,
     },
     acp(
         "opencode",
@@ -115,6 +160,10 @@ pub const AGENTS: &[AgentInfo] = &[
         docs: "https://github.com/earendil-works/pi",
         checked: Checked::Conversation,
         version: Some("1.1.0"),
+        // The first to say whether a prompt starts a run (`disposition`).
+        min_version: Some("0.99.0"),
+        ask_mode: None,
+        accept_edits_mode: None,
     },
     acp(
         "antigravity",
@@ -169,7 +218,10 @@ pub const AGENTS: &[AgentInfo] = &[
         Some("gemini"),
         "https://github.com/google-gemini/gemini-cli",
         handshake("0.74.1"),
-    ),
+    )
+    // `--acp` was `--experimental-acp` before.
+    .since("0.33.0")
+    .asks("default", Some("autoEdit")),
     acp(
         "kimi",
         "Kimi Code",
@@ -178,7 +230,8 @@ pub const AGENTS: &[AgentInfo] = &[
         Some("kimi login"),
         "https://github.com/MoonshotAI/kimi-code",
         handshake("2.10.2"),
-    ),
+    )
+    .asks("default", None),
     acp(
         "qwen",
         "Qwen Code",
@@ -187,7 +240,8 @@ pub const AGENTS: &[AgentInfo] = &[
         Some("qwen"),
         "https://github.com/QwenLM/qwen-code",
         handshake("0.31.0"),
-    ),
+    )
+    .asks("default", Some("auto-edit")),
     acp(
         "droid",
         "Droid",
@@ -232,7 +286,9 @@ pub const AGENTS: &[AgentInfo] = &[
         Some("goose configure"),
         "https://github.com/block/goose",
         DOCUMENTED,
-    ),
+    )
+    // Without this it runs everything: its own default is `auto`.
+    .asks("approve", None),
     acp(
         "kiro",
         "Kiro",
@@ -268,7 +324,8 @@ pub const AGENTS: &[AgentInfo] = &[
         Some("vibe --setup"),
         "https://github.com/mistralai/mistral-vibe",
         DOCUMENTED,
-    ),
+    )
+    .asks("ask", Some("accept-edits")),
 ];
 
 /// The agent a host saved as `id`.
@@ -297,6 +354,24 @@ mod tests {
                 assert_eq!(agent.version, None, "{}", agent.id);
             }
         }
+    }
+
+    #[test]
+    fn given_a_version_should_refuse_only_one_known_to_be_too_old() {
+        for (id, version, outdated) in [
+            ("pi", "0.98.9", true),
+            ("pi", "0.99.0", false),
+            ("pi", "1.1.0", false),
+            ("pi", "unknown", false),
+            ("gemini", "0.32.1", true),
+            ("gemini", "0.33.0", false),
+            ("goose", "0.0.1", false),
+        ] {
+            let message = agent(id).unwrap().outdated(version);
+            assert_eq!(message.is_some(), outdated, "{id} {version}");
+        }
+        let message = agent("pi").unwrap().outdated("0.80.4").unwrap();
+        assert!(message.contains("0.99.0"), "{message}");
     }
 
     #[test]

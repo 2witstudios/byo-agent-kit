@@ -638,6 +638,7 @@ fn given_accept_edits_should_ask_about_paths_outside_the_workspace() {
     {
         use std::os::unix::fs::symlink;
         symlink(outside.path(), root.path().join("link")).unwrap();
+        symlink(outside.path(), root.path().join("a link")).unwrap();
         symlink(outside.path().join("new"), root.path().join("dangling")).unwrap();
     }
     let mut h = Harness::running(OpenOptions {
@@ -663,7 +664,14 @@ fn given_accept_edits_should_ask_about_paths_outside_the_workspace() {
         ("", None),
     ];
     if cfg!(unix) {
-        cases.extend([("link/a.txt", None), ("dangling", None)]);
+        // pi writes to "a link", whichever space the path has.
+        cases.extend([
+            ("link/a.txt", None),
+            ("dangling", None),
+            ("a\u{a0}link/x", None),
+            ("a\u{3000}link/x", None),
+            ("a\u{a0}file", Some(true)),
+        ]);
     }
     for (index, (path, expected)) in cases.into_iter().enumerate() {
         // when
@@ -890,6 +898,159 @@ fn given_a_command_an_extension_handled_should_end_the_turn_without_a_run() {
 }
 
 #[test]
+fn given_a_pi_that_does_not_say_whether_a_run_follows_should_not_wait_for_one() {
+    // given: 0.98 answers a prompt without `disposition`
+    let mut h = Harness::open(options());
+    h.send("/mine");
+    h.send("next");
+
+    // when
+    h.answer("prompt", Value::Null);
+
+    // then
+    assert!(h.driver.broken());
+    assert!(!h.driver.busy());
+    let outcomes = h.outcomes();
+    assert_eq!(outcomes.len(), 2);
+    for (status, error) in outcomes {
+        assert_eq!(status, TurnStatus::Failed);
+        assert!(error.unwrap().contains("0.99.0"));
+    }
+    assert_eq!(h.count("abort"), 1);
+    assert_eq!(h.count("prompt"), 1);
+}
+
+#[test]
+fn given_a_pi_known_to_be_too_old_should_not_open() {
+    for (version, opens) in [("0.80.4", false), ("0.98.9", false), ("0.99.0", true)] {
+        // when
+        let mut h = Harness::new(OpenOptions {
+            agent_version: Some(version.into()),
+            ..options()
+        });
+        h.send("hi");
+
+        // then
+        assert_eq!(h.driver.broken(), !opens, "{version}");
+        assert_eq!(h.writes.is_empty(), !opens, "{version}");
+        assert_eq!(h.driver.busy(), opens, "{version}");
+        if !opens {
+            assert!(h.notices()[0].contains("Update it to 0.99.0"));
+        }
+    }
+}
+
+#[test]
+fn given_another_session_than_the_one_asked_for_should_not_use_it() {
+    for (opened, right) in [("abcd-1", false), ("abcd", true)] {
+        // given: pi takes "abcd" as the start of an ID
+        let mut h = Harness::new(OpenOptions {
+            resume: Some("abcd".into()),
+            import_history: true,
+            ..options()
+        });
+        h.announce();
+        h.send("hi");
+
+        // when
+        h.answer("get_state", json!({"sessionId": opened, "messageCount": 2}));
+        h.answer(
+            "get_entries",
+            json!({"entries": [
+            {"id": "e1", "type": "message", "message": {"role": "user", "content": "theirs"}},
+        ], "leafId": "e1"}),
+        );
+
+        // then
+        assert_eq!(h.driver.broken(), !right, "{opened}");
+        assert_eq!(h.history.is_empty(), !right, "{opened}");
+        assert_eq!(h.count("prompt"), usize::from(right), "{opened}");
+        // What the host has saved still names the session it asked for.
+        assert_eq!(
+            h.snapshot().thread.native_session_id.as_deref(),
+            Some("abcd")
+        );
+    }
+}
+
+#[test]
+fn given_an_extension_command_that_switched_sessions_should_name_the_new_one() {
+    for (messages, reported) in [(4, Some("s2")), (0, None)] {
+        // given
+        let mut h = Harness::running(options());
+        h.tool_call("a", "bash", json!({"command": "ls"}));
+        h.choose(ALLOW_SESSION);
+        h.feed(json!({"type": "message_end", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": "ok"}], "stopReason": "stop",
+        }}));
+        h.settle();
+        assert_eq!(h.snapshot().thread.native_session_id.as_deref(), Some("s1"));
+
+        // when
+        h.send("/switch");
+        h.answer("prompt", json!({"disposition": "handled"}));
+        h.answer(
+            "get_state",
+            json!({"sessionId": "s2", "messageCount": messages}),
+        );
+
+        // then: with the new ID, and nothing allowed there yet
+        assert_eq!(h.snapshot().thread.native_session_id.as_deref(), reported);
+        h.send("go");
+        h.tool_call("b", "bash", json!({"command": "ls"}));
+        assert_eq!(h.verdict("b"), None);
+    }
+}
+
+#[test]
+fn given_a_history_too_long_to_arrive_should_open_and_say_so() {
+    // given
+    let mut h = Harness::new(OpenOptions {
+        resume: Some("s1".into()),
+        import_history: true,
+        ..options()
+    });
+    h.announce();
+    h.answer("get_state", json!({"sessionId": "s1", "messageCount": 2}));
+    assert!(!h.driver.session_opened());
+
+    // when: the host dropped the line, and the next answer comes
+    h.answer("get_session_stats", json!({}));
+
+    // then
+    assert!(h.driver.session_opened());
+    assert!(
+        h.notices()
+            .iter()
+            .any(|text| text.contains("could not be shown"))
+    );
+    h.answer(
+        "get_fork_messages",
+        json!({"messages": [{"entryId": "u1", "text": "a"}]}),
+    );
+    h.send("go");
+    h.answer("prompt", json!({"disposition": "started"}));
+    h.feed(json!({"type": "agent_start"}));
+    h.settle();
+    assert_eq!(h.wrote("get_entries")["since"], "u1");
+}
+
+#[test]
+fn given_a_resume_without_history_should_not_ask_for_all_of_it() {
+    // given
+    let mut h = Harness::new(OpenOptions {
+        resume: Some("s1".into()),
+        ..options()
+    });
+
+    // then
+    assert_eq!(h.count("get_entries"), 0);
+    h.announce();
+    h.answer("get_state", json!({"sessionId": "s1", "messageCount": 2}));
+    assert!(h.driver.session_opened());
+}
+
+#[test]
 fn given_a_refused_prompt_should_fail_the_turn_and_send_the_next() {
     // given
     let mut h = Harness::open(options());
@@ -1045,6 +1206,44 @@ fn given_a_missing_session_should_say_it_may_be_gone() {
     let outcomes = h.outcomes();
     assert_eq!(outcomes.len(), 1);
     assert!(outcomes[0].1.unwrap().contains("may no longer exist"));
+}
+
+#[test]
+fn given_a_reopen_while_signed_out_should_say_to_sign_in() {
+    for (stderr, kind, says) in [
+        (
+            "No models available. Use /login to log into a provider",
+            FailureKind::Auth,
+            "/login",
+        ),
+        (
+            "No session found matching 'old'",
+            FailureKind::Other,
+            "may no longer exist",
+        ),
+        ("", FailureKind::Other, "may not be signed in"),
+    ] {
+        // given
+        let mut h = Harness::new(OpenOptions {
+            resume: Some("old".into()),
+            ..options()
+        });
+        h.send("hi");
+
+        // when
+        h.driver.stderr(stderr);
+        let effects = h.driver.closed(Some(1));
+        h.absorb(effects);
+
+        // then
+        let ended = h.events.iter().find_map(|event| match event {
+            Event::TurnEnded { failure, error, .. } => Some((*failure, error.clone())),
+            _ => None,
+        });
+        let (failure, error) = ended.unwrap();
+        assert_eq!(failure, Some(kind), "{stderr}");
+        assert!(error.unwrap().contains(says), "{stderr}");
+    }
 }
 
 #[test]

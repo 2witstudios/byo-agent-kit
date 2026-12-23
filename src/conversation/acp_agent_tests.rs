@@ -3,7 +3,9 @@
 //! never run signed in.
 
 use super::*;
-use crate::conversation::{PlanStatus, RequestKind, SettingKind, SteerOutcome};
+use crate::conversation::{
+    AgentInfo, PermissionMode, PlanStatus, RequestKind, SettingKind, SteerOutcome,
+};
 
 fn error(h: &mut Harness, code: i64, message: &str) {
     let id = h.last_write()["id"].clone();
@@ -622,4 +624,164 @@ fn given_copilot_should_always_set_the_configured_model() {
     // when / then
     assert_eq!(h.last_write()["params"]["configId"], "model");
     h.answer(config_session("a/one", "build", "low"));
+}
+
+/// What an agent offers as modes, the older way and as an option.
+fn modes(current: &str, ids: &[&str], as_option: bool) -> Value {
+    let named =
+        |key: &str| -> Vec<Value> { ids.iter().map(|id| json!({key: id, "name": id})).collect() };
+    if as_option {
+        json!({"sessionId": SESSION, "configOptions": [{
+            "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+            "currentValue": current, "options": named("value"),
+        }]})
+    } else {
+        json!({"sessionId": SESSION, "modes": {
+            "currentModeId": current, "availableModes": named("id"),
+        }})
+    }
+}
+
+fn asking(agent: Option<&str>, permission: PermissionMode) -> Harness {
+    let mut h = Harness::new(OpenOptions {
+        agent: agent.map(str::to_owned),
+        permission,
+        ..options()
+    });
+    h.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+    h
+}
+
+fn prompts(h: &Harness) -> usize {
+    h.writes
+        .iter()
+        .filter(|write| write["method"] == "session/prompt")
+        .count()
+}
+
+#[test]
+fn given_ask_should_enter_the_agents_own_asking_mode_before_the_first_prompt() {
+    let ask = PermissionMode::Ask;
+    let edits = PermissionMode::AcceptEdits;
+    for (agent, permission, mode) in [
+        ("goose", ask, "approve"),
+        ("gemini", ask, "default"),
+        ("gemini", edits, "autoEdit"),
+        ("qwen", ask, "default"),
+        ("qwen", edits, "auto-edit"),
+        ("kimi", ask, "default"),
+        ("vibe", ask, "ask"),
+        ("vibe", edits, "accept-edits"),
+    ] {
+        for as_option in [false, true] {
+            // given: an agent that would run everything
+            let mut h = asking(Some(agent), permission);
+            h.answer(json!({"protocolVersion": 1, "agentCapabilities": {}}));
+
+            // when
+            h.answer(modes("auto", &["auto", mode], as_option));
+
+            // then
+            let request = h.last_write().clone();
+            let key = if as_option { "value" } else { "modeId" };
+            assert_eq!(request["params"][key], mode, "{agent}");
+            assert_eq!(prompts(&h), 0, "{agent}");
+            h.answer(if as_option {
+                modes(mode, &["auto", mode], true)
+            } else {
+                json!({})
+            });
+            assert_eq!(h.snapshot().session.current_mode.as_deref(), Some(mode));
+            assert_eq!(prompts(&h), 1, "{agent}");
+        }
+    }
+}
+
+#[test]
+fn given_an_agent_not_known_to_ask_should_not_be_started() {
+    // given
+    let known = |permission| {
+        let mode = move |agent: &AgentInfo| match permission {
+            PermissionMode::Ask => agent.ask_mode,
+            _ => agent.accept_edits_mode,
+        };
+        crate::AGENTS
+            .iter()
+            .filter(move |agent| agent.driver == DriverKind::Acp && mode(agent).is_none())
+            .map(|agent| Some(agent.id))
+            .chain([None, Some("something-else")])
+    };
+    for permission in [PermissionMode::Ask, PermissionMode::AcceptEdits] {
+        for agent in known(permission) {
+            // when
+            let h = asking(agent, permission);
+
+            // then
+            assert!(h.driver.broken(), "{agent:?}");
+            assert!(!h.driver.starting(), "{agent:?}");
+            assert!(h.writes.is_empty(), "{agent:?}");
+            assert!(h.notices()[0].contains("own settings"), "{agent:?}");
+        }
+    }
+    let default = asking(Some("cursor"), PermissionMode::AgentDefault);
+    assert!(!default.driver.broken());
+}
+
+#[test]
+fn given_an_asking_mode_that_cannot_be_entered_should_send_no_prompt() {
+    let start = |session: Value| {
+        let mut h = asking(Some("goose"), PermissionMode::Ask);
+        h.answer(json!({"protocolVersion": 1, "agentCapabilities": {}}));
+        h.answer(session);
+        h
+    };
+    // Not offered.
+    let gone = start(modes("auto", &["auto"], false));
+    let none = start(json!({"sessionId": SESSION}));
+    // Refused.
+    let mut refused = start(modes("auto", &["auto", "approve"], false));
+    error(&mut refused, -32602, "no such mode");
+    // Answered, but still in the other mode.
+    let mut ignored = start(modes("auto", &["auto", "approve"], true));
+    ignored.answer(modes("auto", &["auto", "approve"], true));
+
+    for h in [gone, none, refused, ignored] {
+        assert!(h.driver.broken());
+        assert_eq!(prompts(&h), 0);
+        assert!(!h.driver.session_opened());
+    }
+}
+
+#[test]
+fn given_a_gemini_without_acp_should_say_to_update() {
+    // when: its version is known
+    let old = |version: Option<&str>| {
+        Harness::new(OpenOptions {
+            agent: Some("gemini".into()),
+            agent_version: version.map(str::to_owned),
+            ..options()
+        })
+    };
+    let known = old(Some("0.32.1"));
+    // or it leaves at once over a flag it does not know
+    let mut unknown = old(None);
+    unknown.send(UserMessage {
+        text: "go".into(),
+        ..Default::default()
+    });
+    let effects = unknown.driver.closed(Some(1));
+    unknown.absorb(effects);
+
+    // then
+    assert!(known.writes.is_empty());
+    assert!(known.notices()[0].contains("0.33.0"));
+    let error = unknown.events.iter().find_map(|event| match event {
+        Event::TurnEnded { error, .. } => error.clone(),
+        _ => None,
+    });
+    assert!(error.unwrap().contains("0.33.0"));
+    assert!(!old(Some("0.33.0")).driver.broken());
 }

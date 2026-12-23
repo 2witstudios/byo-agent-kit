@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::PreparedAttachment;
 use super::acp_form::Form;
+use super::catalog::AgentInfo;
 use super::driver::{
     ClientInfo, GoalCommand, GoalSource, NativeSession, Turns, content_text, native_goal, pretty,
     replace_diff, scoped, slash_command, str_at,
@@ -123,7 +124,8 @@ enum Call {
     Setting {
         setting: Setting,
         legacy_value: Option<String>,
-        startup_plan: bool,
+        /// The mode the session must be in before anything is sent.
+        required: Option<String>,
     },
     /// One of the agent's own options ([`SessionInfoUpdate::settings`]).
     Option {
@@ -757,6 +759,62 @@ impl AcpDriver {
         self.calls
             .values()
             .any(|call| matches!(call, Call::FollowUp { .. }))
+    }
+
+    /// The mode the session has to be in for what the host asked. Taken out
+    /// of `settings`: one the person chose meanwhile stands in for the
+    /// host's, except that any other than plan leaves plan mode unrequired.
+    fn required_mode(&self, settings: &mut Vec<(Setting, String)>) -> Option<String> {
+        let mode = match self.options.permission {
+            PermissionMode::AgentDefault | PermissionMode::Auto => return None,
+            PermissionMode::Plan => "plan",
+            asking => self.asking_mode(asking)?,
+        };
+        let chosen = settings
+            .iter()
+            .position(|(setting, _)| *setting == Setting::Mode);
+        if self.options.permission == PermissionMode::Plan
+            && chosen.is_some_and(|at| settings[at].1 != "plan")
+        {
+            return None;
+        }
+        Some(chosen.map_or_else(|| mode.to_owned(), |at| settings.remove(at).1))
+    }
+
+    /// The agent's own name for `permission`, when it is known.
+    fn asking_mode(&self, permission: PermissionMode) -> Option<&'static str> {
+        let agent = self.info()?;
+        match permission {
+            PermissionMode::Ask => agent.ask_mode,
+            PermissionMode::AcceptEdits => agent.accept_edits_mode,
+            _ => None,
+        }
+    }
+
+    fn info(&self) -> Option<&'static AgentInfo> {
+        super::catalog::agent(self.options.agent.as_deref()?)
+    }
+
+    /// Why this agent cannot be opened as asked, known before it starts.
+    fn refused(&self) -> Option<String> {
+        let info = self.info();
+        if let (Some(info), Some(version)) = (info, &self.options.agent_version)
+            && let Some(outdated) = info.outdated(version)
+        {
+            return Some(outdated);
+        }
+        let permission = self.options.permission;
+        let wanted = match permission {
+            PermissionMode::Ask => "ask before it edits files or runs commands",
+            PermissionMode::AcceptEdits => "ask before it runs commands",
+            _ => return None,
+        };
+        self.asking_mode(permission).is_none().then(|| {
+            format!(
+                "{} is not known to have a mode that makes it {wanted}, so it was not started. Start it with its own settings instead.",
+                info.map_or("This agent", |info| info.name)
+            )
+        })
     }
 
     fn open_failed(&mut self, error: String, out: &mut Vec<Effect>) {
@@ -1721,7 +1779,7 @@ impl AcpDriver {
     /// offers no way to change it. A value the agent did not list is the
     /// host's to refuse (REQ-CONV-026); the agent refuses it too, and the
     /// lists OpenCode sends can be long, so it is passed through.
-    fn setting(&mut self, setting: Setting, value: &str, startup_plan: bool) -> Vec<Effect> {
+    fn setting(&mut self, setting: Setting, value: &str, required: bool) -> Vec<Effect> {
         let control = match setting {
             Setting::Model => self.model_control.clone(),
             Setting::Mode => self.mode_control.clone(),
@@ -1764,7 +1822,7 @@ impl AcpDriver {
         let call = Call::Setting {
             setting,
             legacy_value,
-            startup_plan,
+            required: required.then(|| value.to_owned()),
         };
         vec![self.call(call, method, params)]
     }
@@ -2496,18 +2554,30 @@ impl AcpDriver {
                 {
                     settings.insert(0, (Setting::Model, model));
                 }
-                if self.options.permission == PermissionMode::Plan
-                    && !settings
-                        .iter()
-                        .any(|(setting, value)| *setting == Setting::Mode && value != "plan")
-                {
-                    let plan = self.setting(Setting::Mode, "plan", true);
-                    if plan.is_empty() {
-                        self.open_failed("The agent does not offer plan mode.".into(), out);
+                if let Some(mode) = self.required_mode(&mut settings) {
+                    let plan = self.options.permission == PermissionMode::Plan;
+                    // An agent may take a mode it does not have and change
+                    // nothing, so it has to be one it offers.
+                    let offered = plan || self.modes.iter().any(|option| option.id == mode);
+                    let request = if offered {
+                        self.setting(Setting::Mode, &mode, true)
+                    } else {
+                        Vec::new()
+                    };
+                    if request.is_empty() {
+                        self.open_failed(
+                            if plan {
+                                "The agent does not offer plan mode.".into()
+                            } else {
+                                format!(
+                                    "The agent does not offer its {mode} mode, so it may act without asking."
+                                )
+                            },
+                            out,
+                        );
                         return;
                     }
-                    settings.retain(|(setting, _)| *setting != Setting::Mode);
-                    out.extend(plan);
+                    out.extend(request);
                 }
                 let model_change = self.model_control.is_some()
                     && settings
@@ -2706,12 +2776,12 @@ impl AcpDriver {
             Call::Setting {
                 setting,
                 legacy_value,
-                startup_plan,
+                required,
             } => {
                 if let Some(error) = error {
-                    if startup_plan {
+                    if let Some(mode) = required {
                         self.open_failed(
-                            format!("The agent could not enter plan mode: {error}"),
+                            format!("The agent could not enter {mode} mode: {error}"),
                             out,
                         );
                         return;
@@ -2724,15 +2794,15 @@ impl AcpDriver {
                 } else {
                     let options = &result["configOptions"];
                     self.config_options(options, out);
-                    if startup_plan
+                    if let Some(mode) = required
                         && !options.as_array().is_some_and(|options| {
                             options.iter().any(|option| {
-                                str_at(option, "category") == "mode"
-                                    && str_at(option, "currentValue") == "plan"
+                                first(option, &["category", "id"]) == "mode"
+                                    && str_at(option, "currentValue") == mode
                             })
                         })
                     {
-                        self.open_failed("The agent did not confirm plan mode.".into(), out);
+                        self.open_failed(format!("The agent did not confirm {mode} mode."), out);
                         return;
                     }
                 }
@@ -3228,6 +3298,13 @@ impl Driver for AcpDriver {
             },
             "clientInfo": self.client_info,
         });
+        if let Some(refused) = self.refused() {
+            let mut out = vec![Effect::event(Event::Thread {
+                thread: self.thread.clone(),
+            })];
+            self.open_failed(refused, &mut out);
+            return out;
+        }
         vec![
             Effect::event(Event::Thread {
                 thread: self.thread.clone(),
@@ -3261,7 +3338,7 @@ impl Driver for AcpDriver {
     }
 
     fn starting(&self) -> bool {
-        !self.initialized
+        (!self.initialized && self.open_error.is_none())
             || self.calls.values().any(|call| {
                 matches!(
                     call,
@@ -3608,10 +3685,20 @@ impl Driver for AcpDriver {
         self.pending.clear();
         self.tools.clear();
         self.held_settings.clear();
-        let error = match exit_code {
+        let mut error = match exit_code {
             Some(code) => format!("The agent exited with code {code}"),
             None => "The agent exited".into(),
         };
+        // An older version does not know the flag that starts ACP.
+        if !self.initialized
+            && let Some(AgentInfo {
+                name,
+                min_version: Some(needed),
+                ..
+            }) = self.info()
+        {
+            error = format!("{error} before it answered. {name} {needed} or later is needed.");
+        }
         self.calls.retain(|_, call| {
             if let Call::Goal {
                 message_id: Some(message_id),

@@ -109,11 +109,13 @@ pub enum PermissionMode {
     /// Leave approvals to the agent's own configuration.
     #[default]
     AgentDefault,
-    /// Ask before edits and commands.
+    /// Ask before edits and commands. An ACP agent that is not known to have
+    /// such a mode does not open.
     Ask,
-    /// Edit files freely; ask before commands.
+    /// Edit files freely; ask before commands. An ACP agent that is not known
+    /// to have such a mode does not open.
     AcceptEdits,
-    /// Never ask.
+    /// Never ask. ACP agents keep their own setting, so they may still ask.
     Auto,
     /// Use the agent’s native planning mode.
     Plan,
@@ -162,6 +164,10 @@ impl CodexSandbox {
 
 #[derive(Debug, Clone, Default)]
 pub struct OpenOptions {
+    /// The agent's type, as in [`AGENTS`](super::AGENTS). The ACP driver
+    /// reads it to know which of the agent's modes asks before it acts, and
+    /// refuses `Ask` and `AcceptEdits` when that is not known.
+    pub agent: Option<String>,
     pub cwd: String,
     /// The agent's own session ID to reopen.
     pub resume: Option<String>,
@@ -376,6 +382,10 @@ pub trait Driver: Send {
         request_id: &str,
         decision: &Decision,
     ) -> Result<Vec<Effect>, DriverError>;
+    /// The last lines the program wrote to stderr, given just before
+    /// [`closed`](Self::closed) by a host that keeps them. Only the pi driver
+    /// reads them, to tell a missing sign-in from a missing session.
+    fn stderr(&mut self, _tail: &str) {}
     /// The process exited.
     fn closed(&mut self, exit_code: Option<i32>) -> Vec<Effect>;
     /// True while a turn is running or messages are queued.

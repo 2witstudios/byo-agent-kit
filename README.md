@@ -61,7 +61,19 @@ For the last two rows, replies, tools and approvals follow the protocol and each
 
 **Signing in.** When an ACP agent refuses a session because nobody is signed in, the driver signs in once with a saved login. Set `OpenOptions::auth_method` to choose the method. Antigravity can open a browser to finish.
 
-**pi runs tools without asking.** To get approvals, write `pi::APPROVAL_EXTENSION` to a file and pass its path as `OpenOptions::approval_extension`. Without it, a pi session opens only with `PermissionMode::Auto` or `AgentDefault`. pi 0.80.4 or later is needed.
+**pi runs tools without asking.** To get approvals, write `pi::APPROVAL_EXTENSION` to a file and pass its path as `OpenOptions::approval_extension`. Without it, a pi session opens only with `PermissionMode::Auto` or `AgentDefault`. pi 0.99.0 or later is needed. Another pi extension can still change a tool call after you approved it.
+
+**Asking first.** `PermissionMode::Ask` and `AcceptEdits` open an ACP agent only when the kit knows which of its modes does that, and only once the agent confirms it is in that mode. Set `OpenOptions::agent` to the agent's `id`. Any other ACP agent, OpenCode and Cursor included, refuses these two and says why; open it with `AgentDefault` to keep its own settings, which may let it act without asking.
+
+| Agent | `Ask` | `AcceptEdits` |
+| --- | --- | --- |
+| Gemini CLI | `default` | `autoEdit` |
+| Qwen Code | `default` | `auto-edit` |
+| Mistral Vibe | `ask` | `accept-edits` |
+| Kimi Code | `default` | refused |
+| Goose | `approve` | refused |
+
+These come from each agent's source and have not been tried in a signed-in session. The agent's own rules still apply: a command its settings allow runs without asking.
 
 ## Install
 

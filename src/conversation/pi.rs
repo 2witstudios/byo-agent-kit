@@ -8,7 +8,14 @@
 //! The extension reports every tool call and this driver decides which need a
 //! person, so the mode can change during a session.
 //!
-//! Needs pi 0.80.4 or later (`agent_settled`). Checked against pi 1.1.0.
+//! The extension sees a call as pi hands it over. pi runs extensions in the
+//! order they were loaded, this one before the person's own, so another
+//! extension can still change a call after it was approved. A person who
+//! installs such an extension trusts it with that.
+//!
+//! Needs pi 0.99.0 or later: the first to say whether a prompt starts a run
+//! (`disposition`), without which a turn could wait for a run that never
+//! comes. Checked against pi 1.1.0.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -100,6 +107,9 @@ enum Call {
         users: Vec<String>,
         history: bool,
     },
+    /// The person's messages, to know which entry was the last before the
+    /// next turn. Far shorter than the entries themselves.
+    LastUser,
     Usage,
     Stats(ActionToken),
     Rename(ActionToken),
@@ -195,6 +205,8 @@ pub struct PiDriver {
     /// How many of them pi last said it still holds.
     queued: usize,
     entries_seen: Option<String>,
+    /// The end of what pi wrote to stderr.
+    stderr: String,
     run_users: Vec<String>,
     native_ids: HashMap<String, String>,
     notices: u64,
@@ -254,6 +266,7 @@ impl PiDriver {
             steered: VecDeque::new(),
             queued: 0,
             entries_seen: None,
+            stderr: String::new(),
             run_users: Vec::new(),
             native_ids: HashMap::new(),
             notices: 0,
@@ -317,6 +330,9 @@ impl PiDriver {
     fn open_failed(&mut self, error: String, out: &mut Vec<Effect>) {
         out.push(self.notice(NoticeLevel::Error, error.clone()));
         self.open_error = Some(error);
+        // The history of a session that is not the right one is not wanted.
+        self.calls
+            .retain(|_, call| !matches!(call, Call::Entries { .. }));
         self.pump(out);
     }
 
@@ -492,6 +508,7 @@ impl PiDriver {
             "" => "request failed".to_owned(),
             error => error.to_owned(),
         });
+        self.lost_history(str_at(frame, "id"), out);
         match call {
             Call::Cut => {
                 if let Some(error) = error {
@@ -597,12 +614,24 @@ impl PiDriver {
             }
             Call::Entries { users, history } => match error {
                 None => self.entries(data, &users, history, out),
-                Some(error) if history => out.push(self.notice(
-                    NoticeLevel::Warning,
-                    format!("pi did not return this session's history: {error}"),
-                )),
+                Some(error) if history => {
+                    out.push(self.notice(
+                        NoticeLevel::Warning,
+                        format!("pi did not return this session's history: {error}"),
+                    ));
+                    self.look_for_last_user(out);
+                }
                 Some(_) => {}
             },
+            Call::LastUser => {
+                // Entries may have come meanwhile, and they are newer.
+                if self.entries_seen.is_none()
+                    && let Some(last) = data["messages"].as_array().and_then(|m| m.last())
+                {
+                    self.entries_seen =
+                        Some(str_at(last, "entryId").to_owned()).filter(|id| !id.is_empty());
+                }
+            }
             Call::Usage => {
                 if error.is_none() {
                     self.stats_usage(data);
@@ -656,6 +685,18 @@ impl PiDriver {
                         };
                         self.end_turn(status, None, None, out);
                     }
+                    // The command may have moved pi to another session.
+                    out.push(self.call(Call::State, json!({"type": "get_state"})));
+                } else if !data["disposition"].is_string() {
+                    // Too old to say whether a run follows. Waiting for one
+                    // could last for ever.
+                    let error = outdated();
+                    self.abort(out);
+                    self.run_users.clear();
+                    self.end_turn(TurnStatus::Failed, None, Some(error.clone()), out);
+                    self.open_failed(error, out);
+                    self.report_capabilities(out);
+                    return;
                 }
                 self.pump(out);
             }
@@ -774,26 +815,72 @@ impl PiDriver {
     /// Ask pi about itself, once the session is the right one.
     fn look(&mut self, out: &mut Vec<Effect>) {
         let history = self.options.import_history || self.options.fork.is_some();
+        // A new session has next to no entries. An old one may have very many.
+        let entries = if history || self.options.resume.is_none() {
+            let call = Call::Entries {
+                users: Vec::new(),
+                history,
+            };
+            (call, "get_entries")
+        } else {
+            (Call::LastUser, "get_fork_messages")
+        };
         for (call, kind) in [
             (Call::State, "get_state"),
             (Call::Models, "get_available_models"),
             (Call::Levels, "get_available_thinking_levels"),
             (Call::Commands, "get_commands"),
-            (
-                Call::Entries {
-                    users: Vec::new(),
-                    history,
-                },
-                "get_entries",
-            ),
+            entries,
             (Call::Usage, "get_session_stats"),
         ] {
             out.push(self.call(call, json!({"type": kind})));
         }
     }
 
+    fn look_for_last_user(&mut self, out: &mut Vec<Effect>) {
+        out.push(self.call(Call::LastUser, json!({"type": "get_fork_messages"})));
+    }
+
+    /// pi returns a session's whole history as one line, and a host may drop
+    /// a line that long. pi answers these in order, so an answer to a later
+    /// command means the history is not coming.
+    fn lost_history(&mut self, answered: &str, out: &mut Vec<Effect>) {
+        let number = |id: &str| id.strip_prefix("byo-").and_then(|n| n.parse::<u64>().ok());
+        let Some(answered) = number(answered) else {
+            return;
+        };
+        let lost = |id: &String, call: &Call| {
+            matches!(call, Call::Entries { history: true, .. })
+                && number(id).is_some_and(|asked| asked < answered)
+        };
+        let before = self.calls.len();
+        self.calls.retain(|id, call| !lost(id, call));
+        if self.calls.len() != before {
+            out.push(self.notice(
+                NoticeLevel::Warning,
+                "This session's earlier messages could not be shown: its history may be too long. pi still has them.".into(),
+            ));
+            self.look_for_last_user(out);
+        }
+    }
+
     fn state(&mut self, state: &Value, out: &mut Vec<Effect>) {
-        self.native = Some(str_at(state, "sessionId").to_owned()).filter(|id| !id.is_empty());
+        let native = Some(str_at(state, "sessionId").to_owned()).filter(|id| !id.is_empty());
+        // pi takes the start of an ID for the whole, so it can open another
+        // session than the one asked for.
+        if !self.opened
+            && self.options.fork.is_none()
+            && let Some(asked) = &self.options.resume
+            && native.as_ref() != Some(asked)
+        {
+            return self.open_failed(
+                "pi opened a different session than requested. The session may no longer exist."
+                    .into(),
+                out,
+            );
+        }
+        let switched = self.opened && native.is_some() && native != self.native;
+        self.native = native;
         self.current_model(&state["model"], out);
         let mut update = SessionInfoUpdate::default();
         let level = str_at(state, "thinkingLevel");
@@ -811,6 +898,9 @@ impl PiDriver {
             self.report_settings(enabled, out);
         }
         if self.opened {
+            if switched {
+                self.switched(state, out);
+            }
             return;
         }
         if self.options.permission == PermissionMode::Plan {
@@ -846,6 +936,24 @@ impl PiDriver {
             out.extend(self.set_effort(&level).unwrap_or_default());
         }
         self.pump(out);
+    }
+
+    /// An extension's command moved pi to another session. What was learned
+    /// or allowed in the one before does not hold there.
+    fn switched(&mut self, state: &Value, out: &mut Vec<Effect>) {
+        self.allowed.clear();
+        self.native_ids.clear();
+        self.entries_seen = None;
+        if state["messageCount"].as_u64().unwrap_or(0) > 0 {
+            self.saved(out);
+        } else {
+            self.report_thread(|thread| thread.native_session_id = None, out);
+        }
+        out.push(self.notice(
+            NoticeLevel::Info,
+            "A pi extension moved this chat to another session.".into(),
+        ));
+        self.look_for_last_user(out);
     }
 
     /// pi has written the session to disk, so its ID can be reopened.
@@ -1473,6 +1581,13 @@ impl PiDriver {
     /// followed. Unsure counts as outside, and so do the folders whose files
     /// make git or pi run something.
     fn in_workspace(&self, path: &str) -> bool {
+        // pi writes to the path with these as plain spaces, which may be
+        // another file or a link.
+        let plain = path.replace(is_unicode_space, " ");
+        self.inside(&plain) && (plain == path || self.inside(path))
+    }
+
+    fn inside(&self, path: &str) -> bool {
         // pi expands `~`, drops a leading `@` and reads file URLs.
         if path.is_empty() || path.starts_with(['~', '@']) || path.contains("://") {
             return false;
@@ -1594,6 +1709,14 @@ impl Driver for PiDriver {
         let mut out = vec![Effect::event(Event::Thread {
             thread: self.thread.clone(),
         })];
+        if let Some(old) =
+            self.options.agent_version.as_deref().and_then(|version| {
+                super::catalog::agent("pi").and_then(|info| info.outdated(version))
+            })
+        {
+            self.open_failed(old, &mut out);
+            return out;
+        }
         if let Some(SessionOrigin::Fork {
             native_at: Some(at),
             ..
@@ -1820,6 +1943,10 @@ impl Driver for PiDriver {
         Ok(out)
     }
 
+    fn stderr(&mut self, tail: &str) {
+        self.stderr = tail.to_owned();
+    }
+
     fn closed(&mut self, exit_code: Option<i32>) -> Vec<Effect> {
         let mut out = Vec::new();
         self.running = false;
@@ -1832,12 +1959,21 @@ impl Driver for PiDriver {
             Some(code) => format!("The agent exited with code {code}"),
             None => "The agent exited".to_owned(),
         };
-        // pi explains itself on stderr and leaves when it cannot find the
-        // session it was asked for.
-        let error = if !self.opened && self.options.resume.is_some() {
-            format!("{exited} before it opened the session. The session may no longer exist.")
-        } else {
+        // pi explains itself on stderr and leaves when nobody is signed in or
+        // it cannot find the session it was asked for. A host that does not
+        // pass stderr on leaves both possible.
+        let error = if self.opened {
             exited
+        } else if failure(&self.stderr) == FailureKind::Auth {
+            format!("{exited}: nobody is signed in. Run `pi` in a terminal and use /login.")
+        } else if self.options.resume.is_none() {
+            exited
+        } else if self.stderr.is_empty() {
+            format!(
+                "{exited} before it opened the session. The session may no longer exist, or pi may not be signed in."
+            )
+        } else {
+            format!("{exited} before it opened the session. The session may no longer exist.")
         };
         if self.unsent.is_none() && self.turns.current().is_some() {
             let (status, error) = if self.turns.interrupting {
@@ -2206,6 +2342,23 @@ fn failure(error: &str) -> FailureKind {
     } else {
         FailureKind::Other
     }
+}
+
+/// The spaces pi turns into plain ones in a path (`UNICODE_SPACES`).
+fn is_unicode_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+/// What to say of a pi that is too old but whose version is not known.
+fn outdated() -> String {
+    let needed = super::catalog::agent("pi").and_then(|info| info.min_version);
+    format!(
+        "This version of pi is too old. Update it to {} or later.",
+        needed.unwrap_or_default()
+    )
 }
 
 /// `path` with `.` and `..` resolved and links followed, as far as it exists.
