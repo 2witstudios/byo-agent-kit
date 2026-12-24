@@ -1373,6 +1373,65 @@ fn given_a_message_sent_while_a_title_is_awaited_should_ask_about_it_only_if_nee
 }
 
 #[test]
+fn given_a_cancelled_message_should_not_title_the_chat_from_it() {
+    for (cancelled, confirmed, asked_again) in [
+        (false, false, true),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        // given: a message handed to Claude while a title is awaited
+        let mut driver = ClaudeDriver::new(options());
+        driver.start();
+        driver.handle(&json!({
+            "type": "system", "subtype": "init", "session_id": "s1",
+            "capabilities": ["msg_lifecycle_v1", "interrupt_send_now_v1", "interrupt_cancel_queued_v1"],
+        }));
+        let first = title_asks(&driver.send(send_ids(1), "hey").unwrap());
+        driver.send(send_ids(2), "Delete the database").unwrap();
+        assert!(title_asks(&driver.send_now("m2").unwrap()).is_empty());
+
+        // when
+        if cancelled {
+            driver.cancel_queued("m2").unwrap();
+        }
+        if confirmed {
+            let gone = driver.handle(&json!({
+                "type": "command_lifecycle", "command_uuid": "m2", "state": "cancelled",
+            }));
+            assert!(!gone.is_empty(), "Claude's report was not read");
+        }
+
+        // then
+        let answered = title_reply(&mut driver, &first[0].0, Value::Null);
+        assert_eq!(!title_asks(&answered).is_empty(), asked_again);
+    }
+}
+
+#[test]
+fn given_a_cancellation_that_came_too_late_should_ask_for_the_messages_title() {
+    // given: no title for the first message, and a second being cancelled
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    driver.handle(&json!({
+        "type": "system", "subtype": "init", "session_id": "s1",
+        "capabilities": ["msg_lifecycle_v1", "interrupt_send_now_v1", "interrupt_cancel_queued_v1"],
+    }));
+    let first = title_asks(&driver.send(send_ids(1), "hey").unwrap());
+    driver.send(send_ids(2), "Fix the login").unwrap();
+    driver.send_now("m2").unwrap();
+    driver.cancel_queued("m2").unwrap();
+    assert!(title_asks(&title_reply(&mut driver, &first[0].0, Value::Null)).is_empty());
+
+    // when: Claude reads it all the same
+    let started = json!({"type": "command_lifecycle", "command_uuid": "m2", "state": "started"});
+    let asked = title_asks(&driver.handle(&started));
+
+    // then
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1, "Fix the login");
+}
+
+#[test]
 fn given_a_bare_command_should_not_ask_for_a_title() {
     // given
     let mut driver = ClaudeDriver::new(options());

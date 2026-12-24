@@ -358,7 +358,7 @@ impl ClaudeDriver {
         } else {
             "now"
         });
-        let title = self.ask_title(&message.text);
+        let title = self.ask_title(&message.ids.message_id, &message.text);
         self.handed.push(message);
         std::iter::once(Effect::Write(frame)).chain(title).collect()
     }
@@ -565,7 +565,7 @@ impl ClaudeDriver {
                 self.note_sent(item);
             }
             out.push(Effect::Write(message.frame()));
-            out.extend(self.ask_title(&message.text));
+            out.extend(self.ask_title(&message.ids.message_id, &message.text));
         }
     }
 
@@ -1029,6 +1029,9 @@ impl ClaudeDriver {
         if str_at(frame, "state") == "started" && self.handed[at].follow_up_turn.is_none() {
             self.sent_started(uuid);
         }
+        if str_at(frame, "state") == "started" {
+            out.extend(self.resume_title(uuid));
+        }
         match str_at(frame, "state") {
             "queued" => self.handed[at].native_queued = true,
             "started" if self.handed[at].follow_up_turn.is_some() => {
@@ -1043,6 +1046,7 @@ impl ClaudeDriver {
                     || (state == "discarded" && self.handed[at].follow_up_turn.is_some()) =>
             {
                 let message = self.handed.remove(at);
+                self.forget_title(uuid);
                 if message.follow_up_turn.is_none()
                     && message.steered_item.is_some()
                     && !message.cancel_requested
