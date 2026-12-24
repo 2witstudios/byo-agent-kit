@@ -59,8 +59,6 @@ To try an approval in Point Guard, install [PurePoint](https://github.com/2witst
 
 For the last two rows, tools and approvals follow the protocol and each agent's documentation, and so do replies in the last. None has been tried in a signed-in session.
 
-**Deleting a session.** Some agents delete a saved session only from their command line. `AgentInfo::delete_session` gives the arguments for Gemini CLI, OpenCode and Kilo Code, for that exact session or none. GitHub Copilot has no such command.
-
 **Signing in.** When an ACP agent refuses a session because nobody is signed in, the driver signs in once with a saved login. Set `OpenOptions::auth_method` to choose the method. Antigravity can open a browser to finish.
 
 **pi runs tools without asking.** To get approvals, write `pi::APPROVAL_EXTENSION` to a file and pass its path as `OpenOptions::approval_extension`. Without it, a pi session opens only with `PermissionMode::Auto` or `AgentDefault`. pi 0.99.0 or later is needed. Another pi extension can still change a tool call after you approved it.

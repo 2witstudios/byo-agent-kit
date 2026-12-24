@@ -57,40 +57,9 @@ pub struct AgentInfo {
     /// The same for [`PermissionMode::AcceptEdits`](super::PermissionMode::AcceptEdits):
     /// edits run, commands are asked about.
     pub accept_edits_mode: Option<&'static str>,
-    /// The arguments that delete a saved session from the command line, for
-    /// an agent that does not offer it over ACP. Use
-    /// [`delete_session`](Self::delete_session), which adds the session.
-    pub delete_args: Option<&'static [&'static str]>,
 }
 
 impl AgentInfo {
-    /// The arguments that make the program delete the saved session
-    /// `session_id` and no other. Run it without
-    /// [`protocol_args`](Self::protocol_args), in the folder the session ran
-    /// in (Gemini looks nowhere else) and once the process that had the
-    /// session has ended.
-    ///
-    /// The program may exit with success when it found no such session, as
-    /// Gemini does, so that alone does not say it is gone.
-    ///
-    /// None where no such command is known, and for an ID it could take for
-    /// something else: Gemini reads a number as a place in its list, and any
-    /// program reads a leading `-` as an option.
-    pub fn delete_session(&self, session_id: &str) -> Option<Vec<String>> {
-        let args = self.delete_args?;
-        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-        let exact = session_id.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && session_id.chars().all(plain)
-            && session_id.contains(|c: char| !c.is_ascii_digit());
-        exact.then(|| {
-            args.iter()
-                .copied()
-                .chain([session_id])
-                .map(str::to_owned)
-                .collect()
-        })
-    }
-
     /// What to tell the person when `version` is too old to drive. None
     /// when it is new enough, or either version is not known.
     pub fn outdated(&self, version: &str) -> Option<String> {
@@ -106,11 +75,6 @@ impl AgentInfo {
     const fn asks(mut self, ask: &'static str, accept_edits: Option<&'static str>) -> Self {
         self.ask_mode = Some(ask);
         self.accept_edits_mode = accept_edits;
-        self
-    }
-
-    const fn deletes(mut self, args: &'static [&'static str]) -> Self {
-        self.delete_args = Some(args);
         self
     }
 
@@ -142,7 +106,6 @@ const fn acp(
         min_version: None,
         ask_mode: None,
         accept_edits_mode: None,
-        delete_args: None,
     }
 }
 
@@ -169,7 +132,6 @@ pub const AGENTS: &[AgentInfo] = &[
         min_version: None,
         ask_mode: None,
         accept_edits_mode: None,
-        delete_args: None,
     },
     AgentInfo {
         id: "codex",
@@ -184,7 +146,6 @@ pub const AGENTS: &[AgentInfo] = &[
         min_version: None,
         ask_mode: None,
         accept_edits_mode: None,
-        delete_args: None,
     },
     acp(
         "opencode",
@@ -194,8 +155,7 @@ pub const AGENTS: &[AgentInfo] = &[
         Some("opencode auth login"),
         "https://opencode.ai/docs/cli/acp/",
         (Checked::Conversation, Some("2.1.3")),
-    )
-    .deletes(&["session", "delete"]),
+    ),
     AgentInfo {
         id: "pi",
         name: "pi",
@@ -210,7 +170,6 @@ pub const AGENTS: &[AgentInfo] = &[
         min_version: Some("0.99.0"),
         ask_mode: None,
         accept_edits_mode: None,
-        delete_args: None,
     },
     acp(
         "antigravity",
@@ -266,7 +225,6 @@ pub const AGENTS: &[AgentInfo] = &[
         "https://github.com/google-gemini/gemini-cli",
         reply("0.74.1"),
     )
-    .deletes(&["--delete-session"])
     // `--acp` was `--experimental-acp` before.
     .since("0.33.0")
     .asks("default", Some("autoEdit")),
@@ -307,8 +265,7 @@ pub const AGENTS: &[AgentInfo] = &[
         Some("kilo auth login"),
         "https://github.com/Kilo-Org/kilocode",
         reply("7.11.3"),
-    )
-    .deletes(&["session", "delete"]),
+    ),
     acp(
         "qoder",
         "Qoder",
@@ -421,41 +378,6 @@ mod tests {
         }
         let message = agent("pi").unwrap().outdated("0.80.4").unwrap();
         assert!(message.contains("0.99.0"), "{message}");
-    }
-
-    #[test]
-    fn given_a_session_should_delete_that_one_or_nothing() {
-        const ID: &str = "3f2c1d8a-9b7e-4c55-8a10-6f0b2d9e4c71";
-        for (id, session, args) in [
-            ("gemini", ID, Some(vec!["--delete-session", ID])),
-            (
-                "opencode",
-                "ses_01Ab",
-                Some(vec!["session", "delete", "ses_01Ab"]),
-            ),
-            (
-                "kilo",
-                "ses_01Ab",
-                Some(vec!["session", "delete", "ses_01Ab"]),
-            ),
-            // A place in Gemini's list.
-            ("gemini", "3", None),
-            ("gemini", "", None),
-            ("gemini", " 3", None),
-            ("kilo", "--help", None),
-            ("kilo", "ses_1 ses_2", None),
-            // No command that takes an ID.
-            ("copilot", ID, None),
-            // Asked over ACP.
-            ("qwen", ID, None),
-        ] {
-            let args = args.map(|args| args.into_iter().map(str::to_owned).collect());
-            assert_eq!(
-                agent(id).unwrap().delete_session(session),
-                args,
-                "{id} {session:?}"
-            );
-        }
     }
 
     #[test]
