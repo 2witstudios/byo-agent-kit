@@ -2099,6 +2099,9 @@ impl CodexDriver {
             return self.call(Call::OpenThread, "thread/fork", params);
         }
         let mut params = json!({"cwd": self.options.cwd});
+        if self.options.ephemeral {
+            params["ephemeral"] = true.into();
+        }
         if let Some(note) = &self.options.workspace_instructions {
             params["developerInstructions"] = note.clone().into();
         }

@@ -4,6 +4,7 @@
 
 ### Added
 
+- `OpenOptions::ephemeral`: a new session that leaves no history, for a question the host asks on its own account.
 - pi: `DriverKind::Pi` and `PiDriver` drive pi's own protocol (`pi --mode rpc`, 0.99.0 or later; an older one is refused with a message to update): streaming, reasoning, steering, stop, models, effort, compaction, images, rename, stats, resume with history, and fork from a message. pi runs tools without asking, so a host writes `pi::APPROVAL_EXTENSION` to a file and passes its path as `OpenOptions::approval_extension`; without it only `Auto` and `AgentDefault` open. `pi::sessions` lists and reads pi's saved sessions. Checked against pi 1.1.0 with a scripted model. A `match` on `DriverKind` needs the new arm.
 - `AGENTS`, `AgentInfo` and `Checked`: the known agents, with each one's program, structured-mode arguments, sign-in command and how far it was checked. `DriverKind::for_agent` and `default_protocol_args` read it, and so now know Antigravity, MiniMax Code, GitHub Copilot, Grok Build, Kimi Code, Qwen Code, Droid, Kilo Code, Qoder, Auggie, Goose, Kiro, Cline, Devin and Mistral Vibe. None of these has been tried in a signed-in session.
 - ACP: signing in. A session refused for want of it is retried once after `authenticate`, with `OpenOptions::auth_method` or a method known to use a saved sign-in.

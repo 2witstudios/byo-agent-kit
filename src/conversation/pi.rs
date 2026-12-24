@@ -1702,6 +1702,9 @@ impl Driver for PiDriver {
         if let Some(note) = &self.options.workspace_instructions {
             arg("--append-system-prompt", note);
         }
+        if self.options.ephemeral {
+            args.push("--no-session".into());
+        }
         args
     }
 

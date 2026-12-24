@@ -476,6 +476,15 @@ fn given_recorded_controls_should_stop_fail_compact_and_change_model() {
 }
 
 #[test]
+fn given_an_ephemeral_session_should_not_save_it() {
+    let driver = PiDriver::new(OpenOptions {
+        ephemeral: true,
+        ..options()
+    });
+    assert!(driver.launch_args().contains(&"--no-session".to_owned()));
+}
+
+#[test]
 fn given_a_recorded_resume_should_import_the_history() {
     // given
     let mut h = Harness::new(OpenOptions {
