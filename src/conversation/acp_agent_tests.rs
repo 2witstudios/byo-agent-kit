@@ -52,6 +52,7 @@ fn given_a_session_refused_for_want_of_sign_in_should_sign_in_with_what_is_saved
         ("cursor_login", "cursor-agent", Value::Null),
         ("cached_token", "grok", json!({"headless": true})),
         ("oauth-personal", "antigravity-cli", Value::Null),
+        ("qodercli-login", "qodercli", Value::Null),
     ] {
         // given
         let mut h = Harness::new(options());
@@ -67,6 +68,9 @@ fn given_a_session_refused_for_want_of_sign_in_should_sign_in_with_what_is_saved
         assert_eq!(request["method"], "authenticate", "{name}");
         assert_eq!(request["params"]["methodId"], method);
         assert_eq!(request["params"]["_meta"], meta);
+        let browser = matches!(method, "oauth-personal" | "qodercli-login");
+        let warned = |notice: &String| notice.contains("If your browser opens, finish there.");
+        assert_eq!(h.notices().iter().any(warned), browser, "{name}");
         assert!(h.driver.starting());
         h.answer(json!({}));
 
@@ -92,13 +96,6 @@ fn given_sign_in_needing_a_person_or_failing_should_say_so_and_not_try_again() {
     assert!(h.driver.broken());
     assert!(h.notices()[0].contains("Log in with Google"));
 
-    // Nor is Qoder's, which does too
-    let mut h = Harness::new(options());
-    h.answer(agent("qodercli-login"));
-    error(&mut h, -32000, "Authentication required");
-    assert!(h.driver.broken());
-    assert!(h.writes.iter().all(|w| w["method"] != "authenticate"));
-
     // when: the host chose it, and the agent refuses the session again
     let mut h = Harness::new(OpenOptions {
         auth_method: Some("oauth-personal".into()),
@@ -117,23 +114,53 @@ fn given_sign_in_needing_a_person_or_failing_should_say_so_and_not_try_again() {
 }
 
 #[test]
-fn given_a_quiet_restore_should_not_open_a_browser_for_antigravity() {
-    // given
-    let mut h = Harness::new(OpenOptions {
-        resume: Some("old".into()),
-        restore_only: true,
-        ..options()
-    });
-    h.answer(json!({
-        "protocolVersion": 1, "agentInfo": {"name": "antigravity-cli"},
-        "agentCapabilities": {"loadSession": true}, "authMethods": [{"id": "oauth-personal"}],
-    }));
+fn given_a_quiet_restore_or_another_choice_should_not_open_a_browser() {
+    for (name, method) in [
+        ("antigravity-cli", "oauth-personal"),
+        ("qodercli", "qodercli-login"),
+    ] {
+        for (restore_only, auth_method) in [(true, None), (false, Some("not-offered".to_owned()))] {
+            // given
+            let mut h = Harness::new(OpenOptions {
+                resume: Some("old".into()),
+                restore_only,
+                auth_method,
+                ..options()
+            });
+            h.answer(json!({
+                "protocolVersion": 1, "agentInfo": {"name": name},
+                "agentCapabilities": {"loadSession": true}, "authMethods": [{"id": method}],
+            }));
 
-    // when
-    error(&mut h, -32000, "Authentication required");
+            // when
+            error(&mut h, -32000, "Authentication required");
 
-    // then
-    assert!(h.writes.iter().all(|w| w["method"] != "authenticate"));
+            // then
+            assert!(h.driver.broken(), "{name}");
+            assert!(h.writes.iter().all(|w| w["method"] != "authenticate"));
+        }
+    }
+}
+
+#[test]
+fn given_a_message_waiting_when_the_session_is_refused_should_say_whether_it_was_for_sign_in() {
+    for (code, message, failure) in [
+        (-32000, "Authentication required", Some(FailureKind::Auth)),
+        (-32603, "Internal error", None),
+    ] {
+        let mut h = Harness::new(options());
+        h.answer(json!({"protocolVersion": 1, "agentCapabilities": {}}));
+        h.send(UserMessage {
+            text: "go".into(),
+            ..Default::default()
+        });
+
+        error(&mut h, code, message);
+
+        let turn = h.snapshot().turn.as_ref().unwrap();
+        assert_eq!(turn.status, TurnStatus::Failed);
+        assert_eq!(turn.failure, failure, "{message}");
+    }
 }
 
 #[test]

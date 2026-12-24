@@ -70,11 +70,13 @@ const TITLE_LOOKUPS: u64 = 6;
 
 /// Sign-in methods that only pick up what an earlier sign-in saved, so they
 /// can be used without a person: Cursor and Grok (saved login,
-/// `XAI_API_KEY`). Others may open a browser, as Qoder's does, or want a
-/// terminal.
+/// `XAI_API_KEY`). Others may open a browser or want a terminal.
 const SAVED_SIGN_INS: [&str; 3] = ["cursor_login", "cached_token", "xai.api_key"];
-/// Antigravity's Google sign-in. It uses the saved one, or opens a browser.
+/// Sign-in methods that use the saved one, or open a browser: Antigravity's
+/// with Google, and Qoder's. Gemini's has Antigravity's name and always opens
+/// one.
 const ANTIGRAVITY_SIGN_IN: &str = "oauth-personal";
+const QODER_SIGN_IN: &str = "qodercli-login";
 
 /// MiniMax Code's extension list, and its request that adds a message to the
 /// running turn: `{sessionId, text, clientRequestId?}`, answered
@@ -253,6 +255,8 @@ pub struct AcpDriver {
     thread: Thread,
     session_id: Option<String>,
     open_error: Option<String>,
+    /// Set when the agent last refused to open for want of a sign-in.
+    open_failure: Option<FailureKind>,
     can_load: bool,
     /// `sessionCapabilities.resume`: reopen without replaying the history.
     can_resume: bool,
@@ -384,6 +388,7 @@ impl AcpDriver {
             thread,
             session_id: None,
             open_error: None,
+            open_failure: None,
             can_load: false,
             can_resume: false,
             can_list: false,
@@ -485,7 +490,7 @@ impl AcpDriver {
                 out.push(Effect::event(Event::TurnEnded {
                     stop_reason: None,
                     ended_at_ms: None,
-                    failure: Default::default(),
+                    failure: self.open_failure,
                     retry_at_ms: Default::default(),
                     turn_id,
                     status: TurnStatus::Failed,
@@ -502,7 +507,7 @@ impl AcpDriver {
                 out.push(Effect::event(Event::TurnEnded {
                     stop_reason: None,
                     ended_at_ms: None,
-                    failure: Default::default(),
+                    failure: self.open_failure,
                     retry_at_ms: Default::default(),
                     turn_id,
                     status: TurnStatus::Failed,
@@ -2168,10 +2173,10 @@ impl AcpDriver {
     /// nobody there to finish a new one.
     fn sign_in(&mut self, frame: &Value, out: &mut Vec<Effect>) -> bool {
         let error = &frame["error"];
-        if self.signed_in
-            || !(error["code"].as_i64() == Some(-32000)
-                || str_at(error, "message").starts_with("Authentication required"))
-        {
+        let refused = error["code"].as_i64() == Some(-32000)
+            || str_at(error, "message").starts_with("Authentication required");
+        self.open_failure = refused.then_some(FailureKind::Auth);
+        if self.signed_in || !refused {
             return false;
         }
         let offered = |id: &str| self.auth_methods.iter().any(|method| method == id);
@@ -2181,8 +2186,12 @@ impl AcpDriver {
                 .into_iter()
                 .find(|id| offered(id))
                 .or_else(|| {
-                    Some(ANTIGRAVITY_SIGN_IN)
-                        .filter(|id| self.antigravity && !self.options.restore_only && offered(id))
+                    let own = if self.antigravity {
+                        ANTIGRAVITY_SIGN_IN
+                    } else {
+                        QODER_SIGN_IN
+                    };
+                    Some(own).filter(|id| !self.options.restore_only && offered(id))
                 }),
         };
         let Some(method) = method.map(str::to_owned) else {
@@ -2194,11 +2203,16 @@ impl AcpDriver {
         if matches!(method.as_str(), "cached_token" | "xai.api_key") {
             params["_meta"] = json!({"headless": true});
         }
-        if method == ANTIGRAVITY_SIGN_IN {
+        let browser = match method.as_str() {
+            ANTIGRAVITY_SIGN_IN => Some("with Google"),
+            QODER_SIGN_IN => Some("to Qoder"),
+            _ => None,
+        };
+        if let Some(to) = browser {
             out.push(self.notice(
                 &scoped(&self.options.id_scope, "sign-in"),
                 NoticeLevel::Info,
-                "Signing in with Google. If your browser opens, finish there.".into(),
+                format!("Signing in {to}. If your browser opens, finish there."),
             ));
         }
         out.push(self.call(Call::SignIn, "authenticate", params));
