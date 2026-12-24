@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde_json::{Value, json};
 
 use super::super::acp_form::Form;
-use super::super::driver::str_at;
+use super::super::driver::{slash_command, str_at};
 use super::{ClaudeDriver, tool_title, written_at};
 use crate::conversation::{
     ActionReply, ActionResult, ActionToken, Activity, ActivityKind, BackgroundTask,
@@ -109,6 +109,10 @@ pub(super) const IGNORED_SYSTEM: &[(&str, &str)] = &[
     ),
 ];
 
+/// How many characters of a message a title is asked for from: its opening
+/// says what it is about, and a pasted log needs no second reading.
+const TITLE_TEXT: usize = 2_000;
+
 /// What a control request this driver sent is waiting for.
 pub(super) enum Ask {
     /// `get_settings`: the applied effort, output style and fast mode.
@@ -117,7 +121,7 @@ pub(super) enum Ask {
     Flags,
     /// `apply_flag_settings {effortLevel}`: true when back to the default.
     Effort(bool),
-    /// `generate_session_title` after the first turn.
+    /// `generate_session_title` from a message's text.
     Title,
     /// `mcp_status` after an MCP action.
     McpStatus,
@@ -231,7 +235,11 @@ pub(super) struct Parity {
     /// Tool calls already shown as denied this turn.
     denied: HashSet<String>,
     hooks: HashMap<String, Hook>,
+    /// A `generate_session_title` is waiting on Claude.
     title_asked: bool,
+    /// The latest message sent while it waits, asked about next if the
+    /// answer is that there is nothing to title.
+    title_next: Option<String>,
     /// Turns in the order they started, and every item shown with its turn:
     /// what a conversation rewind takes away. Each keeps as many as a
     /// transcript does; the counts dropped from the front keep a rewind's
@@ -502,6 +510,32 @@ impl ClaudeDriver {
         }))
     }
 
+    /// Ask for a title from a message just handed to Claude, until the
+    /// session has one. Claude answers while the turn runs, and answers
+    /// `null` for a message with nothing to title, such as a greeting. For a
+    /// resumed session that has a title, it answers with that title.
+    pub(super) fn ask_title(&mut self, text: &str) -> Option<Effect> {
+        let text = text.trim();
+        // A bare command, such as `/compact`, says nothing about the topic.
+        if text.is_empty()
+            || self.session.title.is_some()
+            || matches!(slash_command(text), (Some(_), ""))
+        {
+            return None;
+        }
+        if self.parity.title_asked {
+            self.parity.title_next = Some(text.to_owned());
+            return None;
+        }
+        self.parity.title_asked = true;
+        let text: String = text.chars().take(TITLE_TEXT).collect();
+        Some(self.ask(
+            "generate_session_title",
+            json!({"description": text, "persist": true}),
+            Ask::Title,
+        ))
+    }
+
     pub(super) fn ask_compact_at(&mut self) -> Effect {
         self.parity.compact_at_seq += 1;
         let id = format!("pu-compact-at-{}", self.parity.compact_at_seq);
@@ -700,13 +734,20 @@ impl ClaudeDriver {
                 self.turn(),
                 format!("Claude Code did not change the setting: {}", error()),
             )),
-            Ask::Title if ok => {
-                if let Some(title) = reply["title"].as_str().filter(|t| !t.trim().is_empty()) {
+            Ask::Title => {
+                self.parity.title_asked = false;
+                let next = self.parity.title_next.take();
+                let title = reply["title"].as_str().unwrap_or_default().trim();
+                // A title given meanwhile, such as the person's own, stays.
+                if ok && !title.is_empty() && self.session.title.is_none() {
                     let update = SessionInfoUpdate {
-                        title: Some(title.trim().to_owned()),
+                        title: Some(title.to_owned()),
                         ..Default::default()
                     };
                     self.publish(update, out);
+                }
+                if let Some(text) = next {
+                    out.extend(self.ask_title(&text));
                 }
             }
             Ask::McpStatus if ok => {
@@ -733,7 +774,7 @@ impl ClaudeDriver {
             {
                 self.compact_at_reported(reply, out)
             }
-            Ask::Settings | Ask::Title | Ask::McpStatus | Ask::CompactAt => {}
+            Ask::Settings | Ask::McpStatus | Ask::CompactAt => {}
             Ask::Action(token, action) => {
                 let files_restored = files_restored(&action);
                 let mut result = if ok {
@@ -1359,8 +1400,7 @@ impl ClaudeDriver {
         }
     }
 
-    /// The turn is over: its message can be rewound to, and a first turn
-    /// earns the session an AI title.
+    /// The turn is over: its message can be rewound to.
     pub(super) fn parity_turn_ended(
         &mut self,
         frame: &Value,
@@ -1408,18 +1448,6 @@ impl ClaudeDriver {
         }
         // A tool call is denied within its turn.
         self.parity.denied.clear();
-        if !self.parity.title_asked
-            && self.session.title.is_none()
-            && str_at(frame, "subtype") == "success"
-            && frame["is_error"].as_bool() != Some(true)
-        {
-            self.parity.title_asked = true;
-            out.push(self.ask(
-                "generate_session_title",
-                json!({"description": "", "persist": true}),
-                Ask::Title,
-            ));
-        }
     }
 
     /// A tool call the person denied in a prompt is already shown as denied.
@@ -1454,7 +1482,6 @@ impl ClaudeDriver {
             "session_title_changed" => {
                 let title = str_at(frame, "title").trim();
                 if !title.is_empty() {
-                    self.parity.title_asked = true;
                     let update = SessionInfoUpdate {
                         title: Some(title.to_owned()),
                         ..Default::default()
