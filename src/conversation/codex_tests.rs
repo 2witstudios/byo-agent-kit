@@ -93,6 +93,36 @@ fn given_workspace_guidance_should_send_developer_instructions_when_starting_or_
     }
 }
 
+#[test]
+fn given_an_ephemeral_session_should_start_an_ephemeral_thread() {
+    // given
+    let mut driver = CodexDriver::new(OpenOptions {
+        cwd: "/work".into(),
+        ephemeral: true,
+        ..Default::default()
+    });
+    let writes = |effects: Vec<Effect>| -> Vec<Value> {
+        effects
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Write(frame) => Some(frame),
+                _ => None,
+            })
+            .collect()
+    };
+    let init = writes(driver.start()).remove(0);
+
+    // when
+    let opened = writes(driver.handle(&json!({"id": init["id"], "result": {}})));
+
+    // then
+    let open = opened
+        .iter()
+        .find(|frame| frame["method"] == "thread/start")
+        .expect("native thread open");
+    assert_eq!(open["params"]["ephemeral"], true);
+}
+
 struct Replay {
     driver: CodexDriver,
     conversation: Conversation,

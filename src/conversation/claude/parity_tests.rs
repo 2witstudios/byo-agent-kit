@@ -1383,6 +1383,21 @@ fn given_a_bare_command_should_not_ask_for_a_title() {
 }
 
 #[test]
+fn given_an_ephemeral_session_should_save_nothing_and_ask_for_no_title() {
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        ephemeral: true,
+        ..options()
+    });
+    assert!(
+        driver
+            .launch_args()
+            .contains(&"--no-session-persistence".to_owned())
+    );
+    driver.start();
+    assert!(title_asks(&driver.send(send_ids(1), "Fix the login").unwrap()).is_empty());
+}
+
+#[test]
 fn given_a_title_set_while_one_is_awaited_should_keep_it() {
     // given
     let mut driver = ClaudeDriver::new(options());

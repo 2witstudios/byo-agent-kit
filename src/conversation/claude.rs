@@ -2056,6 +2056,9 @@ impl Driver for ClaudeDriver {
         if let Some(model) = &self.options.model {
             args.extend(["--model".into(), model.clone()]);
         }
+        if self.options.ephemeral {
+            args.push("--no-session-persistence".into());
+        }
         args
     }
 

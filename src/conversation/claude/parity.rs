@@ -518,6 +518,7 @@ impl ClaudeDriver {
         let text = text.trim();
         // A bare command, such as `/compact`, says nothing about the topic.
         if text.is_empty()
+            || self.options.ephemeral
             || self.session.title.is_some()
             || matches!(slash_command(text), (Some(_), ""))
         {

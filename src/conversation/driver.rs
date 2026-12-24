@@ -183,6 +183,12 @@ pub struct OpenOptions {
     /// ID at once, but until the agent has spoken reopen it with `session_id`,
     /// which makes the session if it is missing, not with `resume`.
     pub persist_fresh: bool,
+    /// A new session that leaves no history, for a question the host asks on
+    /// its own account: Claude and pi do not save it, and Codex keeps it out
+    /// of its thread list. An ACP agent has no such session, so the host
+    /// deletes it afterwards ([`Driver::discard_unused_session`]), where the
+    /// agent can. Claude is not asked to title it.
+    pub ephemeral: bool,
     /// A session ID chosen up front, for agents that accept one.
     pub session_id: Option<String>,
     pub permission: PermissionMode,
