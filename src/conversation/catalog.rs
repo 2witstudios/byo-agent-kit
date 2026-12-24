@@ -14,6 +14,10 @@ use super::DriverKind;
 pub enum Checked {
     /// Whole conversations with the real program: replies, tools, approvals.
     Conversation,
+    /// The real program, set to use a stand-in for its model, took a message
+    /// and replied, and was asked for a session title. Its tools and approvals
+    /// follow its documentation.
+    Reply,
     /// The real program answered the opening handshake while signed out.
     /// Its conversations follow its documentation, not a recording.
     Handshake,
@@ -105,13 +109,15 @@ const fn acp(
     }
 }
 
+const fn reply(version: &'static str) -> (Checked, Option<&'static str>) {
+    (Checked::Reply, Some(version))
+}
+
 const fn handshake(version: &'static str) -> (Checked, Option<&'static str>) {
     (Checked::Handshake, Some(version))
 }
 
-const DOCUMENTED: (Checked, Option<&str>) = (Checked::Documented, None);
-
-/// Every agent with a known command, the best-checked first.
+/// Every agent with a known command.
 pub const AGENTS: &[AgentInfo] = &[
     AgentInfo {
         id: "claude",
@@ -172,7 +178,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["acp"],
         Some("agy acp --login"),
         "https://antigravity.google/docs/ide/extensions",
-        handshake("1.5.32"),
+        handshake("1.6.4"),
     ),
     acp(
         "minimax",
@@ -190,7 +196,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["acp"],
         Some("cursor-agent login"),
         "https://cursor.com/docs/cli/acp",
-        handshake("2026.12.15"),
+        handshake("2026.12.23"),
     ),
     acp(
         "copilot",
@@ -199,7 +205,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["--acp"],
         Some("copilot login"),
         "https://github.com/github/copilot-cli",
-        handshake("1.0.129"),
+        reply("1.0.129"),
     ),
     acp(
         "grok",
@@ -217,7 +223,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["--acp"],
         Some("gemini"),
         "https://github.com/google-gemini/gemini-cli",
-        handshake("0.74.1"),
+        reply("0.74.1"),
     )
     // `--acp` was `--experimental-acp` before.
     .since("0.33.0")
@@ -229,7 +235,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["acp"],
         Some("kimi login"),
         "https://github.com/MoonshotAI/kimi-code",
-        handshake("2.10.2"),
+        reply("2.11.0"),
     )
     .asks("default", None),
     acp(
@@ -239,7 +245,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["--acp"],
         Some("qwen"),
         "https://github.com/QwenLM/qwen-code",
-        handshake("0.31.0"),
+        reply("0.31.0"),
     )
     .asks("default", Some("auto-edit")),
     acp(
@@ -249,7 +255,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["exec", "--output-format", "acp-daemon"],
         Some("droid"),
         "https://factory.ai/product/cli",
-        handshake("1.38.1"),
+        handshake("1.41.0"),
     ),
     acp(
         "kilo",
@@ -258,7 +264,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["acp"],
         Some("kilo auth login"),
         "https://github.com/Kilo-Org/kilocode",
-        handshake("7.8.32"),
+        reply("7.11.3"),
     ),
     acp(
         "qoder",
@@ -267,7 +273,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["--acp"],
         Some("qodercli"),
         "https://qoder.com",
-        handshake("1.2.2"),
+        handshake("1.2.4"),
     ),
     acp(
         "auggie",
@@ -285,7 +291,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["acp"],
         Some("goose configure"),
         "https://github.com/block/goose",
-        DOCUMENTED,
+        reply("1.64.0"),
     )
     // Without this it runs everything: its own default is `auto`.
     .asks("approve", None),
@@ -296,7 +302,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["acp"],
         Some("kiro-cli login"),
         "https://github.com/kirodotdev/Kiro",
-        DOCUMENTED,
+        handshake("3.14.0"),
     ),
     acp(
         "cline",
@@ -305,7 +311,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["--acp"],
         Some("cline auth"),
         "https://github.com/cline/cline",
-        DOCUMENTED,
+        handshake("3.0.77"),
     ),
     acp(
         "devin",
@@ -314,7 +320,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &["acp"],
         Some("devin auth login"),
         "https://github.com/CognitionAI/devin-cli",
-        DOCUMENTED,
+        handshake("3000.18.2"),
     ),
     acp(
         "vibe",
@@ -323,7 +329,7 @@ pub const AGENTS: &[AgentInfo] = &[
         &[],
         Some("vibe --setup"),
         "https://github.com/mistralai/mistral-vibe",
-        DOCUMENTED,
+        reply("3.2.9"),
     )
     .asks("ask", Some("accept-edits")),
 ];
