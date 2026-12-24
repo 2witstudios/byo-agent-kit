@@ -542,6 +542,15 @@ impl ClaudeDriver {
         self.parity.title_next.take_if(|(id, _)| id == message_id);
     }
 
+    /// Claude reads the message after all: its cancellation came too late.
+    pub(super) fn resume_title(&mut self, message_id: &str) -> Option<Effect> {
+        if self.parity.title_asked {
+            return None;
+        }
+        let (id, text) = self.parity.title_next.take_if(|(id, _)| id == message_id)?;
+        self.ask_title(&id, &text)
+    }
+
     fn cancelling(&self, message_id: &str) -> bool {
         self.handed
             .iter()
@@ -758,8 +767,13 @@ impl ClaudeDriver {
                     };
                     self.publish(update, out);
                 }
-                if let Some((message_id, text)) = next.filter(|(id, _)| !self.cancelling(id)) {
-                    out.extend(self.ask_title(&message_id, &text));
+                if let Some((message_id, text)) = next {
+                    if self.cancelling(&message_id) {
+                        // Claude has yet to say whether it reads this one.
+                        self.parity.title_next = Some((message_id, text));
+                    } else {
+                        out.extend(self.ask_title(&message_id, &text));
+                    }
                 }
             }
             Ask::McpStatus if ok => {

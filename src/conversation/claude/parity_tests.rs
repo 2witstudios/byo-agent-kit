@@ -1408,6 +1408,30 @@ fn given_a_cancelled_message_should_not_title_the_chat_from_it() {
 }
 
 #[test]
+fn given_a_cancellation_that_came_too_late_should_ask_for_the_messages_title() {
+    // given: no title for the first message, and a second being cancelled
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    driver.handle(&json!({
+        "type": "system", "subtype": "init", "session_id": "s1",
+        "capabilities": ["msg_lifecycle_v1", "interrupt_send_now_v1", "interrupt_cancel_queued_v1"],
+    }));
+    let first = title_asks(&driver.send(send_ids(1), "hey").unwrap());
+    driver.send(send_ids(2), "Fix the login").unwrap();
+    driver.send_now("m2").unwrap();
+    driver.cancel_queued("m2").unwrap();
+    assert!(title_asks(&title_reply(&mut driver, &first[0].0, Value::Null)).is_empty());
+
+    // when: Claude reads it all the same
+    let started = json!({"type": "command_lifecycle", "command_uuid": "m2", "state": "started"});
+    let asked = title_asks(&driver.handle(&started));
+
+    // then
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1, "Fix the login");
+}
+
+#[test]
 fn given_a_bare_command_should_not_ask_for_a_title() {
     // given
     let mut driver = ClaudeDriver::new(options());
