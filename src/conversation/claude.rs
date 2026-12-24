@@ -348,7 +348,7 @@ impl ClaudeDriver {
         Ok((outgoing, item))
     }
 
-    fn hand_off(&mut self, message: Outgoing) -> Effect {
+    fn hand_off(&mut self, message: Outgoing) -> Vec<Effect> {
         let mut frame = message.frame();
         if let Some(item) = &message.item {
             self.note_sent(item);
@@ -358,8 +358,9 @@ impl ClaudeDriver {
         } else {
             "now"
         });
+        let title = self.ask_title(&message.text);
         self.handed.push(message);
-        Effect::Write(frame)
+        std::iter::once(Effect::Write(frame)).chain(title).collect()
     }
 
     /// Ask Claude to switch models (`claude-controls:24–27`). The snapshot
@@ -393,8 +394,9 @@ impl ClaudeDriver {
                     sender: None,
                 },
             }));
-            out.insert(0, self.hand_off(message));
-            return Ok(out);
+            let mut sent = self.hand_off(message);
+            sent.append(&mut out);
+            return Ok(sent);
         }
         if self.handed.iter().any(|m| m.ids.message_id == queued_id) {
             // Already on its way.
@@ -563,6 +565,7 @@ impl ClaudeDriver {
                 self.note_sent(item);
             }
             out.push(Effect::Write(message.frame()));
+            out.extend(self.ask_title(&message.text));
         }
     }
 
@@ -2279,7 +2282,7 @@ impl Driver for ClaudeDriver {
         let (mut outgoing, item) = Self::prepare_message(ids, message, attachments)?;
         outgoing.steered_item = Some(item);
         outgoing.follow_up_turn = Some(turn);
-        Ok(Some(vec![self.hand_off(outgoing)]))
+        Ok(Some(self.hand_off(outgoing)))
     }
 
     fn follow_up_queued(&self, message_id: &str) -> bool {
@@ -2299,7 +2302,7 @@ impl Driver for ClaudeDriver {
         }
         let (mut outgoing, item) = Self::prepare_message(ids, message, attachments)?;
         outgoing.steered_item = Some(item);
-        Ok(Some(vec![self.hand_off(outgoing)]))
+        Ok(Some(self.hand_off(outgoing)))
     }
     fn cancel_queued(&mut self, id: &str) -> Result<Vec<Effect>, DriverError> {
         ClaudeDriver::cancel_queued(self, id)

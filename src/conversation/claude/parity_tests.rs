@@ -1243,35 +1243,159 @@ fn given_the_sessions_capture_should_show_claudes_titles_and_rename_it() {
         replay.snapshot().session.title.as_deref(),
         Some("Renamed by host")
     );
-    assert!(
-        replay.written("generate_session_title").is_empty(),
-        "Claude titled it already"
-    );
+}
+
+/// The title requests among these effects: each one's ID and description.
+fn title_asks(effects: &[Effect]) -> Vec<(String, String)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Write(frame) if frame["request"]["subtype"] == "generate_session_title" => {
+                assert_eq!(frame["request"]["persist"], true);
+                Some((
+                    frame["request_id"].as_str().unwrap().to_owned(),
+                    frame["request"]["description"].as_str().unwrap().to_owned(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn title_reply(driver: &mut ClaudeDriver, id: &str, title: Value) -> Vec<Effect> {
+    driver.handle(&json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": id, "response": {"title": title},
+    }}))
+}
+
+fn titles(effects: &[Effect]) -> Vec<String> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Event(event) => match event.as_ref() {
+                Event::SessionInfo { session } => session.title.clone(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn send_ids(n: u32) -> SendIds {
+    SendIds {
+        message_id: format!("m{n}"),
+        turn_id: format!("t{n}"),
+    }
+}
+
+fn end_turn(driver: &mut ClaudeDriver) -> Vec<Effect> {
+    driver.handle(&json!({"type": "result", "subtype": "success", "is_error": false}))
 }
 
 #[test]
-fn given_a_first_turn_without_a_title_should_ask_claude_for_one_once() {
-    // given: `claude-hooks` has no title of its own
-    let replay = Replay::play(HOOKS);
+fn given_a_first_message_should_ask_for_a_title_from_its_text_at_once() {
+    // given: a message from another agent, whose identity goes to Claude
+    // beside the text
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let message = UserMessage {
+        text: "Fix the login redirect loop".into(),
+        sender: Some(crate::conversation::Sender::from_source(
+            crate::conversation::SenderSource::Cli,
+        )),
+        ..Default::default()
+    };
+
+    // when
+    let sent = Driver::send_message(&mut driver, send_ids(1), &message).unwrap();
+
+    // then: asked right after the message, about its text alone
+    let writes: Vec<&Value> = sent
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Write(frame) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes[0]["type"], "user");
+    let asked = title_asks(&sent);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1, "Fix the login redirect loop");
+
+    // and: the answer becomes the title while the turn still runs, and is
+    // never asked for again
+    let answered = title_reply(&mut driver, &asked[0].0, json!("Login redirect loop"));
+    assert_eq!(titles(&answered), ["Login redirect loop"]);
+    assert!(driver.busy());
+    assert!(title_asks(&end_turn(&mut driver)).is_empty());
+    assert!(title_asks(&driver.send(send_ids(2), "And the logout").unwrap()).is_empty());
+}
+
+#[test]
+fn given_no_title_for_a_message_should_ask_again_on_the_next() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let asked = title_asks(&driver.send(send_ids(1), "hey").unwrap());
+    assert!(titles(&title_reply(&mut driver, &asked[0].0, Value::Null)).is_empty());
+    assert!(title_asks(&end_turn(&mut driver)).is_empty());
+
+    // when: the next is refused
+    let asked = title_asks(&driver.send(send_ids(2), "Fix the login").unwrap());
+    assert_eq!(asked[0].1, "Fix the login");
+    let refused = driver.handle(&json!({"type": "control_response", "response": {
+        "subtype": "error", "request_id": asked[0].0, "error": "overloaded",
+    }}));
+    assert!(refused.is_empty(), "a failed title is never shown");
+    end_turn(&mut driver);
 
     // then
-    let asked: Vec<Value> = replay
-        .written("generate_session_title")
-        .into_iter()
-        .cloned()
-        .collect();
-    assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0]["request"]["persist"], true);
+    let asked = title_asks(&driver.send(send_ids(3), "Still the login").unwrap());
+    assert_eq!(asked[0].1, "Still the login");
+}
 
-    // and: its answer becomes the title
-    let mut driver = replay.driver;
-    let id = asked[0]["request_id"].as_str().unwrap();
-    let effects = driver.handle(&json!({"type": "control_response", "response": {
-        "subtype": "success", "request_id": id, "response": {"title": "Echo with hooks"},
-    }}));
-    assert!(effects.iter().any(|e| matches!(e, Effect::Event(event)
-        if matches!(event.as_ref(), Event::SessionInfo { session }
-            if session.title.as_deref() == Some("Echo with hooks")))));
+#[test]
+fn given_a_message_sent_while_a_title_is_awaited_should_ask_about_it_only_if_needed() {
+    for (title, asked_again) in [(Value::Null, true), (json!("Greeting"), false)] {
+        // given
+        let mut driver = ClaudeDriver::new(options());
+        driver.start();
+        let first = title_asks(&driver.send(send_ids(1), "hey").unwrap());
+        end_turn(&mut driver);
+        assert!(title_asks(&driver.send(send_ids(2), "Fix the login").unwrap()).is_empty());
+
+        // when
+        let answered = title_reply(&mut driver, &first[0].0, title);
+
+        // then
+        assert_eq!(!title_asks(&answered).is_empty(), asked_again);
+    }
+}
+
+#[test]
+fn given_a_bare_command_should_not_ask_for_a_title() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    assert!(title_asks(&driver.send(send_ids(1), "/context").unwrap()).is_empty());
+    end_turn(&mut driver);
+    assert!(title_asks(&driver.compact().unwrap()).is_empty());
+}
+
+#[test]
+fn given_a_title_set_while_one_is_awaited_should_keep_it() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let asked = title_asks(&driver.send(send_ids(1), "Fix the login").unwrap());
+    driver
+        .handle(&json!({"type": "system", "subtype": "session_title_changed", "title": "Chosen"}));
+
+    // when
+    let late = title_reply(&mut driver, &asked[0].0, json!("Generated"));
+
+    // then
+    assert!(titles(&late).is_empty());
 }
 
 #[test]
