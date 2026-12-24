@@ -239,7 +239,7 @@ pub(super) struct Parity {
     title_asked: bool,
     /// The latest message sent while it waits, asked about next if the
     /// answer is that there is nothing to title.
-    title_next: Option<String>,
+    title_next: Option<(String, String)>,
     /// Turns in the order they started, and every item shown with its turn:
     /// what a conversation rewind takes away. Each keeps as many as a
     /// transcript does; the counts dropped from the front keep a rewind's
@@ -514,7 +514,7 @@ impl ClaudeDriver {
     /// session has one. Claude answers while the turn runs, and answers
     /// `null` for a message with nothing to title, such as a greeting. For a
     /// resumed session that has a title, it answers with that title.
-    pub(super) fn ask_title(&mut self, text: &str) -> Option<Effect> {
+    pub(super) fn ask_title(&mut self, message_id: &str, text: &str) -> Option<Effect> {
         let text = text.trim();
         // A bare command, such as `/compact`, says nothing about the topic.
         if text.is_empty()
@@ -525,7 +525,7 @@ impl ClaudeDriver {
             return None;
         }
         if self.parity.title_asked {
-            self.parity.title_next = Some(text.to_owned());
+            self.parity.title_next = Some((message_id.to_owned(), text.to_owned()));
             return None;
         }
         self.parity.title_asked = true;
@@ -535,6 +535,17 @@ impl ClaudeDriver {
             json!({"description": text, "persist": true}),
             Ask::Title,
         ))
+    }
+
+    /// Claude dropped the message unread, so the chat is not about it.
+    pub(super) fn forget_title(&mut self, message_id: &str) {
+        self.parity.title_next.take_if(|(id, _)| id == message_id);
+    }
+
+    fn cancelling(&self, message_id: &str) -> bool {
+        self.handed
+            .iter()
+            .any(|message| message.ids.message_id == message_id && message.cancel_requested)
     }
 
     pub(super) fn ask_compact_at(&mut self) -> Effect {
@@ -747,8 +758,8 @@ impl ClaudeDriver {
                     };
                     self.publish(update, out);
                 }
-                if let Some(text) = next {
-                    out.extend(self.ask_title(&text));
+                if let Some((message_id, text)) = next.filter(|(id, _)| !self.cancelling(id)) {
+                    out.extend(self.ask_title(&message_id, &text));
                 }
             }
             Ask::McpStatus if ok => {
