@@ -92,6 +92,13 @@ fn given_sign_in_needing_a_person_or_failing_should_say_so_and_not_try_again() {
     assert!(h.driver.broken());
     assert!(h.notices()[0].contains("Log in with Google"));
 
+    // Nor is Qoder's, which does too
+    let mut h = Harness::new(options());
+    h.answer(agent("qodercli-login"));
+    error(&mut h, -32000, "Authentication required");
+    assert!(h.driver.broken());
+    assert!(h.writes.iter().all(|w| w["method"] != "authenticate"));
+
     // when: the host chose it, and the agent refuses the session again
     let mut h = Harness::new(OpenOptions {
         auth_method: Some("oauth-personal".into()),

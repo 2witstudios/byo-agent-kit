@@ -54,10 +54,12 @@ To try an approval in Point Guard, install [PurePoint](https://github.com/2witst
 | Checked | Agents |
 | --- | --- |
 | Whole conversations with the real program | Claude Code, Codex, OpenCode, pi (with a scripted model) |
-| The opening handshake only, signed out | Antigravity, MiniMax Code, Cursor, GitHub Copilot, Grok Build, Gemini CLI, Kimi Code, Qwen Code, Droid, Kilo Code, Qoder, Auggie |
-| Its documented command only, never run | Goose, Kiro, Cline, Devin, Mistral Vibe |
+| A message, its reply and a session title from the real program, with a stand-in for its model | GitHub Copilot, Gemini CLI, Kimi Code, Qwen Code, Kilo Code, Goose, Mistral Vibe |
+| The opening handshake only, signed out | Antigravity, MiniMax Code, Cursor, Grok Build, Droid, Qoder, Auggie, Kiro, Cline, Devin |
 
-For the last two rows, replies, tools and approvals follow the protocol and each agent's documentation. They have not been tried in a signed-in session.
+For the last two rows, tools and approvals follow the protocol and each agent's documentation, and so do replies in the last. None has been tried in a signed-in session.
+
+**Deleting a session.** Some agents delete a saved session only from their command line. `AgentInfo::delete_session` gives the arguments for Gemini CLI, OpenCode and Kilo Code, for that exact session or none. GitHub Copilot has no such command.
 
 **Signing in.** When an ACP agent refuses a session because nobody is signed in, the driver signs in once with a saved login. Set `OpenOptions::auth_method` to choose the method. Antigravity can open a browser to finish.
 
@@ -73,7 +75,7 @@ For the last two rows, replies, tools and approvals follow the protocol and each
 | Kimi Code | `default` | refused |
 | Goose | `approve` | refused |
 
-These come from each agent's source and have not been tried in a signed-in session. The agent's own rules still apply: a command its settings allow runs without asking.
+These come from each agent's source. The real programs confirmed the `Ask` ones, with a stand-in for the model; the `AcceptEdits` ones have not been tried. The agent's own rules still apply: a command its settings allow runs without asking.
 
 ## Install
 

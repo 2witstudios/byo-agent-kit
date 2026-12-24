@@ -69,14 +69,10 @@ const OPEN_RETRIES: u8 = 6;
 const TITLE_LOOKUPS: u64 = 6;
 
 /// Sign-in methods that only pick up what an earlier sign-in saved, so they
-/// can be used without a person: Cursor, Grok (saved login, `XAI_API_KEY`)
-/// and Qoder. Others may open a browser or want a terminal.
-const SAVED_SIGN_INS: [&str; 4] = [
-    "cursor_login",
-    "cached_token",
-    "xai.api_key",
-    "qodercli-login",
-];
+/// can be used without a person: Cursor and Grok (saved login,
+/// `XAI_API_KEY`). Others may open a browser, as Qoder's does, or want a
+/// terminal.
+const SAVED_SIGN_INS: [&str; 3] = ["cursor_login", "cached_token", "xai.api_key"];
 /// Antigravity's Google sign-in. It uses the saved one, or opens a browser.
 const ANTIGRAVITY_SIGN_IN: &str = "oauth-personal";
 
