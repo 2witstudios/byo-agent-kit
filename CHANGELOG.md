@@ -24,6 +24,10 @@
 - **ACP: `PermissionMode::Ask` and `AcceptEdits` are no longer ignored.** They select the agent's own mode for it (`AgentInfo::ask_mode`, `accept_edits_mode`), and nothing is sent, nor the mode it started in reported, until the agent confirms. An agent whose mode is not known, including one started without the new `OpenOptions::agent`, does not open. Before, such a session could edit and run commands without asking. A host that passed either one to OpenCode, Cursor or an agent of its own should pass `AgentDefault`.
 - Gemini CLI starts with `--acp`, not the deprecated `--experimental-acp`, so it needs 0.33.0 or later. An older one gets a message to update (`AgentInfo::min_version`, `AgentInfo::outdated`).
 
+### Fixed
+
+- Claude Code: a message sent during a turn joins it at the next tool boundary on every version from 2.1.332. Before, this was allowed only for 2.1.332 through 2.1.335, so with a later version each message waited for a turn of its own. The version must be readable, and `msg_lifecycle_v1` and `interrupt_cancel_queued_v1` are still required. Checked against 2.1.358.
+
 ## [0.1.0-alpha.5] · 2026-12-14
 
 ### Added

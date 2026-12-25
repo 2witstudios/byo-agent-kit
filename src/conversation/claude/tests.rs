@@ -1403,10 +1403,69 @@ fn given_claude_follow_up_cancellation_should_wait_for_the_native_uuid_receipt()
 }
 
 #[test]
-fn given_an_unverified_claude_version_should_keep_follow_up_disabled_and_send_now_available() {
+fn given_a_claude_version_should_offer_follow_up_from_the_first_tested_one() {
+    for (version, offered) in [
+        ("2.1.332", true),
+        ("2.1.358", true),
+        ("2.1.1000", true),
+        ("2.2.0", true),
+        ("3.0.0", true),
+        ("2.1.331", false),
+        ("2.1.99", false),
+        ("2.0.400", false),
+        ("1.9.999", false),
+        ("2.1", false),
+        ("unknown", false),
+        ("", false),
+    ] {
+        // given
+        let mut driver = running();
+
+        // when
+        driver.handle(&follow_up_init(version));
+
+        // then
+        assert_eq!(
+            driver.capabilities().native_follow_up,
+            offered,
+            "{version:?}"
+        );
+    }
+}
+
+#[test]
+fn given_no_claude_version_or_a_missing_capability_should_not_offer_follow_up() {
+    // given
+    let supported = follow_up_init("2.1.358");
+    let mut unversioned = supported.clone();
+    unversioned
+        .as_object_mut()
+        .unwrap()
+        .remove("claude_code_version");
+    let mut without_lifecycle = supported.clone();
+    without_lifecycle["capabilities"] =
+        json!(["interrupt_send_now_v1", "interrupt_cancel_queued_v1"]);
+    let mut without_cancel = supported.clone();
+    without_cancel["capabilities"] = json!(["msg_lifecycle_v1", "interrupt_send_now_v1"]);
+    let mut without_any = supported;
+    without_any.as_object_mut().unwrap().remove("capabilities");
+
+    for init in [unversioned, without_lifecycle, without_cancel, without_any] {
+        let mut driver = running();
+
+        // when
+        driver.handle(&init);
+
+        // then
+        assert!(!driver.capabilities().native_follow_up, "{init}");
+    }
+}
+
+#[test]
+fn given_a_claude_version_before_follow_up_should_keep_send_now_available() {
     // given
     let mut driver = running();
-    driver.handle(&follow_up_init("2.1.336"));
+    driver.handle(&follow_up_init("2.1.331"));
     let message = UserMessage {
         text: "follow up".into(),
         ..Default::default()
