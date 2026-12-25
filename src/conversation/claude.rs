@@ -34,6 +34,10 @@ const DENY: &str = "deny";
 /// for the summary's turn (`claude-controls:203–219`).
 const COMPACT: &str = "/compact";
 
+/// The first Claude Code version tested to take `priority: "next"` input at a
+/// tool boundary of the running turn.
+const NATIVE_FOLLOW_UP_SINCE: &[u64] = &[2, 1, 332];
+
 enum Block {
     Text { id: String, text: String },
     Reasoning { id: String, text: String },
@@ -826,13 +830,13 @@ impl ClaudeDriver {
                 .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(capability)))
         };
         // The stream protocol does not advertise a "next" contract. Require
-        // the tested CLI version and its UUID receipts and cancellation control.
+        // the first CLI version tested with it, or a later one, and its UUID
+        // receipts and cancellation control. An unreadable version is too old.
         self.set_queue_controls(
             has("interrupt_send_now_v1") && has("interrupt_cancel_queued_v1"),
-            matches!(
-                str_at(frame, "claude_code_version"),
-                "2.1.332" | "2.1.333" | "2.1.334" | "2.1.335"
-            ) && has("msg_lifecycle_v1")
+            super::version_parts(str_at(frame, "claude_code_version"))
+                .is_some_and(|version| version.as_slice() >= NATIVE_FOLLOW_UP_SINCE)
+                && has("msg_lifecycle_v1")
                 && has("interrupt_cancel_queued_v1"),
             out,
         );
