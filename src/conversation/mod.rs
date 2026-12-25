@@ -24,8 +24,8 @@ pub use action::{
 };
 pub use catalog::{AGENTS, AgentInfo, Checked};
 pub use driver::{
-    CodexSandbox, Driver, DriverError, Effect, NativeSession, OpenOptions, PermissionMode,
-    PreparedAttachment, RemoteControl, SendIds,
+    CodexSandbox, Driver, DriverError, Effect, HostMcpServer, NativeSession, OpenOptions,
+    PermissionMode, PreparedAttachment, RemoteControl, SendIds,
 };
 pub use input::{Attachment, Mention, Sender, SenderSource, UserMessage};
 pub use reduce::Conversation;
@@ -64,6 +64,15 @@ impl DriverKind {
             Self::Codex => Box::new(codex::CodexDriver::new(options)),
             Self::Acp => Box::new(acp::AcpDriver::new(options)),
             Self::Pi => Box::new(pi::PiDriver::new(options)),
+        }
+    }
+
+    /// Whether the driver passes [`OpenOptions::mcp_servers`] on to the agent.
+    /// pi has no setting for one.
+    pub fn takes_mcp_servers(self) -> bool {
+        match self {
+            Self::Claude | Self::Codex | Self::Acp => true,
+            Self::Pi => false,
         }
     }
 

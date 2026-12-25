@@ -3088,3 +3088,62 @@ fn given_both_whose_conversation_step_fails_should_still_say_the_files_were_rest
         replay.notices()
     );
 }
+
+#[test]
+fn given_a_host_mcp_server_should_add_it_to_every_launch_without_its_secret() {
+    use crate::conversation::HostMcpServer;
+    for (resume, fork) in [
+        (None, None),
+        (Some("source"), None),
+        (
+            Some("source"),
+            Some(SessionOrigin::Fork {
+                session_id: "source".into(),
+                native_at: None,
+            }),
+        ),
+    ] {
+        // given
+        let driver = ClaudeDriver::new(OpenOptions {
+            resume: resume.map(str::to_owned),
+            fork,
+            mcp_servers: vec![
+                HostMcpServer {
+                    name: "purepoint".into(),
+                    command: "/bin/pu".into(),
+                    args: vec!["mcp".into()],
+                    env: vec![("PU_AGENT_CREDENTIAL".into(), "s3cret".into())],
+                },
+                HostMcpServer {
+                    name: "not a name".into(),
+                    ..Default::default()
+                },
+            ],
+            ..options()
+        });
+
+        // when
+        let args = driver.launch_args();
+
+        // then
+        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+        let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
+        assert_eq!(
+            config,
+            json!({"mcpServers": {"purepoint": {
+                "type": "stdio", "command": "/bin/pu", "args": ["mcp"],
+                "env": {"PU_AGENT_CREDENTIAL": "${PU_AGENT_CREDENTIAL}"},
+            }}})
+        );
+        assert!(args[at + 2].starts_with("--"), "ends the flag's values");
+        assert!(!args.iter().any(|a| a.contains("s3cret")));
+        // The person's own servers stay.
+        assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+    }
+}
+
+#[test]
+fn given_no_host_mcp_server_should_not_pass_a_config() {
+    let args = ClaudeDriver::new(options()).launch_args();
+    assert!(!args.iter().any(|a| a == "--mcp-config"));
+}

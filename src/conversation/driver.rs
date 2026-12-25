@@ -163,6 +163,35 @@ impl CodexSandbox {
     }
 }
 
+/// An MCP server the host adds to a session, started by the agent as a local
+/// program that speaks MCP on its stdin and stdout. The person's own servers
+/// stay.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostMcpServer {
+    /// Letters, digits, `-` and `_` only: Codex and Claude build the tools'
+    /// names from it. Pick one the person is unlikely to use: which of two
+    /// servers with one name wins is up to the agent.
+    pub name: String,
+    /// The program, best as an absolute path.
+    pub command: String,
+    pub args: Vec<String>,
+    /// Variables for the server. Set each one on the agent's own process too:
+    /// Claude takes servers on its command line, which other programs can
+    /// read, so its driver passes `${NAME}` there and never the value.
+    pub env: Vec<(String, String)>,
+}
+
+impl HostMcpServer {
+    /// Whether the name is one every driver can pass on.
+    pub fn has_valid_name(&self) -> bool {
+        !self.name.is_empty()
+            && self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OpenOptions {
     /// The agent's type, as in [`AGENTS`](super::AGENTS). The ACP driver
@@ -231,6 +260,18 @@ pub struct OpenOptions {
     /// session asked to [`PermissionMode::Ask`] or `AcceptEdits` without it
     /// fails to open. Only the pi driver uses it.
     pub approval_extension: Option<String>,
+    /// MCP servers to add to the session, new, resumed or forked. A driver
+    /// that cannot take them ignores them: ask
+    /// [`DriverKind::takes_mcp_servers`] first. One with an invalid name is
+    /// left out.
+    pub mcp_servers: Vec<HostMcpServer>,
+}
+
+impl OpenOptions {
+    /// The servers a driver passes on: those with a valid name.
+    pub(crate) fn host_mcp_servers(&self) -> impl Iterator<Item = &HostMcpServer> {
+        self.mcp_servers.iter().filter(|s| s.has_valid_name())
+    }
 }
 
 /// Remote Control asked for at launch.

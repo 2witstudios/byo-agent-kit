@@ -5709,3 +5709,63 @@ fn given_an_approval_with_a_reason_should_carry_it_apart_from_the_title_and_deta
         }
     }
 }
+
+#[test]
+fn given_a_host_mcp_server_should_override_only_its_own_key_in_every_open() {
+    use crate::conversation::HostMcpServer;
+    let fork = SessionOrigin::Fork {
+        session_id: "thread-id".into(),
+        native_at: None,
+    };
+    for (resume, fork, method) in [
+        (None, None, "thread/start"),
+        (Some("thread-id"), None, "thread/resume"),
+        (Some("thread-id"), Some(fork), "thread/fork"),
+    ] {
+        for servers in [
+            vec![],
+            vec![HostMcpServer {
+                name: "purepoint".into(),
+                command: "/bin/pu".into(),
+                args: vec!["mcp".into()],
+                env: vec![("PU_AGENT_CREDENTIAL".into(), "s3cret".into())],
+            }],
+        ] {
+            // given
+            let expected = (!servers.is_empty()).then(|| {
+                json!({"mcp_servers.purepoint": {
+                    "command": "/bin/pu", "args": ["mcp"],
+                    "env": {"PU_AGENT_CREDENTIAL": "s3cret"},
+                }})
+            });
+            let mut driver = CodexDriver::new(OpenOptions {
+                cwd: "/work".into(),
+                resume: resume.map(str::to_owned),
+                fork: fork.clone(),
+                mcp_servers: servers,
+                ..Default::default()
+            });
+
+            // when
+            let init = driver
+                .start()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Write(frame) if frame["method"] == "initialize" => Some(frame),
+                    _ => None,
+                })
+                .unwrap();
+            let writes = driver.handle(&json!({"id": init["id"], "result": {}}));
+
+            // then
+            let open = writes
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Write(frame) if frame["method"] == method => Some(frame),
+                    _ => None,
+                })
+                .expect(method);
+            assert_eq!(open["params"].get("config"), expected.as_ref(), "{method}");
+        }
+    }
+}

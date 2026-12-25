@@ -172,6 +172,30 @@ pub struct ClaudeDriver {
 }
 
 impl ClaudeDriver {
+    /// The host's MCP servers for `--mcp-config`. The command line is readable
+    /// by other programs, so a variable is named and Claude fills in its value.
+    fn mcp_config(&self) -> Option<String> {
+        let servers: serde_json::Map<String, Value> = self
+            .options
+            .host_mcp_servers()
+            .map(|server| {
+                let env: serde_json::Map<String, Value> = server
+                    .env
+                    .iter()
+                    .map(|(name, _)| (name.clone(), format!("${{{name}}}").into()))
+                    .collect();
+                (
+                    server.name.clone(),
+                    json!({
+                        "type": "stdio", "command": server.command,
+                        "args": server.args, "env": env,
+                    }),
+                )
+            })
+            .collect();
+        (!servers.is_empty()).then(|| json!({"mcpServers": servers}).to_string())
+    }
+
     /// Create the driver for a new or resumed Claude Code session.
     pub fn new(options: OpenOptions) -> Self {
         let thread = Thread {
@@ -2028,11 +2052,12 @@ impl Driver for ClaudeDriver {
         .map(String::from)
         .into();
         // File checkpoints, for rewind (SES-C), and tool hooks' output (CL-D).
-        args.extend([
-            "--settings".into(),
-            parity::CHECKPOINTING.into(),
-            "--include-hook-events".into(),
-        ]);
+        args.extend(["--settings".into(), parity::CHECKPOINTING.into()]);
+        // The flag takes any number of values, so another flag must follow it.
+        if let Some(config) = self.mcp_config() {
+            args.extend(["--mcp-config".into(), config]);
+        }
+        args.push("--include-hook-events".into());
         if let Some(super::SessionOrigin::Fork {
             session_id,
             native_at,

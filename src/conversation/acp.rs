@@ -2049,7 +2049,22 @@ impl AcpDriver {
     }
 
     fn open_session(&mut self, out: &mut Vec<Effect>) {
-        let mut params = json!({"cwd": self.options.cwd, "mcpServers": []});
+        let servers: Vec<Value> = self
+            .options
+            .host_mcp_servers()
+            .map(|server| {
+                let env: Vec<Value> = server
+                    .env
+                    .iter()
+                    .map(|(name, value)| json!({"name": name, "value": value}))
+                    .collect();
+                json!({
+                    "name": server.name, "command": server.command,
+                    "args": server.args, "env": env,
+                })
+            })
+            .collect();
+        let mut params = json!({"cwd": self.options.cwd, "mcpServers": servers});
         if let (Some(channel), Some(note)) =
             (self.system_prompt, &self.options.workspace_instructions)
         {

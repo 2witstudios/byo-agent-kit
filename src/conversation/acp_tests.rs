@@ -3941,3 +3941,52 @@ fn given_an_effort_while_a_model_change_is_out_should_hold_it_for_the_new_model(
         json!({"sessionId": SESSION, "configId": "effort", "value": "high"})
     );
 }
+
+#[test]
+fn given_a_host_mcp_server_should_send_it_with_every_session_call() {
+    use crate::conversation::HostMcpServer;
+    let fork = SessionOrigin::Fork {
+        session_id: SESSION.into(),
+        native_at: None,
+    };
+    for (resume, fork, load, method) in [
+        (None, None, true, "session/new"),
+        (Some(SESSION), None, true, "session/load"),
+        (Some(SESSION), None, false, "session/resume"),
+        (Some(SESSION), Some(fork), true, "session/fork"),
+    ] {
+        // given
+        let mut h = Harness::new(OpenOptions {
+            resume: resume.map(str::to_owned),
+            fork,
+            mcp_servers: vec![HostMcpServer {
+                name: "purepoint".into(),
+                command: "/bin/pu".into(),
+                args: vec!["mcp".into()],
+                env: vec![("PU_AGENT_CREDENTIAL".into(), "s3cret".into())],
+            }],
+            ..options()
+        });
+        let init = h.last_write()["id"].clone();
+
+        // when
+        h.feed(json!({"jsonrpc": "2.0", "id": init, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": load,
+                "sessionCapabilities": {"fork": {}, "resume": {}}
+            }
+        }}));
+
+        // then
+        let open = h.last_write();
+        assert_eq!(open["method"], method);
+        assert_eq!(
+            open["params"]["mcpServers"],
+            json!([{
+                "name": "purepoint", "command": "/bin/pu", "args": ["mcp"],
+                "env": [{"name": "PU_AGENT_CREDENTIAL", "value": "s3cret"}],
+            }])
+        );
+    }
+}
