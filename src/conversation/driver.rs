@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{
     ActionReply, ActionToken, Attachment, Capabilities, ConversationAction, Decision, DriverKind,
-    Event, Item, ItemBody, ItemStatus, McpServers, Mention, SessionOrigin, UserMessage,
+    Event, Item, ItemBody, ItemStatus, McpServers, Mention, SessionOrigin, ToolGate, UserMessage,
 };
 
 #[derive(serde::Serialize)]
@@ -236,6 +236,10 @@ pub struct OpenOptions {
     /// ([`DriverKind::mcp_servers_file`]); without it the session does not
     /// open.
     pub mcp_servers: McpServers,
+    /// Asked before every tool call. With one, `permission` and
+    /// `allow_safety_checks` count for nothing. An agent that cannot be held
+    /// to it does not open; see [`ToolGate`].
+    pub tool_gate: Option<ToolGate>,
 }
 
 /// Remote Control asked for at launch.

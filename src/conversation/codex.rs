@@ -3722,6 +3722,13 @@ impl Driver for CodexDriver {
             "clientInfo": self.client_info,
             "capabilities": {"experimentalApi": true},
         });
+        if let Some(refused) = super::ToolGate::refused(DriverKind::Codex, &self.options) {
+            let mut out = vec![Effect::event(Event::Thread {
+                thread: self.thread.clone(),
+            })];
+            self.open_failed(refused, &mut out);
+            return out;
+        }
         vec![
             Effect::event(Event::Thread {
                 thread: self.thread.clone(),

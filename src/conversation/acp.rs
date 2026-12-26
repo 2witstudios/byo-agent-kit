@@ -809,6 +809,9 @@ impl AcpDriver {
 
     /// Why this agent cannot be opened as asked, known before it starts.
     fn refused(&self) -> Option<String> {
+        if let Some(refused) = super::ToolGate::refused(DriverKind::Acp, &self.options) {
+            return Some(refused);
+        }
         let info = self.info();
         if let (Some(info), Some(version)) = (info, &self.options.agent_version)
             && let Some(outdated) = info.outdated(version)

@@ -1750,7 +1750,9 @@ impl Driver for PiDriver {
             self.open_failed(old, &mut out);
             return out;
         }
-        if let Some(error) = self.options.mcp_servers.refused(DriverKind::Pi) {
+        let refused = super::ToolGate::refused(DriverKind::Pi, &self.options)
+            .or_else(|| self.options.mcp_servers.refused(DriverKind::Pi));
+        if let Some(error) = refused {
             self.open_failed(error, &mut out);
             return out;
         }

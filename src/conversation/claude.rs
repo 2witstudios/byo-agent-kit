@@ -87,6 +87,9 @@ struct Outgoing {
     native_queued: bool,
     /// The person's message as shown, which rewind and fork go back to.
     item: Option<Item>,
+    /// Not the words of the person, in a session with a gate: Claude is to
+    /// attach no file they mention, and to take them for no command.
+    not_typed: bool,
 }
 
 impl Outgoing {
@@ -94,11 +97,15 @@ impl Outgoing {
     /// record's ID: `rewind_files` and `rewind_conversation` take it
     /// (`claude-rewind:20`).
     fn frame(&self) -> Value {
-        json!({
+        let mut frame = json!({
             "type": "user",
             "message": {"role": "user", "content": self.content},
             "uuid": self.ids.message_id,
-        })
+        });
+        if self.not_typed {
+            frame["text_not_typed"] = true.into();
+        }
+        frame
     }
 }
 
@@ -146,6 +153,8 @@ pub struct ClaudeDriver {
     initialized: bool,
     /// Why the session was not opened.
     open_error: Option<String>,
+    /// Claude has asked the host's gate something, so it does ask it.
+    gate_seen: bool,
     /// The last usage-limit notice: whether the request was refused, and when the limit resets.
     limit: Option<(bool, Option<i64>)>,
     /// The agent named a sign-in problem during this turn.
@@ -223,6 +232,7 @@ impl ClaudeDriver {
             bridge_failed: None,
             initialized: false,
             open_error: None,
+            gate_seen: false,
             limit: None,
             auth_failed: false,
             held: VecDeque::new(),
@@ -293,7 +303,7 @@ impl ClaudeDriver {
         {
             return Err(DriverError::InvalidDecision("/goal takes text only".into()));
         }
-        let (mut outgoing, item) = Self::prepare_message(ids, message, attachments)?;
+        let (mut outgoing, item) = self.prepare_message(ids, message, attachments)?;
         if slash_command(&message.text).0 == Some("goal") {
             outgoing.content[0]["text"] = message.text.trim().into();
         }
@@ -316,6 +326,7 @@ impl ClaudeDriver {
     }
 
     fn prepare_message(
+        &self,
         ids: SendIds,
         message: &UserMessage,
         attachments: &[PreparedAttachment],
@@ -372,6 +383,7 @@ impl ClaudeDriver {
             follow_up_turn: None,
             native_queued: false,
             item: Some(item.clone()),
+            not_typed: self.options.tool_gate.is_some() && !message.is_the_persons(),
         };
         Ok((outgoing, item))
     }
@@ -399,6 +411,9 @@ impl ClaudeDriver {
 
     /// Ask Claude to switch permission mode (`claude-controls:45–47`).
     pub fn set_mode(&mut self, mode: &str) -> Result<Vec<Effect>, DriverError> {
+        if self.options.tool_gate.is_some() {
+            return Err(DriverError::Unsupported("changing the mode"));
+        }
         Ok(vec![
             self.control("set_permission_mode", json!({"mode": mode})),
         ])
@@ -488,6 +503,7 @@ impl ClaudeDriver {
             follow_up_turn: None,
             native_queued: false,
             item: None,
+            not_typed: false,
         });
         let mut out = Vec::new();
         self.pump(&mut out);
@@ -1666,6 +1682,12 @@ impl ClaudeDriver {
             out.push(event);
             stop_held = stop;
         }
+        if self.refuse_unlisted(frame, out) {
+            if stop_held {
+                out.extend(self.interrupt());
+            }
+            return;
+        }
         let input = body["input"].clone();
         let suggestions = body["permission_suggestions"].clone();
         let remembers = suggestions.as_array().is_some_and(|s| !s.is_empty());
@@ -2027,7 +2049,7 @@ impl Driver for ClaudeDriver {
             questions: true,
             resume: true,
             set_model: true,
-            set_mode: true,
+            set_mode: self.options.tool_gate.is_none(),
             // `apply_flag_settings {effortLevel}` (`claude-effort:13–17`).
             set_effort: true,
             attachments: true,
@@ -2064,6 +2086,13 @@ impl Driver for ClaudeDriver {
         if let Some(path) = self.options.mcp_servers.file() {
             args.extend(["--mcp-config".into(), path.into()]);
         }
+        if let Some(gate) = &self.options.tool_gate {
+            // Not the project's: its hooks and variables run what they like.
+            args.extend(["--setting-sources".into(), "user".into()]);
+            if !gate.has_person_servers() {
+                args.push("--strict-mcp-config".into());
+            }
+        }
         args.push("--include-hook-events".into());
         if let Some(super::SessionOrigin::Fork {
             session_id,
@@ -2090,6 +2119,11 @@ impl Driver for ClaudeDriver {
             PermissionMode::Auto => Some("bypassPermissions"),
             PermissionMode::Plan => Some("plan"),
         };
+        // Not `dontAsk`: it refuses the agent's own questions too.
+        let mode = match &self.options.tool_gate {
+            Some(_) => Some("default"),
+            None => mode,
+        };
         if let Some(mode) = mode {
             args.extend(["--permission-mode".into(), mode.into()]);
         }
@@ -2103,7 +2137,9 @@ impl Driver for ClaudeDriver {
     }
 
     fn start(&mut self) -> Vec<Effect> {
-        if let Some(error) = self.options.mcp_servers.refused(DriverKind::Claude) {
+        let refused = super::ToolGate::refused(DriverKind::Claude, &self.options)
+            .or_else(|| self.options.mcp_servers.refused(DriverKind::Claude));
+        if let Some(error) = refused {
             let notice = ItemBody::Notice {
                 level: NoticeLevel::Error,
                 text: error.clone(),
@@ -2127,10 +2163,10 @@ impl Driver for ClaudeDriver {
             Effect::Write(json!({
                 "type": "control_request",
                 "request_id": "pu-init",
-                "request": {"subtype": "initialize"},
+                "request": self.initialize_request(),
             })),
         ];
-        if self.options.permission == PermissionMode::Plan {
+        if self.options.permission == PermissionMode::Plan && self.options.tool_gate.is_none() {
             effects.push(self.control("set_permission_mode", json!({"mode": "plan"})));
         }
         effects.extend(self.remote_control_request());
@@ -2203,6 +2239,9 @@ impl Driver for ClaudeDriver {
                 }
             }
         }
+        if working && self.ungated(frame, &mut out) {
+            return out;
+        }
         match kind {
             "system" => match subtype {
                 "init" => self.init(frame, &mut out),
@@ -2247,6 +2286,8 @@ impl Driver for ClaudeDriver {
                     self.permission(frame, &mut out);
                 } else if subtype == "elicitation" {
                     self.elicitation(frame, &mut out);
+                } else if subtype == "hook_callback" && self.options.tool_gate.is_some() {
+                    self.gated(frame, &mut out);
                 } else {
                     // Any other request needs an answer or the agent waits forever.
                     out.push(Effect::Write(json!({
@@ -2343,7 +2384,7 @@ impl Driver for ClaudeDriver {
         let Some(turn) = self.turn().filter(|_| self.can_follow_up(message)) else {
             return Ok(None);
         };
-        let (mut outgoing, item) = Self::prepare_message(ids, message, attachments)?;
+        let (mut outgoing, item) = self.prepare_message(ids, message, attachments)?;
         outgoing.steered_item = Some(item);
         outgoing.follow_up_turn = Some(turn);
         Ok(Some(self.hand_off(outgoing)))
@@ -2364,7 +2405,7 @@ impl Driver for ClaudeDriver {
         if !self.can_steer(message) {
             return Ok(None);
         }
-        let (mut outgoing, item) = Self::prepare_message(ids, message, attachments)?;
+        let (mut outgoing, item) = self.prepare_message(ids, message, attachments)?;
         outgoing.steered_item = Some(item);
         Ok(Some(self.hand_off(outgoing)))
     }
@@ -2968,6 +3009,9 @@ fn tool_item(id: &str, call: &ToolCall, status: ItemStatus, output: &str, detail
     item
 }
 
+mod gate;
+#[cfg(test)]
+mod gate_tests;
 mod parity;
 #[cfg(test)]
 mod parity_tests;

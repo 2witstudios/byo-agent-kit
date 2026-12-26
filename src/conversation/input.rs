@@ -94,6 +94,12 @@ impl UserMessage {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(payload))
     }
 
+    /// Whether the host says that the person at this computer wrote it.
+    pub(crate) fn is_the_persons(&self) -> bool {
+        let source = self.sender.as_ref().map(|sender| sender.source);
+        matches!(source, Some(SenderSource::Ui | SenderSource::Cli))
+    }
+
     /// Send identity as separate native text, after the original prompt and
     /// its native parts. Drivers decide whether a native command can take it.
     #[doc(hidden)]

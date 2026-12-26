@@ -14,6 +14,7 @@ pub mod input;
 mod mcp_servers;
 pub mod pi;
 mod reduce;
+mod tool_gate;
 
 use std::collections::BTreeMap;
 
@@ -31,6 +32,7 @@ pub use driver::{
 pub use input::{Attachment, Mention, Sender, SenderSource, UserMessage};
 pub use mcp_servers::{HostMcpServer, McpServerError, McpServers, McpServersFile};
 pub use reduce::Conversation;
+pub use tool_gate::{GateAnswer, GatedCall, ToolGate};
 
 pub const CONVERSATION_SCHEMA_VERSION: u32 = 1;
 /// Maximum number of transcript items retained by the daemon.
