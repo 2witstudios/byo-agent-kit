@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 
-const servers: [string, unknown][] = [];
+const servers: [string, unknown][] = JSON.parse("[]");
 
 // pi reads `-` as `_` when it compares names.
 const plain = (name: string) => name.replace(/-/g, "_");

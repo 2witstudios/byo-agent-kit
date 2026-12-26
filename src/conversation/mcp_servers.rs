@@ -260,14 +260,13 @@ impl McpServers {
                 json!([server.name, entry])
             })
             .collect();
-        const EMPTY: &str = "const servers: [string, unknown][] = [];";
+        // Parsed rather than written as code, where a variable named
+        // `__proto__` would vanish.
+        const NONE: &str = r#"JSON.parse("[]")"#;
         let extension = include_str!("pi/mcp_servers.ts");
-        debug_assert_eq!(extension.matches(EMPTY).count(), 1);
-        extension.replacen(
-            EMPTY,
-            &EMPTY.replace("[];", &format!("{};", Value::from(servers))),
-            1,
-        )
+        debug_assert_eq!(extension.matches(NONE).count(), 1);
+        let text = Value::from(Value::from(servers).to_string());
+        extension.replacen(NONE, &format!("JSON.parse({text})"), 1)
     }
 }
 
@@ -557,7 +556,8 @@ mod tests {
             .mcp_servers_file(&servers(HostMcpServer {
                 env: vec![
                     ("A".into(), "!rm $HOME $$".into()),
-                    ("B".into(), "a!b".into()),
+                    ("B".into(), "a!b \"\\\n".into()),
+                    ("__proto__".into(), "c".into()),
                 ],
                 ..server()
             }))
@@ -566,14 +566,15 @@ mod tests {
         let list = file
             .contents
             .lines()
-            .find_map(|line| line.strip_prefix("const servers: [string, unknown][] = "))
-            .and_then(|line| line.strip_suffix(';'))
+            .find_map(|line| line.strip_prefix("const servers: [string, unknown][] = JSON.parse("))
+            .and_then(|line| line.strip_suffix(");"))
             .unwrap();
+        let list: String = serde_json::from_str(list).unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(list).unwrap(),
+            serde_json::from_str::<Value>(&list).unwrap(),
             json!([["host", {
                 "command": "/bin/host", "args": ["mcp"], "exposure": "direct",
-                "env": {"A": "$!rm $$HOME $$$$", "B": "a!b"}, "timeout": 90.5,
+                "env": {"A": "$!rm $$HOME $$$$", "B": "a!b \"\\\n", "__proto__": "c"}, "timeout": 90.5,
             }]])
         );
     }
