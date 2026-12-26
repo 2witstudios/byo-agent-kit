@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{
     ActionReply, ActionToken, Attachment, Capabilities, ConversationAction, Decision, DriverKind,
-    Event, Item, ItemBody, ItemStatus, Mention, SessionOrigin, UserMessage,
+    Event, Item, ItemBody, ItemStatus, McpServers, Mention, SessionOrigin, UserMessage,
 };
 
 #[derive(serde::Serialize)]
@@ -231,6 +231,11 @@ pub struct OpenOptions {
     /// session asked to [`PermissionMode::Ask`] or `AcceptEdits` without it
     /// fails to open. Only the pi driver uses it.
     pub approval_extension: Option<String>,
+    /// MCP servers to add to the session, new, resumed or forked, beside the
+    /// person's own. Claude and pi need them written to a file first
+    /// ([`DriverKind::mcp_servers_file`]); without it the session does not
+    /// open.
+    pub mcp_servers: McpServers,
 }
 
 /// Remote Control asked for at launch.

@@ -2049,7 +2049,8 @@ impl AcpDriver {
     }
 
     fn open_session(&mut self, out: &mut Vec<Effect>) {
-        let mut params = json!({"cwd": self.options.cwd, "mcpServers": []});
+        let mut params =
+            json!({"cwd": self.options.cwd, "mcpServers": self.options.mcp_servers.acp()});
         if let (Some(channel), Some(note)) =
             (self.system_prompt, &self.options.workspace_instructions)
         {

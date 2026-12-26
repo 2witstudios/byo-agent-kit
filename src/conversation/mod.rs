@@ -11,6 +11,7 @@ pub mod claude;
 pub mod codex;
 pub mod driver;
 pub mod input;
+mod mcp_servers;
 pub mod pi;
 mod reduce;
 
@@ -28,6 +29,7 @@ pub use driver::{
     PreparedAttachment, RemoteControl, SendIds,
 };
 pub use input::{Attachment, Mention, Sender, SenderSource, UserMessage};
+pub use mcp_servers::{HostMcpServer, McpServerError, McpServers, McpServersFile};
 pub use reduce::Conversation;
 
 pub const CONVERSATION_SCHEMA_VERSION: u32 = 1;

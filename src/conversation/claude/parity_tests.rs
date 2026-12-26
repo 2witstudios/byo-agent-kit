@@ -20,8 +20,8 @@ use super::parity::{
 use super::*;
 use crate::conversation::{
     ActionReply, ActionResult, ActionToken, ActivityKind, BackgroundTaskKind, Conversation,
-    ConversationAction, HookOutcome, QuestionOutcome, RemoteControl, SessionOrigin, SettingApplies,
-    SettingKind, Snapshot,
+    ConversationAction, HookOutcome, HostMcpServer, McpServers, QuestionOutcome, RemoteControl,
+    SessionOrigin, SettingApplies, SettingKind, Snapshot,
 };
 
 macro_rules! fixture {
@@ -3087,4 +3087,101 @@ fn given_both_whose_conversation_step_fails_should_still_say_the_files_were_rest
         "{:?}",
         replay.notices()
     );
+}
+
+fn host_mcp_servers() -> McpServers {
+    McpServers::new(vec![HostMcpServer {
+        name: "purepoint".into(),
+        command: "/bin/pu".into(),
+        env: vec![("PU_AGENT_CREDENTIAL".into(), "s3cret".into())],
+        ..Default::default()
+    }])
+    .unwrap()
+}
+
+#[test]
+fn given_host_mcp_servers_should_name_only_their_file_in_every_launch() {
+    for (resume, fork) in [
+        (None, None),
+        (Some("source"), None),
+        (
+            Some("source"),
+            Some(SessionOrigin::Fork {
+                session_id: "source".into(),
+                native_at: None,
+            }),
+        ),
+    ] {
+        // given
+        let mut driver = ClaudeDriver::new(OpenOptions {
+            resume: resume.map(str::to_owned),
+            fork,
+            mcp_servers: host_mcp_servers().written_to("/run/servers.json"),
+            ..options()
+        });
+
+        // when
+        let args = driver.launch_args();
+
+        // then
+        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+        assert_eq!(args[at + 1], "/run/servers.json");
+        assert!(args[at + 2].starts_with("--"), "ends the flag's values");
+        assert!(!args.iter().any(|a| a.contains("s3cret")));
+        // The person's own servers stay.
+        assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+        driver.start();
+        assert!(!driver.broken());
+    }
+}
+
+#[test]
+fn given_host_mcp_servers_without_their_file_should_not_open() {
+    // given
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        mcp_servers: host_mcp_servers(),
+        ..options()
+    });
+
+    // when
+    let started = driver.start();
+    let sent = driver
+        .send(
+            SendIds {
+                message_id: "m1".into(),
+                turn_id: "t1".into(),
+            },
+            "hello",
+        )
+        .unwrap();
+
+    // then
+    assert!(driver.broken() && !driver.starting() && !driver.busy());
+    assert!(started.iter().any(|effect| matches!(
+        effect,
+        Effect::Event(event) if matches!(&**event, Event::Item { item } if matches!(
+            item.body,
+            ItemBody::Notice { level: NoticeLevel::Error, .. }
+        ))
+    )));
+    assert!(sent.iter().any(|effect| matches!(
+        effect,
+        Effect::Event(event) if matches!(
+            &**event,
+            Event::TurnEnded { turn_id, status: TurnStatus::Failed, error: Some(_), .. }
+                if turn_id == "t1"
+        )
+    )));
+    assert!(
+        !started
+            .iter()
+            .chain(&sent)
+            .any(|effect| matches!(effect, Effect::Write(_)))
+    );
+}
+
+#[test]
+fn given_no_host_mcp_server_should_not_pass_a_config() {
+    let args = ClaudeDriver::new(options()).launch_args();
+    assert!(!args.iter().any(|a| a == "--mcp-config"));
 }
