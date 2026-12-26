@@ -146,6 +146,8 @@ pub struct ClaudeDriver {
     initialized: bool,
     /// Why the session was not opened.
     open_error: Option<String>,
+    /// Claude has asked the host's gate something, so it does ask it.
+    gate_seen: bool,
     /// The last usage-limit notice: whether the request was refused, and when the limit resets.
     limit: Option<(bool, Option<i64>)>,
     /// The agent named a sign-in problem during this turn.
@@ -223,6 +225,7 @@ impl ClaudeDriver {
             bridge_failed: None,
             initialized: false,
             open_error: None,
+            gate_seen: false,
             limit: None,
             auth_failed: false,
             held: VecDeque::new(),
@@ -399,6 +402,9 @@ impl ClaudeDriver {
 
     /// Ask Claude to switch permission mode (`claude-controls:45–47`).
     pub fn set_mode(&mut self, mode: &str) -> Result<Vec<Effect>, DriverError> {
+        if self.options.tool_gate.is_some() {
+            return Err(DriverError::Unsupported("changing the mode"));
+        }
         Ok(vec![
             self.control("set_permission_mode", json!({"mode": mode})),
         ])
@@ -1666,6 +1672,12 @@ impl ClaudeDriver {
             out.push(event);
             stop_held = stop;
         }
+        if self.refuse_unlisted(frame, out) {
+            if stop_held {
+                out.extend(self.interrupt());
+            }
+            return;
+        }
         let input = body["input"].clone();
         let suggestions = body["permission_suggestions"].clone();
         let remembers = suggestions.as_array().is_some_and(|s| !s.is_empty());
@@ -2027,7 +2039,7 @@ impl Driver for ClaudeDriver {
             questions: true,
             resume: true,
             set_model: true,
-            set_mode: true,
+            set_mode: self.options.tool_gate.is_none(),
             // `apply_flag_settings {effortLevel}` (`claude-effort:13–17`).
             set_effort: true,
             attachments: true,
@@ -2064,6 +2076,13 @@ impl Driver for ClaudeDriver {
         if let Some(path) = self.options.mcp_servers.file() {
             args.extend(["--mcp-config".into(), path.into()]);
         }
+        if let Some(gate) = &self.options.tool_gate {
+            // Not the project's: its hooks and variables run what they like.
+            args.extend(["--setting-sources".into(), "user".into()]);
+            if !gate.has_person_servers() {
+                args.push("--strict-mcp-config".into());
+            }
+        }
         args.push("--include-hook-events".into());
         if let Some(super::SessionOrigin::Fork {
             session_id,
@@ -2090,6 +2109,11 @@ impl Driver for ClaudeDriver {
             PermissionMode::Auto => Some("bypassPermissions"),
             PermissionMode::Plan => Some("plan"),
         };
+        // Not `dontAsk`: it refuses the agent's own questions too.
+        let mode = match &self.options.tool_gate {
+            Some(_) => Some("default"),
+            None => mode,
+        };
         if let Some(mode) = mode {
             args.extend(["--permission-mode".into(), mode.into()]);
         }
@@ -2103,7 +2127,9 @@ impl Driver for ClaudeDriver {
     }
 
     fn start(&mut self) -> Vec<Effect> {
-        if let Some(error) = self.options.mcp_servers.refused(DriverKind::Claude) {
+        let refused = super::ToolGate::refused(DriverKind::Claude, &self.options)
+            .or_else(|| self.options.mcp_servers.refused(DriverKind::Claude));
+        if let Some(error) = refused {
             let notice = ItemBody::Notice {
                 level: NoticeLevel::Error,
                 text: error.clone(),
@@ -2127,10 +2153,10 @@ impl Driver for ClaudeDriver {
             Effect::Write(json!({
                 "type": "control_request",
                 "request_id": "pu-init",
-                "request": {"subtype": "initialize"},
+                "request": self.initialize_request(),
             })),
         ];
-        if self.options.permission == PermissionMode::Plan {
+        if self.options.permission == PermissionMode::Plan && self.options.tool_gate.is_none() {
             effects.push(self.control("set_permission_mode", json!({"mode": "plan"})));
         }
         effects.extend(self.remote_control_request());
@@ -2203,6 +2229,9 @@ impl Driver for ClaudeDriver {
                 }
             }
         }
+        if working && self.ungated(frame, &mut out) {
+            return out;
+        }
         match kind {
             "system" => match subtype {
                 "init" => self.init(frame, &mut out),
@@ -2247,6 +2276,8 @@ impl Driver for ClaudeDriver {
                     self.permission(frame, &mut out);
                 } else if subtype == "elicitation" {
                     self.elicitation(frame, &mut out);
+                } else if subtype == "hook_callback" && self.options.tool_gate.is_some() {
+                    self.gated(frame, &mut out);
                 } else {
                     // Any other request needs an answer or the agent waits forever.
                     out.push(Effect::Write(json!({
@@ -2968,6 +2999,9 @@ fn tool_item(id: &str, call: &ToolCall, status: ItemStatus, output: &str, detail
     item
 }
 
+mod gate;
+#[cfg(test)]
+mod gate_tests;
 mod parity;
 #[cfg(test)]
 mod parity_tests;
