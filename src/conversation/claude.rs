@@ -102,6 +102,27 @@ impl Outgoing {
     }
 }
 
+/// End the turn of a message the agent never started.
+fn never_ran(turn_id: String, queued: Option<String>, error: &str, out: &mut Vec<Effect>) {
+    if let Some(id) = queued {
+        out.push(Effect::event(Event::Unqueued { id }));
+    }
+    out.push(Effect::event(Event::TurnStarted {
+        started_at_ms: None,
+        turn_id: turn_id.clone(),
+    }));
+    out.push(Effect::event(Event::TurnEnded {
+        stop_reason: None,
+        ended_at_ms: None,
+        failure: Default::default(),
+        retry_at_ms: Default::default(),
+        turn_id,
+        status: TurnStatus::Failed,
+        error: Some(error.to_owned()),
+        usage: None,
+    }));
+}
+
 /// A state machine for a Claude Code connection.
 pub struct ClaudeDriver {
     options: OpenOptions,
@@ -123,6 +144,8 @@ pub struct ClaudeDriver {
     /// is the only word of it (the reason, if any).
     bridge_failed: Option<Option<String>>,
     initialized: bool,
+    /// Why the session was not opened.
+    open_error: Option<String>,
     /// The last usage-limit notice: whether the request was refused, and when the limit resets.
     limit: Option<(bool, Option<i64>)>,
     /// The agent named a sign-in problem during this turn.
@@ -172,30 +195,6 @@ pub struct ClaudeDriver {
 }
 
 impl ClaudeDriver {
-    /// The host's MCP servers for `--mcp-config`. The command line is readable
-    /// by other programs, so a variable is named and Claude fills in its value.
-    fn mcp_config(&self) -> Option<String> {
-        let servers: serde_json::Map<String, Value> = self
-            .options
-            .host_mcp_servers()
-            .map(|server| {
-                let env: serde_json::Map<String, Value> = server
-                    .env
-                    .iter()
-                    .map(|(name, _)| (name.clone(), format!("${{{name}}}").into()))
-                    .collect();
-                (
-                    server.name.clone(),
-                    json!({
-                        "type": "stdio", "command": server.command,
-                        "args": server.args, "env": env,
-                    }),
-                )
-            })
-            .collect();
-        (!servers.is_empty()).then(|| json!({"mcpServers": servers}).to_string())
-    }
-
     /// Create the driver for a new or resumed Claude Code session.
     pub fn new(options: OpenOptions) -> Self {
         let thread = Thread {
@@ -223,6 +222,7 @@ impl ClaudeDriver {
             controls: HashMap::new(),
             bridge_failed: None,
             initialized: false,
+            open_error: None,
             limit: None,
             auth_failed: false,
             held: VecDeque::new(),
@@ -517,6 +517,13 @@ impl ClaudeDriver {
     /// Give the agent the next held message, if it is free. Nothing goes
     /// while a message sent now waits to start: it is the next turn.
     fn pump(&mut self, out: &mut Vec<Effect>) {
+        if let Some(error) = self.open_error.clone() {
+            for message in std::mem::take(&mut self.held) {
+                let handed = message.queued.then_some(message.ids.message_id);
+                never_ran(message.ids.turn_id, handed, &error, out);
+            }
+            return;
+        }
         if self.turns.current().is_some()
             || !self.handed.is_empty()
             || (self.initialized
@@ -2054,8 +2061,8 @@ impl Driver for ClaudeDriver {
         // File checkpoints, for rewind (SES-C), and tool hooks' output (CL-D).
         args.extend(["--settings".into(), parity::CHECKPOINTING.into()]);
         // The flag takes any number of values, so another flag must follow it.
-        if let Some(config) = self.mcp_config() {
-            args.extend(["--mcp-config".into(), config]);
+        if let Some(path) = &self.options.mcp_servers_file {
+            args.extend(["--mcp-config".into(), path.clone()]);
         }
         args.push("--include-hook-events".into());
         if let Some(super::SessionOrigin::Fork {
@@ -2096,6 +2103,23 @@ impl Driver for ClaudeDriver {
     }
 
     fn start(&mut self) -> Vec<Effect> {
+        if let Some(error) = self.options.mcp_servers_refused(DriverKind::Claude) {
+            let notice = ItemBody::Notice {
+                level: NoticeLevel::Error,
+                text: error.clone(),
+            };
+            self.open_error = Some(error);
+            let mut out = vec![
+                Effect::event(Event::Thread {
+                    thread: self.thread.clone(),
+                }),
+                Effect::event(Event::Item {
+                    item: Item::new(self.id("open-error"), None, ItemStatus::Completed, notice),
+                }),
+            ];
+            self.pump(&mut out);
+            return out;
+        }
         let mut effects = vec![
             Effect::event(Event::Thread {
                 thread: self.thread.clone(),
@@ -2114,7 +2138,11 @@ impl Driver for ClaudeDriver {
     }
 
     fn starting(&self) -> bool {
-        !self.initialized
+        !self.initialized && self.open_error.is_none()
+    }
+
+    fn broken(&self) -> bool {
+        self.open_error.is_some()
     }
 
     fn session_opened(&self) -> bool {
@@ -2509,23 +2537,8 @@ impl Driver for ClaudeDriver {
         }
         unsent.extend(self.turns.drain().into_iter().map(|turn| (turn, None)));
         for (turn_id, handed) in unsent {
-            if let Some(id) = handed {
-                out.push(Effect::event(Event::Unqueued { id }));
-            }
-            out.push(Effect::event(Event::TurnStarted {
-                started_at_ms: None,
-                turn_id: turn_id.clone(),
-            }));
-            out.push(Effect::event(Event::TurnEnded {
-                stop_reason: None,
-                ended_at_ms: None,
-                failure: Default::default(),
-                retry_at_ms: Default::default(),
-                turn_id,
-                status: TurnStatus::Failed,
-                error: Some(format!("{reason} before this message was sent")),
-                usage: None,
-            }));
+            let error = format!("{reason} before this message was sent");
+            never_ran(turn_id, handed, &error, &mut out);
         }
         self.set_queue_controls(false, false, &mut out);
         out

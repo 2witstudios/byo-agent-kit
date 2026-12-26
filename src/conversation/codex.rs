@@ -2084,27 +2084,6 @@ impl CodexDriver {
         })
     }
 
-    /// The host's MCP servers as config overrides of this thread only. Each
-    /// is its own key, so the person's servers in `config.toml` stay.
-    fn mcp_overrides(&self) -> Option<Value> {
-        let servers: serde_json::Map<String, Value> = self
-            .options
-            .host_mcp_servers()
-            .map(|server| {
-                let env: serde_json::Map<String, Value> = server
-                    .env
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone().into()))
-                    .collect();
-                (
-                    format!("mcp_servers.{}", server.name),
-                    json!({"command": server.command, "args": server.args, "env": env}),
-                )
-            })
-            .collect();
-        (!servers.is_empty()).then(|| servers.into())
-    }
-
     fn open_thread(&mut self) -> Effect {
         // A chat made by a fork opens Codex's copy (codex-sessions:68).
         if let Some(SessionOrigin::Fork {
@@ -2117,7 +2096,7 @@ impl CodexDriver {
                 params["lastTurnId"] = turn.into();
             }
             params["excludeTurns"] = true.into();
-            if let Some(config) = self.mcp_overrides() {
+            if let Some(config) = self.options.mcp_servers.codex_config() {
                 params["config"] = config;
             }
             return self.call(Call::OpenThread, "thread/fork", params);
@@ -2129,7 +2108,7 @@ impl CodexDriver {
         if let Some(note) = &self.options.workspace_instructions {
             params["developerInstructions"] = note.clone().into();
         }
-        if let Some(config) = self.mcp_overrides() {
+        if let Some(config) = self.options.mcp_servers.codex_config() {
             params["config"] = config;
         }
         let mode = Mode::from_permission(self.options.permission);

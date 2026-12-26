@@ -5712,7 +5712,7 @@ fn given_an_approval_with_a_reason_should_carry_it_apart_from_the_title_and_deta
 
 #[test]
 fn given_a_host_mcp_server_should_override_only_its_own_key_in_every_open() {
-    use crate::conversation::HostMcpServer;
+    use crate::conversation::{HostMcpServer, McpServers};
     let fork = SessionOrigin::Fork {
         session_id: "thread-id".into(),
         native_at: None,
@@ -5729,6 +5729,8 @@ fn given_a_host_mcp_server_should_override_only_its_own_key_in_every_open() {
                 command: "/bin/pu".into(),
                 args: vec!["mcp".into()],
                 env: vec![("PU_AGENT_CREDENTIAL".into(), "s3cret".into())],
+                start_timeout: Some(std::time::Duration::from_secs(30)),
+                call_timeout: Some(std::time::Duration::from_millis(90_500)),
             }],
         ] {
             // given
@@ -5736,13 +5738,14 @@ fn given_a_host_mcp_server_should_override_only_its_own_key_in_every_open() {
                 json!({"mcp_servers.purepoint": {
                     "command": "/bin/pu", "args": ["mcp"],
                     "env": {"PU_AGENT_CREDENTIAL": "s3cret"},
+                    "startup_timeout_sec": 30.0, "tool_timeout_sec": 90.5,
                 }})
             });
             let mut driver = CodexDriver::new(OpenOptions {
                 cwd: "/work".into(),
                 resume: resume.map(str::to_owned),
                 fork: fork.clone(),
-                mcp_servers: servers,
+                mcp_servers: McpServers::new(servers).unwrap(),
                 ..Default::default()
             });
 

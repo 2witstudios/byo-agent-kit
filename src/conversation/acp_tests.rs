@@ -3944,7 +3944,7 @@ fn given_an_effort_while_a_model_change_is_out_should_hold_it_for_the_new_model(
 
 #[test]
 fn given_a_host_mcp_server_should_send_it_with_every_session_call() {
-    use crate::conversation::HostMcpServer;
+    use crate::conversation::{HostMcpServer, McpServers};
     let fork = SessionOrigin::Fork {
         session_id: SESSION.into(),
         native_at: None,
@@ -3959,12 +3959,14 @@ fn given_a_host_mcp_server_should_send_it_with_every_session_call() {
         let mut h = Harness::new(OpenOptions {
             resume: resume.map(str::to_owned),
             fork,
-            mcp_servers: vec![HostMcpServer {
+            mcp_servers: McpServers::new(vec![HostMcpServer {
                 name: "purepoint".into(),
                 command: "/bin/pu".into(),
                 args: vec!["mcp".into()],
                 env: vec![("PU_AGENT_CREDENTIAL".into(), "s3cret".into())],
-            }],
+                ..Default::default()
+            }])
+            .unwrap(),
             ..options()
         });
         let init = h.last_write()["id"].clone();

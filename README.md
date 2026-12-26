@@ -100,6 +100,22 @@ The [agent chat example](examples/agent_chat.rs) has one [process and conversati
 
 To resume a conversation, pass its native session ID as `OpenOptions::resume` and reuse the original working directory. Set `require_exact_resume` when a failed load should leave the original session selected until the user chooses another. Use `AcpDriver::with_client_info` or `CodexDriver::with_client_info` to send your app’s name, title, and version.
 
+### Adding your own MCP servers
+
+Give a session tools from your app with `OpenOptions::mcp_servers`. They are added to new, resumed and forked sessions, and the person's own servers stay.
+
+1. Build the list with `McpServers::new`. It refuses anything an agent could not take exactly as written, such as a name with a space.
+2. Call `DriverKind::mcp_servers_file`. For Claude Code and pi it returns a file's contents: write them where only the person can read them, because they hold the servers' variables, and pass the path as `OpenOptions::mcp_servers_file`. Codex and ACP agents return `None`; they get the servers over the connection.
+3. Delete the file once the agent has exited.
+
+| When the person has a server of the same name | Used |
+| --- | --- |
+| Claude Code, Codex | Yours |
+| pi | Theirs |
+| ACP agents | Up to the agent |
+
+`SessionInfo::mcp_servers` shows whether each server started, for Claude Code and Codex.
+
 ### Session controls and actions
 
 Show a control only when the agent offers it. `Snapshot::capabilities` says which controls the agent takes, and `SessionInfo` carries what it offers for them.

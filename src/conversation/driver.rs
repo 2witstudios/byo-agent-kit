@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{
     ActionReply, ActionToken, Attachment, Capabilities, ConversationAction, Decision, DriverKind,
-    Event, Item, ItemBody, ItemStatus, Mention, SessionOrigin, UserMessage,
+    Event, Item, ItemBody, ItemStatus, McpServers, Mention, SessionOrigin, UserMessage,
 };
 
 #[derive(serde::Serialize)]
@@ -163,35 +163,6 @@ impl CodexSandbox {
     }
 }
 
-/// An MCP server the host adds to a session, started by the agent as a local
-/// program that speaks MCP on its stdin and stdout. The person's own servers
-/// stay.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HostMcpServer {
-    /// Letters, digits, `-` and `_` only: Codex and Claude build the tools'
-    /// names from it. Pick one the person is unlikely to use: which of two
-    /// servers with one name wins is up to the agent.
-    pub name: String,
-    /// The program, best as an absolute path.
-    pub command: String,
-    pub args: Vec<String>,
-    /// Variables for the server. Set each one on the agent's own process too:
-    /// Claude takes servers on its command line, which other programs can
-    /// read, so its driver passes `${NAME}` there and never the value.
-    pub env: Vec<(String, String)>,
-}
-
-impl HostMcpServer {
-    /// Whether the name is one every driver can pass on.
-    pub fn has_valid_name(&self) -> bool {
-        !self.name.is_empty()
-            && self
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct OpenOptions {
     /// The agent's type, as in [`AGENTS`](super::AGENTS). The ACP driver
@@ -260,17 +231,21 @@ pub struct OpenOptions {
     /// session asked to [`PermissionMode::Ask`] or `AcceptEdits` without it
     /// fails to open. Only the pi driver uses it.
     pub approval_extension: Option<String>,
-    /// MCP servers to add to the session, new, resumed or forked. A driver
-    /// that cannot take them ignores them: ask
-    /// [`DriverKind::takes_mcp_servers`] first. One with an invalid name is
-    /// left out.
-    pub mcp_servers: Vec<HostMcpServer>,
+    /// MCP servers to add to the session, new, resumed or forked, beside the
+    /// person's own.
+    pub mcp_servers: McpServers,
+    /// Where the host wrote [`DriverKind::mcp_servers_file`]. A session given
+    /// servers but not the file its agent reads them from fails to open.
+    pub mcp_servers_file: Option<String>,
 }
 
 impl OpenOptions {
-    /// The servers a driver passes on: those with a valid name.
-    pub(crate) fn host_mcp_servers(&self) -> impl Iterator<Item = &HostMcpServer> {
-        self.mcp_servers.iter().filter(|s| s.has_valid_name())
+    /// Why the session cannot open with the servers it was given.
+    pub(super) fn mcp_servers_refused(&self, kind: DriverKind) -> Option<String> {
+        (self.mcp_servers_file.is_none() && kind.mcp_servers_file(&self.mcp_servers).is_some())
+            .then(|| {
+                "The app's MCP servers were not written to a file for this agent, so the session was not opened.".into()
+            })
     }
 }
 

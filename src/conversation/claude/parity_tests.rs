@@ -20,8 +20,8 @@ use super::parity::{
 use super::*;
 use crate::conversation::{
     ActionReply, ActionResult, ActionToken, ActivityKind, BackgroundTaskKind, Conversation,
-    ConversationAction, HookOutcome, QuestionOutcome, RemoteControl, SessionOrigin, SettingApplies,
-    SettingKind, Snapshot,
+    ConversationAction, HookOutcome, HostMcpServer, McpServers, QuestionOutcome, RemoteControl,
+    SessionOrigin, SettingApplies, SettingKind, Snapshot,
 };
 
 macro_rules! fixture {
@@ -3089,9 +3089,18 @@ fn given_both_whose_conversation_step_fails_should_still_say_the_files_were_rest
     );
 }
 
+fn host_mcp_servers() -> McpServers {
+    McpServers::new(vec![HostMcpServer {
+        name: "purepoint".into(),
+        command: "/bin/pu".into(),
+        env: vec![("PU_AGENT_CREDENTIAL".into(), "s3cret".into())],
+        ..Default::default()
+    }])
+    .unwrap()
+}
+
 #[test]
-fn given_a_host_mcp_server_should_add_it_to_every_launch_without_its_secret() {
-    use crate::conversation::HostMcpServer;
+fn given_host_mcp_servers_should_name_only_their_file_in_every_launch() {
     for (resume, fork) in [
         (None, None),
         (Some("source"), None),
@@ -3104,21 +3113,11 @@ fn given_a_host_mcp_server_should_add_it_to_every_launch_without_its_secret() {
         ),
     ] {
         // given
-        let driver = ClaudeDriver::new(OpenOptions {
+        let mut driver = ClaudeDriver::new(OpenOptions {
             resume: resume.map(str::to_owned),
             fork,
-            mcp_servers: vec![
-                HostMcpServer {
-                    name: "purepoint".into(),
-                    command: "/bin/pu".into(),
-                    args: vec!["mcp".into()],
-                    env: vec![("PU_AGENT_CREDENTIAL".into(), "s3cret".into())],
-                },
-                HostMcpServer {
-                    name: "not a name".into(),
-                    ..Default::default()
-                },
-            ],
+            mcp_servers: host_mcp_servers(),
+            mcp_servers_file: Some("/run/servers.json".into()),
             ..options()
         });
 
@@ -3127,19 +3126,59 @@ fn given_a_host_mcp_server_should_add_it_to_every_launch_without_its_secret() {
 
         // then
         let at = args.iter().position(|a| a == "--mcp-config").unwrap();
-        let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
-        assert_eq!(
-            config,
-            json!({"mcpServers": {"purepoint": {
-                "type": "stdio", "command": "/bin/pu", "args": ["mcp"],
-                "env": {"PU_AGENT_CREDENTIAL": "${PU_AGENT_CREDENTIAL}"},
-            }}})
-        );
+        assert_eq!(args[at + 1], "/run/servers.json");
         assert!(args[at + 2].starts_with("--"), "ends the flag's values");
         assert!(!args.iter().any(|a| a.contains("s3cret")));
         // The person's own servers stay.
         assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+        driver.start();
+        assert!(!driver.broken());
     }
+}
+
+#[test]
+fn given_host_mcp_servers_without_their_file_should_not_open() {
+    // given
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        mcp_servers: host_mcp_servers(),
+        ..options()
+    });
+
+    // when
+    let started = driver.start();
+    let sent = driver
+        .send(
+            SendIds {
+                message_id: "m1".into(),
+                turn_id: "t1".into(),
+            },
+            "hello",
+        )
+        .unwrap();
+
+    // then
+    assert!(driver.broken() && !driver.starting() && !driver.busy());
+    assert!(started.iter().any(|effect| matches!(
+        effect,
+        Effect::Event(event) if matches!(&**event, Event::Item { item } if matches!(
+            item.body,
+            ItemBody::Notice { level: NoticeLevel::Error, .. }
+        ))
+    )));
+    assert!(sent.iter().any(|effect| matches!(
+        effect,
+        Effect::Event(event) if matches!(
+            &**event,
+            Event::TurnEnded { turn_id, status: TurnStatus::Failed, error: Some(_), .. }
+                if turn_id == "t1"
+        )
+    )));
+    assert!(
+        !started
+            .iter()
+            .chain(&sent)
+            .any(|effect| matches!(effect, Effect::Write(_)))
+    );
 }
 
 #[test]

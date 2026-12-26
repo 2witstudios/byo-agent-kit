@@ -7,7 +7,9 @@ use std::collections::VecDeque;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::conversation::{Attachment, Conversation, QuestionOutcome, Snapshot, SteerOutcome};
+use crate::conversation::{
+    Attachment, Conversation, HostMcpServer, McpServers, QuestionOutcome, Snapshot, SteerOutcome,
+};
 
 #[cfg(unix)]
 const TOOLS: &str = include_str!("../../../tests/fixtures/conversation/live/pi-tools.ndjson");
@@ -582,6 +584,36 @@ fn given_no_approval_extension_should_open_only_when_nothing_needs_asking() {
         assert_eq!(h.driver.broken(), !opens, "{permission:?}");
         assert_eq!(h.count("prompt"), usize::from(opens), "{permission:?}");
         assert!(!h.driver.capabilities().set_mode);
+    }
+}
+
+#[test]
+fn given_host_mcp_servers_should_open_only_with_their_file() {
+    let servers = McpServers::new(vec![HostMcpServer {
+        name: "host".into(),
+        command: "/bin/host".into(),
+        ..Default::default()
+    }])
+    .unwrap();
+    for file in [None, Some("/servers.ts")] {
+        // given
+        let mut h = Harness::new(OpenOptions {
+            mcp_servers: servers.clone(),
+            mcp_servers_file: file.map(str::to_owned),
+            ..options()
+        });
+        h.send("hi");
+
+        // then
+        assert_eq!(h.driver.broken(), file.is_none());
+        assert_eq!(h.count("get_state"), usize::from(file.is_some()));
+        let args = h.driver.launch_args();
+        // The approvals come first, so that they see every call.
+        assert_eq!(args[..2], ["--extension", "/ext.ts"]);
+        assert_eq!(
+            args.windows(2).any(|a| a == ["--extension", "/servers.ts"]),
+            file.is_some()
+        );
     }
 }
 

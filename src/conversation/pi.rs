@@ -1689,6 +1689,9 @@ impl Driver for PiDriver {
         if let Some(path) = &self.options.approval_extension {
             arg("--extension", path);
         }
+        if let Some(path) = &self.options.mcp_servers_file {
+            arg("--extension", path);
+        }
         if let Some(SessionOrigin::Fork { session_id, .. }) = &self.options.fork {
             arg("--fork", session_id);
         } else if let Some(id) = &self.options.resume {
@@ -1718,6 +1721,10 @@ impl Driver for PiDriver {
             })
         {
             self.open_failed(old, &mut out);
+            return out;
+        }
+        if let Some(error) = self.options.mcp_servers_refused(DriverKind::Pi) {
+            self.open_failed(error, &mut out);
             return out;
         }
         if let Some(SessionOrigin::Fork {
