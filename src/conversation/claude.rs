@@ -87,6 +87,9 @@ struct Outgoing {
     native_queued: bool,
     /// The person's message as shown, which rewind and fork go back to.
     item: Option<Item>,
+    /// Not the words of the person, in a session with a gate: Claude is to
+    /// attach no file they mention, and to take them for no command.
+    not_typed: bool,
 }
 
 impl Outgoing {
@@ -94,11 +97,15 @@ impl Outgoing {
     /// record's ID: `rewind_files` and `rewind_conversation` take it
     /// (`claude-rewind:20`).
     fn frame(&self) -> Value {
-        json!({
+        let mut frame = json!({
             "type": "user",
             "message": {"role": "user", "content": self.content},
             "uuid": self.ids.message_id,
-        })
+        });
+        if self.not_typed {
+            frame["text_not_typed"] = true.into();
+        }
+        frame
     }
 }
 
@@ -296,7 +303,7 @@ impl ClaudeDriver {
         {
             return Err(DriverError::InvalidDecision("/goal takes text only".into()));
         }
-        let (mut outgoing, item) = Self::prepare_message(ids, message, attachments)?;
+        let (mut outgoing, item) = self.prepare_message(ids, message, attachments)?;
         if slash_command(&message.text).0 == Some("goal") {
             outgoing.content[0]["text"] = message.text.trim().into();
         }
@@ -319,6 +326,7 @@ impl ClaudeDriver {
     }
 
     fn prepare_message(
+        &self,
         ids: SendIds,
         message: &UserMessage,
         attachments: &[PreparedAttachment],
@@ -375,6 +383,7 @@ impl ClaudeDriver {
             follow_up_turn: None,
             native_queued: false,
             item: Some(item.clone()),
+            not_typed: self.options.tool_gate.is_some() && !message.is_the_persons(),
         };
         Ok((outgoing, item))
     }
@@ -494,6 +503,7 @@ impl ClaudeDriver {
             follow_up_turn: None,
             native_queued: false,
             item: None,
+            not_typed: false,
         });
         let mut out = Vec::new();
         self.pump(&mut out);
@@ -2374,7 +2384,7 @@ impl Driver for ClaudeDriver {
         let Some(turn) = self.turn().filter(|_| self.can_follow_up(message)) else {
             return Ok(None);
         };
-        let (mut outgoing, item) = Self::prepare_message(ids, message, attachments)?;
+        let (mut outgoing, item) = self.prepare_message(ids, message, attachments)?;
         outgoing.steered_item = Some(item);
         outgoing.follow_up_turn = Some(turn);
         Ok(Some(self.hand_off(outgoing)))
@@ -2395,7 +2405,7 @@ impl Driver for ClaudeDriver {
         if !self.can_steer(message) {
             return Ok(None);
         }
-        let (mut outgoing, item) = Self::prepare_message(ids, message, attachments)?;
+        let (mut outgoing, item) = self.prepare_message(ids, message, attachments)?;
         outgoing.steered_item = Some(item);
         Ok(Some(self.hand_off(outgoing)))
     }

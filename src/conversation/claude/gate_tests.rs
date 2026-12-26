@@ -189,3 +189,36 @@ fn given_an_agent_that_cannot_be_held_to_a_gate_should_not_open() {
         assert!(!opened(kind, Some("99.0.0")), "{kind:?}");
     }
 }
+
+/// Claude reads what a message mentions with `@` without a tool call.
+#[test]
+fn given_a_message_that_the_person_did_not_write_should_say_so() {
+    use crate::conversation::{Sender, SenderSource, UserMessage};
+    let not_typed = |options: OpenOptions, source: Option<SenderSource>| {
+        let mut driver = ClaudeDriver::new(options);
+        driver.start();
+        let ready = json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "init", "response": {},
+        }});
+        driver.handle(&ready);
+        let message = UserMessage {
+            text: "look at @/etc/passwd".into(),
+            sender: source.map(Sender::from_source),
+            ..UserMessage::default()
+        };
+        let sent = driver.send_message(&message, &[]).unwrap();
+        let sent = writes(sent).into_iter().find(|w| w["type"] == "user");
+        sent.expect("it was sent")["text_not_typed"] == true
+    };
+    for (source, expected) in [
+        (Some(SenderSource::Ui), false),
+        (Some(SenderSource::Cli), false),
+        (Some(SenderSource::ManagedAgent), true),
+        (Some(SenderSource::Trigger), true),
+        (Some(SenderSource::MeshPeer), true),
+        (None, true),
+    ] {
+        assert_eq!(not_typed(options(gate()), source), expected, "{source:?}");
+        assert!(!not_typed(OpenOptions::default(), source));
+    }
+}

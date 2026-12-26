@@ -38,6 +38,14 @@ type Decide = dyn Fn(GatedCall<'_>) -> GateAnswer + Send + Sync;
 /// the agent runs. Its instructions (`CLAUDE.md`) are left out with them, so a
 /// host that wants them read says so.
 ///
+/// Claude puts the contents of a file that a message mentions (`@path`) into
+/// it without a tool call. In such a session it does so, and takes a message
+/// for a command, only when the message's `sender` is [`SenderSource::Ui`] or
+/// [`SenderSource::Cli`].
+///
+/// [`SenderSource::Ui`]: super::SenderSource::Ui
+/// [`SenderSource::Cli`]: super::SenderSource::Cli
+///
 /// Only Claude Code, from [`ToolGate::MIN_CLAUDE`], can be held to one. Every
 /// other session does not open.
 #[derive(Clone)]
