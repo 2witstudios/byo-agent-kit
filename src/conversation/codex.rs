@@ -40,6 +40,7 @@ use super::driver::{
     slash_command, str_at,
 };
 use super::input::SENDER_CONTEXT_PREFIX;
+use super::mcp_servers;
 use super::{
     Account, Capabilities, CodexSandbox, CommandKind, Decision, Driver, DriverError, DriverKind,
     Effect, EffortOption, Event, FailureKind, FileChange, FileChangeKind, GoalState, HookOutcome,
@@ -75,6 +76,8 @@ enum Call {
     ProbeSandbox {
         open_thread: bool,
     },
+    /// The person's own MCP servers, before the host's are added.
+    McpNames,
     OpenThread,
     VerifyResumeScope,
     PersistFresh,
@@ -270,6 +273,7 @@ pub struct CodexDriver {
     history: VecDeque<Item>,
     /// Why the thread could not be opened; every message then fails with it.
     open_error: Option<String>,
+    mcp_names_checked: bool,
     native_turn: Option<String>,
     /// Messages not yet sent, oldest first. Shown when they are sent.
     waiting: VecDeque<Waiting>,
@@ -369,6 +373,7 @@ impl CodexDriver {
             history_turns: 0,
             history: VecDeque::new(),
             open_error: None,
+            mcp_names_checked: false,
             native_turn: None,
             waiting: VecDeque::new(),
             starting_queued: None,
@@ -1752,6 +1757,22 @@ impl CodexDriver {
                     out.push(self.begin_open());
                 }
             }
+            Call::McpNames => {
+                // Without an answer the names stay: opening the thread reads
+                // the same settings, and says what is wrong with them.
+                self.mcp_names_checked = true;
+                let persons = result["config"]["mcp_servers"].as_object();
+                let persons: Vec<&str> = persons
+                    .into_iter()
+                    .flat_map(|servers| servers.keys().map(String::as_str))
+                    .collect();
+                for (from, to) in self.options.mcp_servers.avoid(&persons) {
+                    let id = scoped(&self.options.id_scope, &format!("mcp-renamed-{from}"));
+                    let text = mcp_servers::renamed(&from, &to);
+                    out.push(self.notice(id, NoticeLevel::Info, &text, None));
+                }
+                out.push(self.begin_open());
+            }
             Call::ProbeSandbox { open_thread } => {
                 if error.is_none() {
                     self.thread_sandbox = reported_sandbox(result);
@@ -2046,6 +2067,13 @@ impl CodexDriver {
     }
 
     fn begin_open(&mut self) -> Effect {
+        if !self.mcp_names_checked && !self.options.mcp_servers.is_empty() {
+            return self.call(
+                Call::McpNames,
+                "config/read",
+                json!({"cwd": self.options.cwd}),
+            );
+        }
         if self.options.permission == PermissionMode::Plan && !self.options.restore_only {
             self.probe_sandbox(true)
         } else {
@@ -3707,7 +3735,8 @@ impl Driver for CodexDriver {
             || self.calls.values().any(|call| {
                 matches!(
                     call,
-                    Call::OpenThread
+                    Call::McpNames
+                        | Call::OpenThread
                         | Call::VerifyResumeScope
                         | Call::PersistFresh
                         | Call::ProbeSandbox { .. }

@@ -598,8 +598,10 @@ fn given_host_mcp_servers_should_open_only_with_their_file() {
     for file in [None, Some("/servers.ts")] {
         // given
         let mut h = Harness::new(OpenOptions {
-            mcp_servers: servers.clone(),
-            mcp_servers_file: file.map(str::to_owned),
+            mcp_servers: match file {
+                Some(path) => servers.clone().written_to(path),
+                None => servers.clone(),
+            },
             ..options()
         });
         h.send("hi");
@@ -615,6 +617,40 @@ fn given_host_mcp_servers_should_open_only_with_their_file() {
             file.is_some()
         );
     }
+}
+
+#[test]
+fn given_what_the_extension_says_of_the_host_servers_should_pass_it_on() {
+    // given
+    let mut h = Harness::running(options());
+    let mut status = |key: &str, text: Value| {
+        h.feed(json!({
+            "type": "extension_ui_request", "id": key, "method": "setStatus",
+            "statusKey": key, "statusText": text.to_string(),
+        }));
+    };
+
+    // when
+    status(MCP_RENAMED_STATUS, json!([["host", "host-2"]]));
+    status(MCP_STATUS, json!([["host-2", true], ["other", false]]));
+
+    // then
+    let servers = h.snapshot().session.mcp_servers.clone();
+    let servers: Vec<_> = servers
+        .iter()
+        .map(|s| (s.name.as_str(), s.status))
+        .collect();
+    assert_eq!(
+        servers,
+        [
+            ("host-2", McpServerStatus::Connected),
+            ("other", McpServerStatus::Failed)
+        ]
+    );
+    assert!(h.snapshot().items.iter().any(|item| matches!(
+        &item.body,
+        ItemBody::Notice { level: NoticeLevel::Info, text } if text.contains("host-2")
+    )));
 }
 
 #[test]

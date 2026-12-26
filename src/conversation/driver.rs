@@ -232,21 +232,10 @@ pub struct OpenOptions {
     /// fails to open. Only the pi driver uses it.
     pub approval_extension: Option<String>,
     /// MCP servers to add to the session, new, resumed or forked, beside the
-    /// person's own.
+    /// person's own. Claude and pi need them written to a file first
+    /// ([`DriverKind::mcp_servers_file`]); without it the session does not
+    /// open.
     pub mcp_servers: McpServers,
-    /// Where the host wrote [`DriverKind::mcp_servers_file`]. A session given
-    /// servers but not the file its agent reads them from fails to open.
-    pub mcp_servers_file: Option<String>,
-}
-
-impl OpenOptions {
-    /// Why the session cannot open with the servers it was given.
-    pub(super) fn mcp_servers_refused(&self, kind: DriverKind) -> Option<String> {
-        (self.mcp_servers_file.is_none() && kind.mcp_servers_file(&self.mcp_servers).is_some())
-            .then(|| {
-                "The app's MCP servers were not written to a file for this agent, so the session was not opened.".into()
-            })
-    }
 }
 
 /// Remote Control asked for at launch.

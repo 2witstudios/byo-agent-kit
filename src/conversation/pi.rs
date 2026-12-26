@@ -29,14 +29,15 @@ use super::driver::{
     PreparedAttachment, Turns, content_text, pretty, replace_diff, scoped, session_commands,
     slash_command, str_at, with_mentions,
 };
+use super::mcp_servers;
 use super::{
     Activity, ActivityKind, Capabilities, CommandKind, CompactionStats, CompactionTrigger, Cost,
     Decision, Driver, DriverError, DriverKind, Effect, EffortOption, Event, FailureKind,
-    FileChange, FileChangeKind, Item, ItemBody, ItemStatus, ModeOption, ModelOption, NoticeLevel,
-    OpenOptions, OptionKind, PermissionMode, Question, QuestionOption, RequestKind, RequestOption,
-    RequestStatus, RuntimeRequest, SendIds, SessionCommand, SessionInfoUpdate, SessionSetting,
-    SessionStats, SettingApplies, SettingKind, Thread, TokenCounts, ToolCategory, TurnStatus,
-    Usage, UserMessage,
+    FileChange, FileChangeKind, Item, ItemBody, ItemStatus, McpServer, McpServerStatus, ModeOption,
+    ModelOption, NoticeLevel, OpenOptions, OptionKind, PermissionMode, Question, QuestionOption,
+    RequestKind, RequestOption, RequestStatus, RuntimeRequest, SendIds, SessionCommand,
+    SessionInfoUpdate, SessionSetting, SessionStats, SettingApplies, SettingKind, Thread,
+    TokenCounts, ToolCategory, TurnStatus, Usage, UserMessage,
 };
 
 pub mod sessions;
@@ -47,6 +48,9 @@ pub const APPROVAL_EXTENSION: &str = include_str!("pi/approvals.ts");
 
 /// How the extension says it is loaded, and marks its questions.
 const APPROVALS_STATUS: &str = "byo-agent-kit/approvals";
+/// What `pi/mcp_servers.ts` says of the host's servers.
+const MCP_STATUS: &str = "byo-agent-kit/mcp";
+const MCP_RENAMED_STATUS: &str = "byo-agent-kit/mcp-renamed";
 const APPROVE_TITLE: &str = "byo-agent-kit/approve";
 
 const ALLOW: &str = "allow";
@@ -1414,6 +1418,29 @@ impl PiDriver {
             "setStatus" if frame["statusKey"] == APPROVALS_STATUS => {
                 self.approvals = true;
             }
+            "setStatus" if frame["statusKey"] == MCP_RENAMED_STATUS => {
+                let renamed: Vec<(String, String)> =
+                    serde_json::from_str(str_at(frame, "statusText")).unwrap_or_default();
+                for (from, to) in renamed {
+                    out.push(self.notice(NoticeLevel::Info, mcp_servers::renamed(&from, &to)));
+                }
+            }
+            "setStatus" if frame["statusKey"] == MCP_STATUS => {
+                let connected: Vec<(String, bool)> =
+                    serde_json::from_str(str_at(frame, "statusText")).unwrap_or_default();
+                let servers = connected.into_iter().map(|(name, connected)| McpServer {
+                    name,
+                    status: if connected {
+                        McpServerStatus::Connected
+                    } else {
+                        McpServerStatus::Failed
+                    },
+                });
+                out.push(session(SessionInfoUpdate {
+                    mcp_servers: Some(servers.collect()),
+                    ..Default::default()
+                }));
+            }
             "notify" => {
                 let level = match str_at(frame, "notifyType") {
                     "error" => NoticeLevel::Error,
@@ -1689,7 +1716,7 @@ impl Driver for PiDriver {
         if let Some(path) = &self.options.approval_extension {
             arg("--extension", path);
         }
-        if let Some(path) = &self.options.mcp_servers_file {
+        if let Some(path) = self.options.mcp_servers.file() {
             arg("--extension", path);
         }
         if let Some(SessionOrigin::Fork { session_id, .. }) = &self.options.fork {
@@ -1723,7 +1750,7 @@ impl Driver for PiDriver {
             self.open_failed(old, &mut out);
             return out;
         }
-        if let Some(error) = self.options.mcp_servers_refused(DriverKind::Pi) {
+        if let Some(error) = self.options.mcp_servers.refused(DriverKind::Pi) {
             self.open_failed(error, &mut out);
             return out;
         }

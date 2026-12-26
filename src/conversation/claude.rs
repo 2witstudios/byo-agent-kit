@@ -2061,8 +2061,8 @@ impl Driver for ClaudeDriver {
         // File checkpoints, for rewind (SES-C), and tool hooks' output (CL-D).
         args.extend(["--settings".into(), parity::CHECKPOINTING.into()]);
         // The flag takes any number of values, so another flag must follow it.
-        if let Some(path) = &self.options.mcp_servers_file {
-            args.extend(["--mcp-config".into(), path.clone()]);
+        if let Some(path) = self.options.mcp_servers.file() {
+            args.extend(["--mcp-config".into(), path.into()]);
         }
         args.push("--include-hook-events".into());
         if let Some(super::SessionOrigin::Fork {
@@ -2103,7 +2103,7 @@ impl Driver for ClaudeDriver {
     }
 
     fn start(&mut self) -> Vec<Effect> {
-        if let Some(error) = self.options.mcp_servers_refused(DriverKind::Claude) {
+        if let Some(error) = self.options.mcp_servers.refused(DriverKind::Claude) {
             let notice = ItemBody::Notice {
                 level: NoticeLevel::Error,
                 text: error.clone(),

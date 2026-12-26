@@ -3116,8 +3116,7 @@ fn given_host_mcp_servers_should_name_only_their_file_in_every_launch() {
         let mut driver = ClaudeDriver::new(OpenOptions {
             resume: resume.map(str::to_owned),
             fork,
-            mcp_servers: host_mcp_servers(),
-            mcp_servers_file: Some("/run/servers.json".into()),
+            mcp_servers: host_mcp_servers().written_to("/run/servers.json"),
             ..options()
         });
 

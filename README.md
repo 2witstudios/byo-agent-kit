@@ -102,19 +102,23 @@ To resume a conversation, pass its native session ID as `OpenOptions::resume` an
 
 ### Adding your own MCP servers
 
-Give a session tools from your app with `OpenOptions::mcp_servers`. They are added to new, resumed and forked sessions, and the person's own servers stay.
+Give a session tools from your app with `OpenOptions::mcp_servers`. They are added to new, resumed and forked sessions, beside the person's own servers.
 
-1. Build the list with `McpServers::new`. It refuses anything an agent could not take exactly as written, such as a name with a space.
-2. Call `DriverKind::mcp_servers_file`. For Claude Code and pi it returns a file's contents: write them where only the person can read them, because they hold the servers' variables, and pass the path as `OpenOptions::mcp_servers_file`. Codex and ACP agents return `None`; they get the servers over the connection.
+1. Build the list with `McpServers::new`. It refuses anything some agent would change or drop, such as a name with a space or a command that is not an absolute path.
+2. Call `DriverKind::mcp_servers_file`. For Claude Code and pi it returns the contents of a file. Write it anew for each launch, outside the working folder, where only the person can read it, and pass its path with `McpServers::written_to`. Codex and ACP agents return `None`: they get the servers over the connection.
 3. Delete the file once the agent has exited.
 
-| When the person has a server of the same name | Used |
+For Claude Code, Codex and pi, `SessionInfo::mcp_servers` says whether each server connected; for pi, once its first turn starts. Treat a server that is not listed as one that failed.
+
+If the person already has a server of the same name:
+
+| Agent | What happens |
 | --- | --- |
-| Claude Code, Codex | Yours |
-| pi | Theirs |
+| Codex, pi | Yours is named `<name>-2`, and the session says so |
+| Claude Code | Yours is used in place of theirs |
 | ACP agents | Up to the agent |
 
-`SessionInfo::mcp_servers` shows whether each server started, for Claude Code and Codex.
+**Credentials.** A server's variables are put in neither the agent's own environment nor a command line. But the agent runs as the same person and can find them if it looks, so give a server nothing worth more than the agent's own access. For Codex and ACP agents they are in the frames you write to the agent: do not log those.
 
 ### Session controls and actions
 

@@ -5711,8 +5711,25 @@ fn given_an_approval_with_a_reason_should_carry_it_apart_from_the_title_and_deta
 }
 
 #[test]
-fn given_a_host_mcp_server_should_override_only_its_own_key_in_every_open() {
+fn given_a_host_mcp_server_should_open_with_it_under_a_name_the_person_does_not_use() {
     use crate::conversation::{HostMcpServer, McpServers};
+    let host = || {
+        McpServers::new(vec![HostMcpServer {
+            name: "purepoint".into(),
+            command: "/bin/pu".into(),
+            args: vec!["mcp".into()],
+            env: vec![("PU_AGENT_CREDENTIAL".into(), "s3cret".into())],
+            start_timeout: Some(std::time::Duration::from_secs(30)),
+            call_timeout: Some(std::time::Duration::from_millis(90_500)),
+        }])
+        .unwrap()
+    };
+    let write = |effects: &[Effect], method: &str| {
+        effects.iter().find_map(|effect| match effect {
+            Effect::Write(frame) if frame["method"] == method => Some(frame.clone()),
+            _ => None,
+        })
+    };
     let fork = SessionOrigin::Fork {
         session_id: "thread-id".into(),
         native_at: None,
@@ -5722,53 +5739,78 @@ fn given_a_host_mcp_server_should_override_only_its_own_key_in_every_open() {
         (Some("thread-id"), None, "thread/resume"),
         (Some("thread-id"), Some(fork), "thread/fork"),
     ] {
-        for servers in [
-            vec![],
-            vec![HostMcpServer {
-                name: "purepoint".into(),
-                command: "/bin/pu".into(),
-                args: vec!["mcp".into()],
-                env: vec![("PU_AGENT_CREDENTIAL".into(), "s3cret".into())],
-                start_timeout: Some(std::time::Duration::from_secs(30)),
-                call_timeout: Some(std::time::Duration::from_millis(90_500)),
-            }],
+        for (settings, name) in [
+            (json!({"result": {"config": {}}}), "purepoint"),
+            (
+                json!({"result": {"config": {"mcp_servers": {"mine": {}}}}}),
+                "purepoint",
+            ),
+            (
+                json!({"result": {"config": {"mcp_servers": {"purepoint": {"enabled": false}}}}}),
+                "purepoint-2",
+            ),
+            (
+                json!({"error": {"message": "broken settings"}}),
+                "purepoint",
+            ),
         ] {
             // given
-            let expected = (!servers.is_empty()).then(|| {
-                json!({"mcp_servers.purepoint": {
-                    "command": "/bin/pu", "args": ["mcp"],
-                    "env": {"PU_AGENT_CREDENTIAL": "s3cret"},
-                    "startup_timeout_sec": 30.0, "tool_timeout_sec": 90.5,
-                }})
-            });
             let mut driver = CodexDriver::new(OpenOptions {
                 cwd: "/work".into(),
                 resume: resume.map(str::to_owned),
                 fork: fork.clone(),
-                mcp_servers: McpServers::new(servers).unwrap(),
+                mcp_servers: host(),
                 ..Default::default()
             });
+            let init = write(&driver.start(), "initialize").unwrap();
+            let asked = driver.handle(&json!({"id": init["id"], "result": {}}));
+            assert!(write(&asked, method).is_none() && driver.starting());
 
             // when
-            let init = driver
-                .start()
-                .into_iter()
-                .find_map(|effect| match effect {
-                    Effect::Write(frame) if frame["method"] == "initialize" => Some(frame),
-                    _ => None,
-                })
-                .unwrap();
-            let writes = driver.handle(&json!({"id": init["id"], "result": {}}));
+            let read = write(&asked, "config/read").unwrap();
+            assert_eq!(read["params"], json!({"cwd": "/work"}));
+            let mut answer = settings.clone();
+            answer["id"] = read["id"].clone();
+            let opened = driver.handle(&answer);
 
             // then
-            let open = writes
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::Write(frame) if frame["method"] == method => Some(frame),
-                    _ => None,
-                })
-                .expect(method);
-            assert_eq!(open["params"].get("config"), expected.as_ref(), "{method}");
+            let open = write(&opened, method).expect(method);
+            assert_eq!(
+                open["params"]["config"],
+                json!({format!("mcp_servers.{name}"): {
+                    "command": "/bin/pu", "args": ["mcp"], "enabled": true,
+                    "env": {"PU_AGENT_CREDENTIAL": "s3cret"},
+                    "startup_timeout_sec": 30.0, "tool_timeout_sec": 90.5,
+                }}),
+                "{method}"
+            );
+            let told = opened.iter().any(|effect| {
+                matches!(effect, Effect::Event(event) if matches!(&**event, Event::Item { item }
+                    if matches!(&item.body, ItemBody::Notice { text, .. } if text.contains(name))))
+            });
+            assert_eq!(told, name != "purepoint");
         }
     }
+}
+
+#[test]
+fn given_no_host_mcp_server_should_open_as_before() {
+    let mut driver = CodexDriver::new(OpenOptions::default());
+    let init = driver.start();
+    let id = init
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) => Some(frame["id"].clone()),
+            _ => None,
+        })
+        .unwrap();
+    let writes = driver.handle(&json!({"id": id, "result": {}}));
+    let open = writes
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Write(frame) if frame["method"] == "thread/start" => Some(frame),
+            _ => None,
+        })
+        .unwrap();
+    assert!(open["params"].get("config").is_none());
 }
