@@ -479,12 +479,15 @@ impl ClaudeDriver {
         settings
     }
 
-    /// Everything this module adds to the session, for one update.
+    /// Everything this module adds to the session, for one update. The modes
+    /// and their Shift+Tab order go together: a host refuses a step to a
+    /// mode that is not listed.
     pub(super) fn parity_info(&self) -> SessionInfoUpdate {
         SessionInfoUpdate {
             efforts: Some(self.efforts()),
             current_effort: self.parity.effort.clone(),
             settings: Some(self.settings()),
+            modes: Some(self.session_modes()),
             mode_cycle: Some(self.mode_cycle()),
             rewind_options: Some(rewind_options()),
             ..Default::default()
