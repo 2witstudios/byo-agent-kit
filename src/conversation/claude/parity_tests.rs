@@ -868,6 +868,83 @@ fn given_auto_mode_on_for_the_model_should_step_through_auto_as_claudes_tui_does
     }
 }
 
+#[test]
+fn given_a_session_before_its_first_turn_should_offer_every_mode_shift_tab_steps_to() {
+    for permission in [PermissionMode::default(), PermissionMode::Auto] {
+        // given: only the `initialize` reply, whose second model has auto mode
+        let mut driver = ClaudeDriver::new(OpenOptions {
+            permission,
+            ..options()
+        });
+        let mut out = Vec::new();
+        driver.initialized(
+            &json!({
+                "models": [
+                    {"value": "plain", "resolvedModel": "claude-plain"},
+                    {"value": "able", "resolvedModel": "claude-able", "supportsAutoMode": true},
+                ],
+                "current_permission_mode": "default",
+            }),
+            &mut out,
+        );
+        let ids = |driver: &ClaudeDriver| -> Vec<String> {
+            driver.session.modes.iter().map(|m| m.id.clone()).collect()
+        };
+        assert_eq!(ids(&driver), driver.session.mode_cycle);
+
+        // when: the model changes to the one with auto mode
+        driver.model_alias = Some("able".into());
+        driver.model_resolved = Some("claude-able".into());
+        driver.parity_model_changed(&mut out);
+
+        // then: Shift+Tab steps to auto, and auto is one of the modes
+        assert!(driver.session.mode_cycle.iter().any(|m| m == "auto"));
+        assert_eq!(ids(&driver), driver.session.mode_cycle);
+
+        // when: it changes back
+        driver.model_alias = Some("plain".into());
+        driver.model_resolved = Some("claude-plain".into());
+        driver.parity_model_changed(&mut out);
+
+        // then: auto is in neither
+        assert!(!driver.session.mode_cycle.iter().any(|m| m == "auto"));
+        assert_eq!(ids(&driver), driver.session.mode_cycle);
+    }
+}
+
+#[test]
+fn given_a_model_with_auto_mode_at_launch_should_offer_auto_before_the_first_turn() {
+    // given: launched with bypass permissions on a model with auto mode
+    let mut driver = ClaudeDriver::new(OpenOptions {
+        permission: PermissionMode::Auto,
+        ..options()
+    });
+    driver.model_resolved = Some("claude-able".into());
+
+    // when: Claude answers `initialize`, and no turn has run
+    driver.initialized(
+        &json!({
+            "models": [{"value": "able", "resolvedModel": "claude-able", "supportsAutoMode": true}],
+            "current_permission_mode": "bypassPermissions",
+        }),
+        &mut Vec::new(),
+    );
+
+    // then
+    let modes: Vec<&str> = driver.session.modes.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        modes,
+        [
+            "default",
+            "acceptEdits",
+            "plan",
+            "bypassPermissions",
+            "auto"
+        ]
+    );
+    assert_eq!(modes, driver.session.mode_cycle);
+}
+
 /// The picker's modes as (id, label).
 fn picker(replay: &Replay) -> Vec<(String, String)> {
     replay

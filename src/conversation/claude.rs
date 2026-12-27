@@ -753,8 +753,10 @@ impl ClaudeDriver {
                 description: None,
             })
             .collect();
+        // A mode of Claude's own stays on offer once left. Auto does not: the
+        // cycle has it whenever the model does.
         for mode in &self.session.modes {
-            if !modes.iter().any(|m| m.id == mode.id) {
+            if mode.id != "auto" && !modes.iter().any(|m| m.id == mode.id) {
                 modes.push(mode.clone());
             }
         }
@@ -856,7 +858,6 @@ impl ClaudeDriver {
                 .then(|| self.session_commands()),
             models: (!models.is_empty()).then_some(models),
             current_model: self.current_model(),
-            modes: Some(self.session_modes()),
             current_mode: self.mode.clone(),
             account: (!plan.is_empty()).then(|| Account {
                 label: plan.to_owned(),
@@ -931,7 +932,6 @@ impl ClaudeDriver {
             commands: (!self.commands.is_empty() || frame["slash_commands"].is_array())
                 .then(|| self.session_commands()),
             current_model: self.current_model(),
-            modes: Some(self.session_modes()),
             current_mode: self.mode.clone(),
             mcp_servers: mcp,
             ..self.parity_frame(frame)
@@ -1039,12 +1039,9 @@ impl ClaudeDriver {
                 if !mode.is_empty() {
                     self.mode = Some(mode.to_owned());
                     let update = SessionInfoUpdate {
-                        modes: Some(self.session_modes()),
                         current_mode: Some(mode.to_owned()),
-                        ..Default::default()
+                        ..self.parity_frame(&Value::Null)
                     };
-                    self.publish(update, out);
-                    let update = self.parity_frame(&Value::Null);
                     self.publish(update, out);
                 }
             }
@@ -1062,7 +1059,6 @@ impl ClaudeDriver {
         }
         self.mode = Some(mode.to_owned());
         let update = SessionInfoUpdate {
-            modes: Some(self.session_modes()),
             current_mode: Some(mode.to_owned()),
             ..self.parity_frame(&Value::Null)
         };
