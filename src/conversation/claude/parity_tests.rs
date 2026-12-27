@@ -900,6 +900,15 @@ fn given_a_session_before_its_first_turn_should_offer_every_mode_shift_tab_steps
         // then: Shift+Tab steps to auto, and auto is one of the modes
         assert!(driver.session.mode_cycle.iter().any(|m| m == "auto"));
         assert_eq!(ids(&driver), driver.session.mode_cycle);
+
+        // when: it changes back
+        driver.model_alias = Some("plain".into());
+        driver.model_resolved = Some("claude-plain".into());
+        driver.parity_model_changed(&mut out);
+
+        // then: auto is in neither
+        assert!(!driver.session.mode_cycle.iter().any(|m| m == "auto"));
+        assert_eq!(ids(&driver), driver.session.mode_cycle);
     }
 }
 

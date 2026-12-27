@@ -753,8 +753,10 @@ impl ClaudeDriver {
                 description: None,
             })
             .collect();
+        // A mode of Claude's own stays on offer once left. Auto does not: the
+        // cycle has it whenever the model does.
         for mode in &self.session.modes {
-            if !modes.iter().any(|m| m.id == mode.id) {
+            if mode.id != "auto" && !modes.iter().any(|m| m.id == mode.id) {
                 modes.push(mode.clone());
             }
         }
