@@ -29,6 +29,8 @@
 
 ### Fixed
 
+- Claude: a reopened session reports its context (`Usage::context_used`, `context_window`) as soon as it opens. Before, it reported none until its next turn ended.
+- Claude: `Usage::compact_at` is asked for again after every turn. Claude names its default point until a session's first turn, so a session could keep reporting that one.
 - Claude: before the first turn, and after a change to a model with auto mode, `SessionInfo::modes` lacked `auto` while `mode_cycle` had it, so a host refused Shift+Tab's step to it. The two are now always published together.
 - Claude Code: a message sent during a turn joins it at the next tool boundary on every version from 2.1.332. Before, this was allowed only for 2.1.332 through 2.1.335, so with a later version each message waited for a turn of its own. The version must be readable, and `msg_lifecycle_v1` and `interrupt_cancel_queued_v1` are still required. Checked against 2.1.358.
 
