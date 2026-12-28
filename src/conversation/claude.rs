@@ -942,6 +942,7 @@ impl ClaudeDriver {
 
     /// Ask Claude where it compacts (`get_context_usage`) once the session is
     /// initialized, and again whenever the model or its window changes.
+    /// `result` asks after every turn.
     fn refresh_compact_at(&mut self, out: &mut Vec<Effect>) {
         if !self.initialized {
             return;
@@ -964,14 +965,28 @@ impl ClaudeDriver {
     }
 
     /// `get_context_usage`'s `isAutoCompactEnabled` and `autoCompactThreshold`
-    /// (`claude-startup:35`): publishes a changed compaction point.
+    /// (`claude-startup:35`): publishes a changed compaction point, and the
+    /// context of a session that has made no call since it was opened.
     fn compact_at_reported(&mut self, reply: &Value, out: &mut Vec<Effect>) {
         let compact_at = match reply["isAutoCompactEnabled"].as_bool() {
             Some(false) => None,
             _ => reply["autoCompactThreshold"].as_u64().filter(|at| *at > 0),
         };
-        if compact_at != self.compact_at {
-            self.compact_at = compact_at;
+        let before = (self.compact_at, self.context_window, self.context_used);
+        self.compact_at = compact_at;
+        // A reopened session has made no call here yet: Claude still knows its
+        // window and what its last call held.
+        if self.context_window.is_none()
+            && let Some(window) = reply["maxTokens"].as_u64().filter(|window| *window > 0)
+        {
+            self.context_window = Some(window);
+            // This reply already answers for that window.
+            self.compact_asked = Some((self.model_resolved.clone(), self.context_window));
+        }
+        if self.context_used == 0 && reply["apiUsage"].is_object() {
+            self.context_used = context_held(&counts(&reply["apiUsage"], TokenCounts::default()));
+        }
+        if before != (self.compact_at, self.context_window, self.context_used) {
             let update = SessionInfoUpdate {
                 usage: Some(self.usage()),
                 ..Default::default()
@@ -1274,10 +1289,7 @@ impl ClaudeDriver {
             return;
         }
         let call = counts(usage, self.last_call.unwrap_or_default());
-        self.context_used = call.input_tokens
-            + call.cache_read_tokens
-            + call.cache_write_tokens
-            + call.output_tokens;
+        self.context_used = context_held(&call);
         self.last_call = Some(call);
         let update = SessionInfoUpdate {
             usage: Some(self.usage()),
@@ -1948,7 +1960,13 @@ impl ClaudeDriver {
         }
         let update = self.parity_frame(frame);
         self.publish(update, out);
-        self.refresh_compact_at(out);
+        if self.compact_asked == Some((self.model_resolved.clone(), self.context_window)) {
+            // Also with the same model and window: Claude names its default
+            // point until its first turn, and the account's own from then on.
+            out.push(self.ask_compact_at());
+        } else {
+            self.refresh_compact_at(out);
+        }
 
         // Send now can interrupt Claude without an explicit stop request.
         let steered = self
@@ -2740,6 +2758,11 @@ fn mcp_status(status: &str) -> McpServerStatus {
         "needs-auth" | "needs_auth" => McpServerStatus::NeedsAuth,
         _ => McpServerStatus::Other,
     }
+}
+
+/// What the context holds after a call.
+fn context_held(call: &TokenCounts) -> u64 {
+    call.input_tokens + call.cache_read_tokens + call.cache_write_tokens + call.output_tokens
 }
 
 fn counts(usage: &Value, previous: TokenCounts) -> TokenCounts {

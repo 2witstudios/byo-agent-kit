@@ -764,6 +764,103 @@ fn given_a_changed_model_should_withdraw_the_old_compaction_point_until_the_new_
     assert_eq!(usage.compact_at, Some(155_000));
 }
 
+/// `get_context_usage` of a session with a history: `apiUsage` is its last call's.
+fn resumed_usage_reply(id: &str, threshold: u64) -> Value {
+    let mut reply = context_usage_reply(id, true, threshold);
+    reply["response"]["response"]["apiUsage"] = json!({"input_tokens": 2, "output_tokens": 493,
+        "cache_creation_input_tokens": 436, "cache_read_input_tokens": 295_681});
+    reply
+}
+
+fn last_usage(events: &[Event]) -> Usage {
+    session_updates(events)
+        .iter()
+        .rev()
+        .find_map(|u| u.usage.clone())
+        .expect("usage published")
+}
+
+#[test]
+fn given_a_reopened_session_should_report_its_context_before_the_next_turn() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let asks = compact_at_asks(&driver.handle(&frame(STARTUP, 10)));
+
+    // when
+    let effects = driver.handle(&resumed_usage_reply(&asks[0], 967_000));
+
+    // then
+    assert!(
+        compact_at_asks(&effects).is_empty(),
+        "the window it told is not a change"
+    );
+    let usage = last_usage(&effect_events(effects));
+    assert_eq!(usage.context_used, 296_612);
+    assert_eq!(usage.context_window, Some(1_000_000));
+    assert_eq!(usage.compact_at, Some(967_000));
+}
+
+#[test]
+fn given_a_call_since_the_ask_should_keep_the_calls_own_context() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let asks = compact_at_asks(&driver.handle(&frame(STARTUP, 10)));
+    let mut out = Vec::new();
+    driver.call_usage(&json!({"input_tokens": 10, "output_tokens": 5}), &mut out);
+
+    // when
+    let events = effect_events(driver.handle(&resumed_usage_reply(&asks[0], 967_000)));
+
+    // then
+    assert_eq!(last_usage(&events).context_used, 15);
+}
+
+#[test]
+fn given_a_finished_turn_should_ask_again_and_keep_the_point_until_the_reply() {
+    // given: Claude names its default point until its first turn
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let first = compact_at_asks(&driver.handle(&frame(STARTUP, 10)));
+    driver.handle(&resumed_usage_reply(&first[0], 967_000));
+
+    // when
+    let effects =
+        driver.handle(&json!({"type": "result", "subtype": "success", "total_cost_usd": 0.1}));
+    let asks = compact_at_asks(&effects);
+    let after_turn = last_usage(&effect_events(effects));
+    let events = effect_events(driver.handle(&context_usage_reply(&asks[0], true, 367_000)));
+
+    // then
+    assert_eq!(asks.len(), 1);
+    assert_eq!(
+        after_turn.compact_at,
+        Some(967_000),
+        "not withdrawn meanwhile"
+    );
+    assert_eq!(last_usage(&events).compact_at, Some(367_000));
+}
+
+#[test]
+fn given_a_turn_that_changes_the_window_should_withdraw_the_old_point_and_ask_once() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let first = compact_at_asks(&driver.handle(&frame(STARTUP, 10)));
+    driver.handle(&resumed_usage_reply(&first[0], 967_000));
+
+    // when
+    let effects = driver.handle(&json!({"type": "result", "subtype": "success",
+        "modelUsage": {"claude-other": {"inputTokens": 1, "contextWindow": 200_000}}}));
+
+    // then
+    assert_eq!(compact_at_asks(&effects).len(), 1);
+    let usage = last_usage(&effect_events(effects));
+    assert_eq!(usage.context_window, Some(200_000));
+    assert_eq!(usage.compact_at, None);
+}
+
 #[test]
 fn given_the_same_model_and_window_should_not_ask_again() {
     // given
