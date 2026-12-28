@@ -843,6 +843,25 @@ fn given_a_finished_turn_should_ask_again_and_keep_the_point_until_the_reply() {
 }
 
 #[test]
+fn given_a_turn_that_changes_the_window_should_withdraw_the_old_point_and_ask_once() {
+    // given
+    let mut driver = ClaudeDriver::new(options());
+    driver.start();
+    let first = compact_at_asks(&driver.handle(&frame(STARTUP, 10)));
+    driver.handle(&resumed_usage_reply(&first[0], 967_000));
+
+    // when
+    let effects = driver.handle(&json!({"type": "result", "subtype": "success",
+        "modelUsage": {"claude-other": {"inputTokens": 1, "contextWindow": 200_000}}}));
+
+    // then
+    assert_eq!(compact_at_asks(&effects).len(), 1);
+    let usage = last_usage(&effect_events(effects));
+    assert_eq!(usage.context_window, Some(200_000));
+    assert_eq!(usage.compact_at, None);
+}
+
+#[test]
 fn given_the_same_model_and_window_should_not_ask_again() {
     // given
     let mut driver = ClaudeDriver::new(options());

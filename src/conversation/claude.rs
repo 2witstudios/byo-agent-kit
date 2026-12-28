@@ -1960,10 +1960,13 @@ impl ClaudeDriver {
         }
         let update = self.parity_frame(frame);
         self.publish(update, out);
-        // Also with the same model and window: Claude names its default point
-        // until its first turn, and the account's own from then on.
-        self.compact_asked = Some((self.model_resolved.clone(), self.context_window));
-        out.push(self.ask_compact_at());
+        if self.compact_asked == Some((self.model_resolved.clone(), self.context_window)) {
+            // Also with the same model and window: Claude names its default
+            // point until its first turn, and the account's own from then on.
+            out.push(self.ask_compact_at());
+        } else {
+            self.refresh_compact_at(out);
+        }
 
         // Send now can interrupt Claude without an explicit stop request.
         let steered = self
